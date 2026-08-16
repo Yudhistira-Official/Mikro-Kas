@@ -177,6 +177,7 @@ xattr -cr /Applications/mikrokas.app
 npm install
 npm run tauri dev
 ```
+Atau dapat mendownload melalui [Releases](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
 
 ## Struktur Project
 
@@ -255,4 +256,4 @@ MikroKas/
 
 ## Lisensi
 
-Project internal MikroKas. Pastikan data operasional dan credential tidak dibagikan ke repository publik.
+MIT License
