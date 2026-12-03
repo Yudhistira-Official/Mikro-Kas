@@ -8,7 +8,8 @@ import CekHarga from "./CekHarga";
  * Login — UX dari Stitch: logo perusahaan, form padat operator, show/hide password,
  * hint Enter, copyright MikroKas. Logo kosong = placeholder dashed (first-run).
  */
-export default function Login({ onLogin }) {
+export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOpenMobilePairing }) {
+  const isLanMode = runtimeConfig?.mode === "client_pc" || runtimeConfig?.mode === "client_mobile";
   const navigate = useNavigate();
   const [form, setForm] = useState({ username: "", password: "" });
   const [showPassword, setShowPassword] = useState(false);
@@ -41,12 +42,26 @@ export default function Login({ onLogin }) {
     setBusy(true);
     setError("");
     try {
-      const user = await invoke("login_user", {
-        username: form.username.trim(),
-        password: form.password,
-      });
-      onLogin(user);
-      navigate("/", { replace: true });
+      if (isLanMode) {
+        const res = await invoke("lan_login", {
+          username: form.username.trim(),
+          password: form.password,
+        });
+        if (runtimeConfig?.mode === "client_pc") {
+          await invoke("sync_catalog_from_server")
+            .then(() => window.dispatchEvent(new Event("toko-saved")))
+            .catch(() => {});
+        }
+        onLogin(res.user);
+        navigate("/", { replace: true });
+      } else {
+        const user = await invoke("login_user", {
+          username: form.username.trim(),
+          password: form.password,
+        });
+        onLogin(user);
+        navigate("/", { replace: true });
+      }
     } catch (err) {
       setError(String(err?.message || err));
     } finally {
@@ -135,8 +150,33 @@ export default function Login({ onLogin }) {
             ) : (
               <h1 className="login-store-name login-store-name--app">MikroKas</h1>
             )}
-            <p className="login-subtitle">Login</p>
+            <p className="login-subtitle">
+              {isLanMode
+                ? runtimeConfig?.mode === "client_mobile"
+                  ? "Login Admin (Mobile LAN)"
+                  : "Login Kasir (Client PC LAN)"
+                : "Login"}
+            </p>
           </div>
+
+          {isLanMode && (
+            <div className="lan-login-banner">
+              <div>
+                <strong>{runtimeConfig.paired_server_name || "Server MikroKas"}</strong>
+                <span>{runtimeConfig.server_ip}:{runtimeConfig.server_port || 8080}</span>
+              </div>
+              {runtimeConfig?.mode === "client_pc" && onOpenServerConfig && (
+                <button type="button" className="btn-secondary" onClick={onOpenServerConfig}>
+                  Perbarui IP Server
+                </button>
+              )}
+              {runtimeConfig?.mode === "client_mobile" && onOpenMobilePairing && (
+                <button type="button" className="btn-secondary" onClick={onOpenMobilePairing}>
+                  Scan QR Ulang
+                </button>
+              )}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="login-form" noValidate>
             <div className="login-field">

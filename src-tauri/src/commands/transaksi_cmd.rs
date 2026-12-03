@@ -42,8 +42,237 @@ pub struct LaporanPembelianRow {
     pub catatan: Option<String>,
 }
 
+/// Kesalahan pembuatan transaksi: validasi klien (400) vs kegagalan DB/internal (500).
+#[derive(Debug, Clone)]
+pub enum SaleError {
+    BadRequest(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for SaleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaleError::BadRequest(message) | SaleError::Internal(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SaleError {}
+
+impl From<rusqlite::Error> for SaleError {
+    fn from(error: rusqlite::Error) -> Self {
+        SaleError::Internal(error.to_string())
+    }
+}
+
+/// Opsi jalur penjualan: lokal ketat vs jalur LAN (boleh stok negatif + idempotency).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SaleOptions<'a> {
+    /// true = tolak stok kurang (jalur `buat_transaksi_penjualan` lokal).
+    /// false = izinkan stok negatif sementara (jalur LAN Client).
+    pub require_stock: bool,
+    pub client_tx_uuid: Option<&'a str>,
+    pub source_device_id: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LanSaleResult {
+    pub transaksi_id: i64,
+    pub total: i64,
+    pub already_synced: bool,
+    pub stock_warning: bool,
+}
+
+/// Inti pembuatan transaksi penjualan, dipakai jalur lokal (ketat) dan jalur LAN (longgar stok).
+pub fn create_sale_transaction(
+    conn: &mut rusqlite::Connection,
+    items: &[ItemInput],
+    metode_bayar: &str,
+    catatan: Option<String>,
+    diskon_nominal: Option<i64>,
+    customer_id: Option<i64>,
+    pajak_nominal: Option<i64>,
+    biaya_layanan: Option<i64>,
+    ongkir: Option<i64>,
+    sales_id: Option<i64>,
+    dibayar: Option<i64>,
+    user_id: Option<i64>,
+    opts: SaleOptions<'_>,
+) -> Result<LanSaleResult, SaleError> {
+    let metode = metode_bayar.trim().to_ascii_lowercase();
+    if !matches!(metode.as_str(), "tunai" | "qris" | "transfer" | "lainnya") {
+        return Err(SaleError::BadRequest(format!(
+            "Metode bayar tidak dikenal: {metode_bayar}"
+        )));
+    }
+    // Idempotency jalur LAN: client_tx_uuid yang sudah tercatat tidak dibuat ulang.
+    if let Some(uuid) = opts
+        .client_tx_uuid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok((id, total, warning)) = conn.query_row(
+            "SELECT id, total, stock_warning FROM transaksi WHERE client_tx_uuid = ?1",
+            params![uuid],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        ) {
+            return Ok(LanSaleResult {
+                transaksi_id: id,
+                total,
+                already_synced: true,
+                stock_warning: warning != 0,
+            });
+        }
+    }
+
+    let tx = conn.transaction()?;
+
+    let mut total: i64 = 0;
+    let mut item_rows = Vec::new();
+    let mut stock_warning = false;
+
+    for item in items {
+        if item.qty <= 0 {
+            return Err(SaleError::BadRequest(
+                "Qty item harus lebih besar dari 0".into(),
+            ));
+        }
+        // Ambil harga aktif dari DB. Jika satuan pilihan dipakai, backend validasi dari JSON produk.
+        let (harga_base, stok, nama, satuan_multi): (i64, i64, String, Option<String>) = tx
+            .query_row(
+                "SELECT CASE
+                    WHEN COALESCE(harga_diskon,0) > 0
+                     AND (diskon_berlaku_sampai IS NULL OR diskon_berlaku_sampai >= date('now'))
+                    THEN harga_diskon ELSE harga_jual END,
+                    stok, nama, satuan_multi
+                 FROM produk WHERE id = ?1 AND is_active = 1",
+                params![item.produk_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .map_err(|_| {
+                SaleError::BadRequest(format!("Produk ID {} tidak ditemukan", item.produk_id))
+            })?;
+
+        let mut harga_jual = harga_base;
+        let mut qty_stok = item.qty;
+        if let Some(unit) = item
+            .satuan_pilihan
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let rules: Vec<SatuanRule> = satuan_multi
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let rule = rules
+                .into_iter()
+                .find(|r| r.satuan.eq_ignore_ascii_case(unit))
+                .ok_or_else(|| {
+                    SaleError::BadRequest(format!("Satuan {unit} tidak valid untuk {nama}"))
+                })?;
+            if rule.konversi <= 0 || rule.harga_jual <= 0 {
+                return Err(SaleError::BadRequest(format!(
+                    "Aturan satuan {unit} tidak valid"
+                )));
+            }
+            harga_jual = rule.harga_jual;
+            qty_stok = item.qty * rule.konversi;
+        }
+
+        if opts.require_stock && stok < qty_stok {
+            return Err(SaleError::BadRequest(format!(
+                "Stok {} tidak cukup (tersedia: {})",
+                nama, stok
+            )));
+        }
+        // Jalur LAN: peringatan hanya saat stok benar-benar negatif; stok tepat 0 bukan warning.
+        if !opts.require_stock && stok < qty_stok {
+            stock_warning = true;
+        }
+
+        let subtotal = harga_jual
+            .checked_mul(item.qty)
+            .ok_or_else(|| SaleError::BadRequest("Subtotal melebihi batas angka".into()))?;
+        total = total
+            .checked_add(subtotal)
+            .ok_or_else(|| SaleError::BadRequest("Total transaksi melebihi batas angka".into()))?;
+        item_rows.push((item.produk_id, item.qty, harga_jual, subtotal));
+
+        // Kurangi stok dasar: satuan besar dikonversi ke stok dasar produk.
+        tx.execute(
+            "UPDATE produk SET stok = stok - ?1, updated_at = datetime('now') WHERE id = ?2",
+            params![qty_stok, item.produk_id],
+        )?;
+    }
+
+    // Diskon dan customer disimpan di catatan agar tidak mengubah skema transaksi lama.
+    // ponytail: pindah ke kolom terpisah jika laporan per-customer/diskon jadi kebutuhan wajib.
+    let diskon = diskon_nominal.unwrap_or(0).max(0).min(total);
+    // Biaya tambahan KasGo Phase 1: pajak, service charge, ongkir ditambahkan ke total final.
+    let pajak = pajak_nominal.unwrap_or(0).max(0);
+    let biaya = biaya_layanan.unwrap_or(0).max(0);
+    let ongkir_val = ongkir.unwrap_or(0).max(0);
+    let total_final = total - diskon + pajak + biaya + ongkir_val;
+    let dibayar_val = dibayar.unwrap_or(0).max(0);
+    let catatan_final = match (catatan, customer_id, diskon > 0) {
+        (Some(c), Some(cid), true) => Some(format!("{c} | customer_id={cid} | diskon={diskon}")),
+        (Some(c), Some(cid), false) => Some(format!("{c} | customer_id={cid}")),
+        (Some(c), None, true) => Some(format!("{c} | diskon={diskon}")),
+        (Some(c), None, false) => Some(c),
+        (None, Some(cid), true) => Some(format!("customer_id={cid} | diskon={diskon}")),
+        (None, Some(cid), false) => Some(format!("customer_id={cid}")),
+        (None, None, true) => Some(format!("diskon={diskon}")),
+        (None, None, false) => None,
+    };
+
+    tx.execute(
+        "INSERT INTO transaksi (tipe, total, metode_bayar, catatan, pajak_nominal, biaya_layanan,
+             ongkir, sales_id, dibayar, user_id, client_tx_uuid, source_device_id, stock_warning)
+         VALUES ('penjualan', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            total_final,
+            metode,
+            catatan_final,
+            pajak,
+            biaya,
+            ongkir_val,
+            sales_id,
+            dibayar_val,
+            user_id,
+            opts.client_tx_uuid.map(str::trim).filter(|s| !s.is_empty()),
+            opts.source_device_id,
+            if stock_warning { 1 } else { 0 }
+        ],
+    )?;
+    let transaksi_id: i64 = tx.last_insert_rowid();
+
+    for (produk_id, qty, harga, subtotal) in item_rows {
+        tx.execute(
+            "INSERT INTO transaksi_item (transaksi_id, produk_id, qty, harga_satuan, subtotal)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![transaksi_id, produk_id, qty, harga, subtotal],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(LanSaleResult {
+        transaksi_id,
+        total: total_final,
+        already_synced: false,
+        stock_warning,
+    })
+}
+
 #[tauri::command]
 pub fn buat_transaksi_penjualan(
+    app: tauri::AppHandle,
     state: State<DbState>,
     auth: State<AuthState>,
     items: Vec<ItemInput>,
@@ -71,109 +300,59 @@ pub fn buat_transaksi_penjualan(
         metode_bayar
     ));
     let mut conn = state.0.lock().map_err(|e| e.to_string())?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "android"))]
+    let mode_is_server = conn
+        .query_row("SELECT mode FROM app_runtime_config WHERE id = 1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .map(|mode| mode == "server")
+        .unwrap_or(false);
 
-    let mut total: i64 = 0;
-    let mut item_rows = Vec::new();
-
-    for item in &items {
-        if item.qty <= 0 {
-            return Err("Qty item harus lebih besar dari 0".into());
-        }
-        // Ambil harga aktif dari DB. Jika satuan pilihan dipakai, backend validasi dari JSON produk.
-        let (harga_base, stok, nama, satuan_multi): (i64, i64, String, Option<String>) = tx
-            .query_row(
-                "SELECT CASE
-                    WHEN COALESCE(harga_diskon,0) > 0
-                     AND (diskon_berlaku_sampai IS NULL OR diskon_berlaku_sampai >= date('now'))
-                    THEN harga_diskon ELSE harga_jual END,
-                    stok, nama, satuan_multi
-                 FROM produk WHERE id = ?1 AND is_active = 1",
-                params![item.produk_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .map_err(|_| format!("Produk ID {} tidak ditemukan", item.produk_id))?;
-
-        let mut harga_jual = harga_base;
-        let mut qty_stok = item.qty;
-        if let Some(unit) = item
-            .satuan_pilihan
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let rules: Vec<SatuanRule> = satuan_multi
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_default();
-            let rule = rules
-                .into_iter()
-                .find(|r| r.satuan.eq_ignore_ascii_case(unit))
-                .ok_or_else(|| format!("Satuan {unit} tidak valid untuk {nama}"))?;
-            if rule.konversi <= 0 || rule.harga_jual <= 0 {
-                return Err(format!("Aturan satuan {unit} tidak valid"));
-            }
-            harga_jual = rule.harga_jual;
-            qty_stok = item.qty * rule.konversi;
-        }
-
-        if stok < qty_stok {
-            return Err(format!("Stok {} tidak cukup (tersedia: {})", nama, stok));
-        }
-
-        let subtotal = harga_jual.checked_mul(item.qty).ok_or("Subtotal melebihi batas angka")?;
-        total = total.checked_add(subtotal).ok_or("Total transaksi melebihi batas angka")?;
-        item_rows.push((item.produk_id, item.qty, harga_jual, subtotal));
-
-        // Kurangi stok dasar: satuan besar dikonversi ke stok dasar produk.
-        tx.execute(
-            "UPDATE produk SET stok = stok - ?1, updated_at = datetime('now') WHERE id = ?2",
-            params![qty_stok, item.produk_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
-    // Diskon dan customer disimpan di catatan agar tidak mengubah skema transaksi lama.
-    // ponytail: pindah ke kolom terpisah jika laporan per-customer/diskon jadi kebutuhan wajib.
-    let diskon = diskon_nominal.unwrap_or(0).max(0).min(total);
-    // Biaya tambahan KasGo Phase 1: pajak, service charge, ongkir ditambahkan ke total final.
-    let pajak = pajak_nominal.unwrap_or(0).max(0);
-    let biaya = biaya_layanan.unwrap_or(0).max(0);
-    let ongkir_val = ongkir.unwrap_or(0).max(0);
-    let total_final = total - diskon + pajak + biaya + ongkir_val;
-    let dibayar_val = dibayar.unwrap_or(0).max(0);
-    let catatan_final = match (catatan, customer_id, diskon > 0) {
-        (Some(c), Some(cid), true) => Some(format!("{c} | customer_id={cid} | diskon={diskon}")),
-        (Some(c), Some(cid), false) => Some(format!("{c} | customer_id={cid}")),
-        (Some(c), None, true) => Some(format!("{c} | diskon={diskon}")),
-        (Some(c), None, false) => Some(c),
-        (None, Some(cid), true) => Some(format!("customer_id={cid} | diskon={diskon}")),
-        (None, Some(cid), false) => Some(format!("customer_id={cid}")),
-        (None, None, true) => Some(format!("diskon={diskon}")),
-        (None, None, false) => None,
-    };
-
-    tx.execute(
-        "INSERT INTO transaksi (tipe, total, metode_bayar, catatan, pajak_nominal, biaya_layanan, ongkir, sales_id, dibayar, user_id)
-         VALUES ('penjualan', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![total_final, metode_bayar, catatan_final, pajak, biaya, ongkir_val, sales_id, dibayar_val, user_id],
+    let result = create_sale_transaction(
+        &mut conn,
+        &items,
+        &metode_bayar,
+        catatan,
+        diskon_nominal,
+        customer_id,
+        pajak_nominal,
+        biaya_layanan,
+        ongkir,
+        sales_id,
+        dibayar,
+        user_id,
+        SaleOptions {
+            require_stock: true,
+            ..SaleOptions::default()
+        },
     )
     .map_err(|e| e.to_string())?;
-    let transaksi_id: i64 = tx.last_insert_rowid();
 
-    for (produk_id, qty, harga, subtotal) in item_rows {
-        tx.execute(
-            "INSERT INTO transaksi_item (transaksi_id, produk_id, qty, harga_satuan, subtotal)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![transaksi_id, produk_id, qty, harga, subtotal],
-        )
-        .map_err(|e| e.to_string())?;
+    // Lepas lock DB sebelum emit event: helper event membaca `DbState` lagi.
+    drop(conn);
+
+    #[cfg(not(target_os = "android"))]
+    if mode_is_server {
+        let kasir_nama = session_user
+            .as_ref()
+            .map(|u| u.nama_lengkap.clone().unwrap_or_else(|| u.username.clone()));
+        let produk_ids: Vec<i64> = items.iter().map(|item| item.produk_id).collect();
+        crate::lan_server::events::try_emit_local_transaction(
+            &app,
+            result.transaksi_id,
+            result.total,
+            metode_bayar.trim().to_ascii_lowercase(),
+            kasir_nama,
+            result.stock_warning,
+            &produk_ids,
+        );
     }
+    #[cfg(target_os = "android")]
+    let _ = &app;
 
-    tx.commit().map_err(|e| e.to_string())?;
     Ok(TransaksiResult {
-        transaksi_id,
-        total: total_final,
+        transaksi_id: result.transaksi_id,
+        total: result.total,
     })
 }
 

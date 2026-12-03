@@ -13,7 +13,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
  *   Jika onClick disediakan, kartu akan memiliki kursor pointer dan bisa diklik.
  * - `children`: konten halaman
  */
-export function PageShell({ eyebrow, title, description, actions, stats = [], children }) {
+export function PageShell({ eyebrow, title, description, actions, stats = [], loading = false, children }) {
   return (
     <div className="sales-page">
       <header className="sales-page__header">
@@ -22,7 +22,7 @@ export function PageShell({ eyebrow, title, description, actions, stats = [], ch
           <h1 className="text-headline-lg">{title}</h1>
           {description && <p className="text-body-md sales-page__subtitle">{description}</p>}
         </div>
-        {actions && <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{actions}</div>}
+        {actions && <div className="sales-page__actions">{actions}</div>}
       </header>
 
       {stats.length > 0 && (
@@ -46,7 +46,11 @@ export function PageShell({ eyebrow, title, description, actions, stats = [], ch
         </section>
       )}
 
-      {children}
+      {loading ? (
+        <div className="loading-page"><div className="spinner" /></div>
+      ) : (
+        children
+      )}
     </div>
   );
 }
@@ -158,7 +162,7 @@ export function DataTable({ columns, rows, rowKey, sortable, sortBy, sortOrder, 
           {rows.map((row, index) => (
             <tr key={rowKey ? rowKey(row, index) : index}>
               {columns.map((column) => (
-                <td key={column.key} style={column.align ? { textAlign: column.align } : undefined}>
+                <td key={column.key} data-label={column.label} style={column.align ? { textAlign: column.align } : undefined}>
                   {column.render ? column.render(row, index) : row[column.key] ?? "-"}
                 </td>
               ))}

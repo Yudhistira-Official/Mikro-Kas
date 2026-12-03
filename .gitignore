@@ -12,10 +12,21 @@ src-tauri/gen/android/*
 !src-tauri/gen/android/app/
 src-tauri/gen/android/app/*
 !src-tauri/gen/android/app/src/
+# Optimasi ukuran/rilis APK harus ikut repo, bukan hasil generate ulang.
+!src-tauri/gen/android/app/build.gradle.kts
+!src-tauri/gen/android/app/src/
 src-tauri/gen/android/app/src/*
 !src-tauri/gen/android/app/src/main/
 src-tauri/gen/android/app/src/main/*
 !src-tauri/gen/android/app/src/main/AndroidManifest.xml
+# Konfigurasi keamanan jaringan Android: ketat di Release, cleartext hanya di Debug.
+!src-tauri/gen/android/app/src/main/res/
+!src-tauri/gen/android/app/src/main/res/xml/
+!src-tauri/gen/android/app/src/main/res/xml/network_security_config.xml
+!src-tauri/gen/android/app/src/debug/
+!src-tauri/gen/android/app/src/debug/res/
+!src-tauri/gen/android/app/src/debug/res/xml/
+!src-tauri/gen/android/app/src/debug/res/xml/network_security_config.xml
 src-tauri/target/
 
 # Environment variables
@@ -57,3 +68,11 @@ dist/
 *.db-journal
 *.db-wal
 *.db-shm
+
+# Serena MCP local cache, logs, and local overrides
+.serena/cache/
+.serena/logs/
+.serena/project.local.yml
+
+# Codebase Memory MCP local persistence
+.codebase-memory/

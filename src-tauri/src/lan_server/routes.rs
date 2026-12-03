@@ -1,0 +1,794 @@
+//! REST API MikroKas Server (Axum).
+
+use super::auth::{self, LoginRequest, PairingVerifyRequest, SessionAuth};
+use super::events::LanEvent;
+use super::{with_db, ApiError, LanServerState};
+use axum::http::HeaderMap;
+use axum::{
+    extract::{ConnectInfo, Path, Query, State},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::Engine;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+
+const LOGO_MAX_BYTES: u64 = 200 * 1024;
+
+pub fn build_router(state: LanServerState) -> Router {
+    let cors = tower_http::cors::CorsLayer::permissive();
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/pairing/verify", post(pairing_verify))
+        .route("/api/auth/login", post(login))
+        .route("/api/auth/logout", post(logout))
+        .route("/api/catalog/sync", get(catalog_sync))
+        .route("/api/transactions", post(create_transaction))
+        .route("/api/monitoring/summary", get(monitoring_summary))
+        .route("/api/monitoring/transactions", get(monitoring_transactions))
+        .route(
+            "/api/monitoring/transactions/:id",
+            get(monitoring_transaction_detail),
+        )
+        .route("/api/monitoring/low-stock", get(monitoring_low_stock))
+        .route("/ws/events", get(super::ws::ws_handler))
+        .layer(cors)
+        .with_state(state)
+}
+
+pub fn bearer_token(headers: &HeaderMap) -> Result<String, ApiError> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::unauthorized("Header Authorization: Bearer <token> wajib"))
+}
+
+pub async fn authenticate_headers(
+    state: &LanServerState,
+    headers: &HeaderMap,
+) -> Result<SessionAuth, ApiError> {
+    let token = bearer_token(headers)?;
+    with_db(&state.app, move |conn| auth::authenticate(conn, &token)).await
+}
+
+fn require_role(session: &SessionAuth, allowed: &[&str]) -> Result<(), ApiError> {
+    if allowed.contains(&session.role.as_str()) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden("Role tidak diizinkan untuk endpoint ini"))
+    }
+}
+
+async fn health(State(state): State<LanServerState>) -> Result<Json<Value>, ApiError> {
+    let store_name = with_db(&state.app, |conn| Ok(auth::store_name(conn))).await?;
+    Ok(Json(json!({
+        "status": "ok",
+        "app": "mikrokas",
+        "version": auth::SERVER_VERSION,
+        "store_name": store_name,
+        "server_time": chrono::Utc::now().to_rfc3339(),
+    })))
+}
+
+async fn pairing_verify(
+    State(state): State<LanServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<PairingVerifyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = addr.ip().to_string();
+    if !state.rate.allow(&ip) {
+        return Err(ApiError::too_many_requests(
+            "Terlalu banyak percobaan pairing. Coba lagi beberapa menit.",
+        ));
+    }
+    let ip_for_auth = ip.clone();
+    let result = with_db(&state.app, move |conn| {
+        auth::verify_pairing(conn, &req, Some(ip_for_auth.as_str()))
+    })
+    .await;
+    if result.is_err() {
+        state.rate.record_failure(&ip);
+    }
+    let paired = result?;
+    Ok(Json(json!(paired)))
+}
+
+async fn login(
+    State(state): State<LanServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<LoginRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let ip = addr.ip().to_string();
+    if !state.rate.allow(&ip) {
+        return Err(ApiError::too_many_requests(
+            "Terlalu banyak percobaan login. Coba lagi beberapa menit.",
+        ));
+    }
+    let ip_for_auth = ip.clone();
+    let result = with_db(&state.app, move |conn| {
+        auth::login_lan(conn, &req, Some(ip_for_auth.as_str()))
+    })
+    .await;
+    if result.is_err() {
+        state.rate.record_failure(&ip);
+    }
+    let login = result?;
+    Ok(Json(json!(login)))
+}
+
+async fn logout(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let token = bearer_token(&headers)?;
+    let token_for_auth = token.clone();
+    with_db(&state.app, move |conn| {
+        auth::authenticate(conn, &token_for_auth)
+    })
+    .await?;
+    let token_hash = auth::sha256_hex(&token);
+    with_db(&state.app, move |conn| {
+        conn.execute(
+            "UPDATE lan_sessions SET revoked_at = datetime('now')
+             WHERE token_hash = ?1 AND revoked_at IS NULL",
+            params![token_hash],
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({ "logged_out": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CatalogSyncQuery {
+    #[serde(default)]
+    since: Option<String>,
+}
+
+/// Normalisasi `?since` ke UTC `%Y-%m-%d %H:%M:%S`; `None` bila kosong/`None`.
+pub(crate) fn parse_since(value: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Ok(Some(
+            parsed
+                .with_timezone(&chrono::Utc)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+        ));
+    }
+    if let Ok(parsed) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+        // Tanpa offset dianggap UTC agar selaras dengan `datetime('now')` SQLite.
+        return Ok(Some(parsed.format("%Y-%m-%d %H:%M:%S").to_string()));
+    }
+    Err(ApiError::bad_request(format!(
+        "Format since tidak valid (RFC3339 atau YYYY-MM-DD HH:MM:SS): {raw}"
+    )))
+}
+
+async fn catalog_sync(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<CatalogSyncQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let session = authenticate_headers(&state, &headers).await?;
+    require_role(&session, &["kasir", "admin", "supervisor"])?;
+    let since = parse_since(query.since.as_deref())?;
+
+    let payload = with_db(&state.app, move |conn| {
+        Ok(json!({
+            "synced_at": chrono::Utc::now().to_rfc3339(),
+            "toko": toko_payload(conn)?,
+            "kategori": kategori_payload(conn)?,
+            "produk": produk_payload(conn, since.as_deref())?,
+        }))
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+fn toko_payload(conn: &Connection) -> Result<Value, ApiError> {
+    let logo_base64: Option<String> = conn
+        .query_row("SELECT logo_path FROM toko WHERE id = 1", [], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .optional()
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .flatten()
+        .and_then(|path| {
+            let meta = std::fs::metadata(&path).ok()?;
+            if meta.len() > LOGO_MAX_BYTES {
+                return None;
+            }
+            let bytes = std::fs::read(&path).ok()?;
+            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+        });
+
+    let toko = conn
+        .query_row(
+            "SELECT id, nama_toko, qris_statis, alamat, telepon, email, website, npwp, deskripsi
+             FROM toko WHERE id = 1",
+            [],
+            |row| {
+                // Path filesystem lokal Server tidak pernah diekspos ke client.
+                Ok(json!({
+                    "nama_toko": row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    "qris_statis": row.get::<_, Option<String>>(2)?,
+                    "alamat": row.get::<_, Option<String>>(3)?,
+                    "telepon": row.get::<_, Option<String>>(4)?,
+                    "email": row.get::<_, Option<String>>(5)?,
+                    "website": row.get::<_, Option<String>>(6)?,
+                    "npwp": row.get::<_, Option<String>>(7)?,
+                    "deskripsi": row.get::<_, Option<String>>(8)?,
+                    "logo_base64": Value::Null,
+                }))
+            },
+        )
+        .optional()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let mut toko = toko.unwrap_or_else(|| json!({
+        "nama_toko": "MikroKas",
+        "qris_statis": Value::Null,
+        "alamat": Value::Null,
+        "telepon": Value::Null,
+        "email": Value::Null,
+        "website": Value::Null,
+        "npwp": Value::Null,
+        "deskripsi": Value::Null,
+        "logo_base64": Value::Null,
+    }));
+    if let Some(logo) = logo_base64 {
+        toko["logo_base64"] = Value::String(logo);
+    }
+    // logo_path & qris_foto_path TIDAK pernah diekspos ke client.
+    Ok(toko)
+}
+
+fn kategori_payload(conn: &Connection) -> Result<Value, ApiError> {
+    let mut stmt = conn
+        .prepare("SELECT id, nama FROM kategori ORDER BY nama")
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "nama": row.get::<_, String>(1)?,
+            }))
+        })
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+    }
+    Ok(Value::Array(out))
+}
+
+pub(super) fn produk_payload(conn: &Connection, since: Option<&str>) -> Result<Value, ApiError> {
+    let sql = if since.is_some() {
+        "SELECT id, kategori_id, nama, sku, kata_kunci, satuan, harga_beli, harga_jual,
+                stok, stok_minimum, COALESCE(harga_diskon,0), diskon_berlaku_sampai,
+                satuan_multi, merek, tipe_item, rak, kode_item
+         FROM produk WHERE is_active = 1 AND updated_at >= ?1 ORDER BY nama"
+    } else {
+        "SELECT id, kategori_id, nama, sku, kata_kunci, satuan, harga_beli, harga_jual,
+                stok, stok_minimum, COALESCE(harga_diskon,0), diskon_berlaku_sampai,
+                satuan_multi, merek, tipe_item, rak, kode_item
+         FROM produk WHERE is_active = 1 ORDER BY nama"
+    };
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "kategori_id": row.get::<_, Option<i64>>(1)?,
+                "nama": row.get::<_, String>(2)?,
+                "sku": row.get::<_, Option<String>>(3)?,
+                "kata_kunci": row.get::<_, Option<String>>(4)?,
+                "satuan": row.get::<_, String>(5)?,
+                "harga_beli": row.get::<_, i64>(6)?,
+                "harga_jual": row.get::<_, i64>(7)?,
+                "stok": row.get::<_, i64>(8)?,
+                "stok_minimum": row.get::<_, i64>(9)?,
+                "harga_diskon": row.get::<_, i64>(10)?,
+                "diskon_berlaku_sampai": row.get::<_, Option<String>>(11)?,
+                "satuan_multi": row.get::<_, Option<String>>(12)?,
+                "merek": row.get::<_, Option<String>>(13)?,
+                "tipe_item": row.get::<_, Option<String>>(14)?,
+                "rak": row.get::<_, Option<String>>(15)?,
+                "kode_item": row.get::<_, Option<String>>(16)?,
+            }))
+    };
+    let rows = match since {
+        Some(since) => stmt.query_map(params![since], map_row),
+        None => stmt.query_map([], map_row),
+    }
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+    }
+    Ok(Value::Array(out))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LanItemRequest {
+    pub produk_id: i64,
+    pub qty: i64,
+    #[serde(default)]
+    pub satuan_pilihan: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTransactionRequest {
+    #[serde(default)]
+    pub client_tx_uuid: Option<String>,
+    pub items: Vec<LanItemRequest>,
+    pub metode_bayar: String,
+    #[serde(default)]
+    pub catatan: Option<String>,
+    #[serde(default)]
+    pub dibayar: Option<i64>,
+    #[serde(default)]
+    pub diskon_nominal: Option<i64>,
+    #[serde(default)]
+    pub pajak_nominal: Option<i64>,
+    #[serde(default)]
+    pub biaya_layanan: Option<i64>,
+    #[serde(default)]
+    pub ongkir: Option<i64>,
+    #[serde(default)]
+    pub customer_id: Option<i64>,
+    #[serde(default)]
+    pub sales_id: Option<i64>,
+}
+
+async fn create_transaction(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTransactionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let session = authenticate_headers(&state, &headers).await?;
+    require_role(&session, &["kasir", "admin", "supervisor"])?;
+    if req.items.is_empty() {
+        return Err(ApiError::bad_request("items wajib berisi minimal 1 item"));
+    }
+    let metode = auth::normalize_metode_bayar(&req.metode_bayar)?;
+    let metode_for_db = metode.clone();
+    let items: Vec<crate::models::transaksi::ItemInput> = req
+        .items
+        .iter()
+        .map(|item| crate::models::transaksi::ItemInput {
+            produk_id: item.produk_id,
+            qty: item.qty,
+            satuan_pilihan: item.satuan_pilihan.clone(),
+            harga_beli: None,
+        })
+        .collect();
+    let produk_ids: Vec<i64> = req.items.iter().map(|item| item.produk_id).collect();
+    let user_id = session.user_id;
+    let device_id = session.device_id.clone();
+
+    let (sale, kasir_nama, depleted) = with_db(&state.app, move |conn| {
+        let sale = crate::commands::transaksi_cmd::create_sale_transaction(
+            conn,
+            &items,
+            &metode_for_db,
+            req.catatan.clone(),
+            req.diskon_nominal,
+            req.customer_id,
+            req.pajak_nominal,
+            req.biaya_layanan,
+            req.ongkir,
+            req.sales_id,
+            req.dibayar,
+            Some(user_id),
+            crate::commands::transaksi_cmd::SaleOptions {
+                require_stock: false,
+                client_tx_uuid: req.client_tx_uuid.as_deref(),
+                source_device_id: Some(device_id.as_str()),
+            },
+        )?;
+
+        let kasir_nama: String = conn
+            .query_row(
+                "SELECT COALESCE(NULLIF(nama_lengkap,''), username) FROM users WHERE id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .unwrap_or_default();
+
+        let mut depleted = Vec::new();
+        if !sale.already_synced {
+            let mut seen = Vec::new();
+            for produk_id in produk_ids {
+                if seen.contains(&produk_id) {
+                    continue;
+                }
+                seen.push(produk_id);
+                if let Ok((id, nama, stok, stok_minimum)) = conn.query_row(
+                    "SELECT id, nama, stok, COALESCE(stok_minimum,0) FROM produk WHERE id = ?1",
+                    params![produk_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                ) {
+                    if stok <= stok_minimum {
+                        depleted.push(json!({
+                            "produk_id": id,
+                            "nama": nama,
+                            "stok": stok,
+                            "stok_minimum": stok_minimum,
+                            "status": if stok <= 0 { "habis" } else { "menipis" },
+                        }));
+                    }
+                }
+            }
+        }
+        Ok((sale, kasir_nama, depleted))
+    })
+    .await?;
+
+    if !sale.already_synced {
+        state.bus.publish(LanEvent::new(
+            "transaction.created",
+            json!({
+                "transaksi_id": sale.transaksi_id,
+                "total": sale.total,
+                "metode_bayar": metode,
+                "kasir_nama": kasir_nama,
+                "source_device_id": session.device_id,
+                "stock_warning": sale.stock_warning,
+            }),
+        ));
+        for data in depleted {
+            state.bus.publish(LanEvent::new("stock.updated", data));
+        }
+    }
+
+    Ok(Json(json!({
+        "transaksi_id": sale.transaksi_id,
+        "total": sale.total,
+        "already_synced": sale.already_synced,
+        "stock_warning": sale.stock_warning,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TanggalQuery {
+    #[serde(default)]
+    tanggal: Option<String>,
+}
+
+fn tanggal_or_today(value: Option<String>) -> String {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string())
+}
+
+async fn monitoring_summary(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<TanggalQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let session = authenticate_headers(&state, &headers).await?;
+    require_role(&session, &["admin", "supervisor"])?;
+    let tanggal = tanggal_or_today(query.tanggal);
+
+    let payload = with_db(&state.app, move |conn| {
+        let (total_penjualan, jumlah_transaksi): (i64, i64) = conn
+            .query_row(
+                "SELECT COALESCE(SUM(total),0), COUNT(*) FROM transaksi
+                 WHERE tipe = 'penjualan' AND date(tanggal) = ?1",
+                params![tanggal],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT metode_bayar, COUNT(*), COALESCE(SUM(total),0) FROM transaksi
+                 WHERE tipe = 'penjualan' AND date(tanggal) = ?1
+                 GROUP BY metode_bayar ORDER BY metode_bayar",
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![tanggal], |row| {
+                Ok(json!({
+                    "metode": row.get::<_, String>(0)?,
+                    "jumlah": row.get::<_, i64>(1)?,
+                    "total": row.get::<_, i64>(2)?,
+                }))
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut metode = Vec::new();
+        for row in rows {
+            metode.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+        }
+
+        let low_stock_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM produk
+                 WHERE is_active = 1 AND stok > 0 AND stok <= COALESCE(stok_minimum,0)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let out_of_stock_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM produk WHERE is_active = 1 AND stok <= 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+
+        Ok(json!({
+            "tanggal": tanggal,
+            "total_penjualan": total_penjualan,
+            "jumlah_transaksi": jumlah_transaksi,
+            "metode_bayar": metode,
+            "low_stock_count": low_stock_count,
+            "out_of_stock_count": out_of_stock_count,
+        }))
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+#[derive(Debug, Deserialize)]
+struct TransactionsQuery {
+    #[serde(default)]
+    tanggal: Option<String>,
+    #[serde(default)]
+    kasir_id: Option<i64>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+fn map_monitoring_transaction(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "no_nota": row.get::<_, i64>(1)?,
+        "total": row.get::<_, i64>(2)?,
+        "metode_bayar": row.get::<_, String>(3)?,
+        "kasir_nama": row.get::<_, Option<String>>(4)?,
+        "source_device_id": row.get::<_, Option<String>>(5)?,
+        "stock_warning": row.get::<_, i64>(6)? != 0,
+        "created_at": row.get::<_, String>(7)?,
+    }))
+}
+
+async fn monitoring_transactions(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<TransactionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let session = authenticate_headers(&state, &headers).await?;
+    require_role(&session, &["admin", "supervisor"])?;
+    let tanggal = tanggal_or_today(query.tanggal);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let kasir_id = query.kasir_id;
+
+    let payload = with_db(&state.app, move |conn| {
+        let mut sql = String::from(
+            "WITH Ranked AS (
+                 SELECT id, ROW_NUMBER() OVER (
+                     PARTITION BY strftime('%Y-%m', tanggal) ORDER BY id ASC
+                 ) AS no_nota
+                 FROM transaksi
+             )
+             SELECT t.id, r.no_nota, t.total, t.metode_bayar,
+                    COALESCE(NULLIF(u.nama_lengkap,''), u.username) AS kasir_nama,
+                    t.source_device_id, COALESCE(t.stock_warning,0), t.created_at
+             FROM transaksi t
+             JOIN Ranked r ON r.id = t.id
+             LEFT JOIN users u ON u.id = t.user_id
+             WHERE t.tipe = 'penjualan' AND date(t.tanggal) = ?1",
+        );
+        if kasir_id.is_some() {
+            sql.push_str(" AND t.user_id = ?2");
+        }
+        sql.push_str(&format!(" ORDER BY t.id DESC LIMIT {limit} OFFSET {offset}"));
+
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mapped = if let Some(kasir) = kasir_id {
+            stmt.query_map(params![tanggal, kasir], map_monitoring_transaction)
+        } else {
+            stmt.query_map(params![tanggal], map_monitoring_transaction)
+        }
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut items = Vec::new();
+        for row in mapped {
+            items.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+        }
+        drop(stmt);
+
+        let total: i64 = if let Some(kasir) = kasir_id {
+            conn.query_row(
+                "SELECT COUNT(*) FROM transaksi
+                 WHERE tipe = 'penjualan' AND date(tanggal) = ?1 AND user_id = ?2",
+                params![tanggal, kasir],
+                |row| row.get(0),
+            )
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM transaksi
+                 WHERE tipe = 'penjualan' AND date(tanggal) = ?1",
+                params![tanggal],
+                |row| row.get(0),
+            )
+        }
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        Ok(json!({ "items": items, "total": total }))
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+async fn monitoring_transaction_detail(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Path(transaksi_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let session = authenticate_headers(&state, &headers).await?;
+    require_role(&session, &["admin", "supervisor"])?;
+
+    let payload = with_db(&state.app, move |conn| {
+        let header = conn
+            .query_row(
+                "WITH Ranked AS (
+                     SELECT id, ROW_NUMBER() OVER (
+                         PARTITION BY strftime('%Y-%m', tanggal) ORDER BY id ASC
+                     ) AS no_nota
+                     FROM transaksi
+                 )
+                 SELECT t.id, r.no_nota, t.tipe, t.total, t.metode_bayar, t.catatan,
+                        t.tanggal, t.created_at, COALESCE(t.pajak_nominal,0),
+                        COALESCE(t.biaya_layanan,0), COALESCE(t.ongkir,0),
+                        COALESCE(t.dibayar,0), t.user_id,
+                        COALESCE(NULLIF(u.nama_lengkap,''), u.username),
+                        t.source_device_id, COALESCE(t.stock_warning,0), t.client_tx_uuid,
+                        t.supplier_id, s.nama, t.sales_id, sl.nama
+                 FROM transaksi t
+                 JOIN Ranked r ON r.id = t.id
+                 LEFT JOIN users u ON u.id = t.user_id
+                 LEFT JOIN supplier s ON s.id = t.supplier_id
+                 LEFT JOIN sales sl ON sl.id = t.sales_id
+                 WHERE t.id = ?1",
+                params![transaksi_id],
+                |row| {
+                    // Bentuk header selaras dengan models::transaksi::Transaksi + field LAN.
+                    Ok(json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "no_nota": row.get::<_, i64>(1)?,
+                        "tipe": row.get::<_, String>(2)?,
+                        "total": row.get::<_, i64>(3)?,
+                        "metode_bayar": row.get::<_, String>(4)?,
+                        "catatan": row.get::<_, Option<String>>(5)?,
+                        "tanggal": row.get::<_, String>(6)?,
+                        "created_at": row.get::<_, String>(7)?,
+                        "pajak_nominal": row.get::<_, i64>(8)?,
+                        "biaya_layanan": row.get::<_, i64>(9)?,
+                        "ongkir": row.get::<_, i64>(10)?,
+                        "dibayar": row.get::<_, i64>(11)?,
+                        "user_id": row.get::<_, Option<i64>>(12)?,
+                        "kasir_nama": row.get::<_, Option<String>>(13)?,
+                        "source_device_id": row.get::<_, Option<String>>(14)?,
+                        "stock_warning": row.get::<_, i64>(15)? != 0,
+                        "client_tx_uuid": row.get::<_, Option<String>>(16)?,
+                        "supplier_id": row.get::<_, Option<i64>>(17)?,
+                        "supplier_nama": row.get::<_, Option<String>>(18)?,
+                        "sales_id": row.get::<_, Option<i64>>(19)?,
+                        "sales_nama": row.get::<_, Option<String>>(20)?,
+                        "status": Value::Null,
+                        "sisa": Value::Null,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .ok_or_else(|| ApiError::not_found(format!("Transaksi #{transaksi_id} tidak ditemukan")))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT ti.id, ti.produk_id, COALESCE(p.nama,''), ti.qty, ti.harga_satuan, ti.subtotal
+                 FROM transaksi_item ti
+                 LEFT JOIN produk p ON p.id = ti.produk_id
+                 WHERE ti.transaksi_id = ?1 ORDER BY ti.id",
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![transaksi_id], |row| {
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "produk_id": row.get::<_, i64>(1)?,
+                    "produk_nama": row.get::<_, String>(2)?,
+                    "qty": row.get::<_, i64>(3)?,
+                    "harga_satuan": row.get::<_, i64>(4)?,
+                    "subtotal": row.get::<_, i64>(5)?,
+                }))
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+        }
+
+        Ok(json!({ "header": header, "items": items }))
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+#[derive(Debug, Deserialize)]
+struct LimitQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn monitoring_low_stock(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<LimitQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let session = authenticate_headers(&state, &headers).await?;
+    require_role(&session, &["admin", "supervisor"])?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+
+    let payload = with_db(&state.app, move |conn| {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT id, nama, sku, stok, COALESCE(stok_minimum,0) FROM produk
+                 WHERE is_active = 1 AND stok <= COALESCE(stok_minimum,0)
+                 ORDER BY stok ASC, nama ASC LIMIT {limit}"
+            ))
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let stok: i64 = row.get(3)?;
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "nama": row.get::<_, String>(1)?,
+                    "sku": row.get::<_, Option<String>>(2)?,
+                    "stok": stok,
+                    "stok_minimum": row.get::<_, i64>(4)?,
+                    "status": if stok <= 0 { "habis" } else { "menipis" },
+                }))
+            })
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+        }
+        Ok(json!({ "items": items }))
+    })
+    .await?;
+    Ok(Json(payload))
+}

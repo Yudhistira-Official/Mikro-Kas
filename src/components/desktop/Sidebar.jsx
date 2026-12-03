@@ -106,12 +106,14 @@ const menuSections = [
     items: [
       { path: "/users", label: "Data User", icon: "manage_accounts", desc: "Kelola akun pengguna, hak akses, dan PIN kasir" },
       { path: "/toko", label: "Data Perusahaan", icon: "storefront", desc: "Nama toko, alamat, logo, identitas, dan profil QRIS" },
+      { path: "/jaringan", label: "Jaringan & Perangkat", icon: "lan", desc: "Mode Server/Client LAN, QR Pairing HP Admin, dan perangkat terhubung" },
       { path: "/sistem", label: "Sistem", icon: "tune", desc: "Pengaturan UI, tema, tampilan jendela, fullscreen, windowed, printer, scanner barcode" },
       { path: "/nomor-transaksi", label: "Setting Nomor", icon: "tag", desc: "Format dan penomoran otomatis transaksi" },
       { path: "/pajak", label: "Pengaturan PPN", icon: "receipt", desc: "Konfigurasi tarif dan mode PPN (include/exclude/non)" },
       { path: "/backup-restore", label: "Backup & Restore", icon: "cloud_upload", desc: "Ekspor dan impor data cadangan database" },
       { path: "/database-maintenance", label: "Pengaturan Database", icon: "storage", desc: "Pemeliharaan dan optimasi database SQLite" },
       { path: "/log", label: "Log Sistem", icon: "article", desc: "Rekam jejak aktivitas dan error sistem" },
+      { path: "/update", label: "Update Aplikasi", icon: "system_update", desc: "Periksa & pasang versi terbaru dari GitHub, lalu restart" },
     ],
   },
 ];

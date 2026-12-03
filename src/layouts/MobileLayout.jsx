@@ -1,20 +1,53 @@
-import { useRef } from "react";
-import { Outlet, NavLink, useLocation, useNavigate } from "react-router-dom";
+import { useRef, useState } from "react";
+import { Outlet, NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import LogoMark from "../components/LogoMark";
+import { canAccessPath } from "../utils/permissions";
 
-const navItems = [
+const standardNavItems = [
   { path: "/", label: "Dashboard", icon: "dashboard" },
   { path: "/transaksi", label: "Kasir", icon: "point_of_sale" },
   { path: "/qris", label: "QRIS", icon: "qr_code_2" },
-  { path: "/profile", label: "Lainnya", icon: "more_vert" },
 ];
 
-export default function MobileLayout() {
+const clientMobileNavItems = [
+  { path: "/?tab=ringkasan", tab: "ringkasan", label: "Ringkasan", icon: "monitoring" },
+  { path: "/?tab=riwayat", tab: "riwayat", label: "Riwayat", icon: "receipt_long" },
+  { path: "/?tab=stok", tab: "stok", label: "Stok", icon: "inventory_2" },
+  { path: "/?tab=server", tab: "server", label: "Server", icon: "dns" },
+];
+
+const drawerRoutes = [
+  { path: "/produk", label: "Produk & Stok", icon: "inventory_2" },
+  { path: "/riwayat", label: "Riwayat Transaksi", icon: "receipt_long" },
+  { path: "/laporan", label: "Laporan", icon: "bar_chart" },
+  { path: "/keuangan", label: "Keuangan", icon: "account_balance_wallet" },
+  { path: "/kas", label: "Kas", icon: "payments" },
+  { path: "/pembelian", label: "Pembelian", icon: "shopping_bag" },
+  { path: "/customer", label: "Pelanggan", icon: "group" },
+  { path: "/supplier", label: "Supplier", icon: "local_shipping" },
+  { path: "/toko", label: "Informasi Toko", icon: "storefront" },
+  { path: "/jaringan", label: "Jaringan & Perangkat", icon: "lan" },
+  { path: "/qris-setup", label: "Profil QRIS", icon: "qr_code" },
+  { path: "/users", label: "Data User", icon: "manage_accounts" },
+  { path: "/sistem", label: "Pengaturan Sistem", icon: "settings" },
+  { path: "/update", label: "Update Aplikasi", icon: "system_update" },
+];
+
+export default function MobileLayout({ currentUser, onLogout, loggingOut, runtimeMode = "standalone" }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const activeTab = searchParams.get("tab") || "ringkasan";
   const touchStart = useRef(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
-  const currentIndex = navItems.findIndex((item) => item.path === location.pathname);
+  const isClientMobile = runtimeMode === "client_mobile";
+  const navItems = isClientMobile ? clientMobileNavItems : standardNavItems;
+  const currentIndex = isClientMobile
+    ? navItems.findIndex((item) => item.tab === activeTab)
+    : navItems.findIndex((item) => item.path === location.pathname);
+
+  const allowedDrawerRoutes = drawerRoutes.filter((r) => canAccessPath(currentUser?.role, r.path));
 
   const onTouchStart = (event) => {
     const touch = event.touches[0];
@@ -33,29 +66,110 @@ export default function MobileLayout() {
     if (nextIndex >= 0 && nextIndex < navItems.length) navigate(navItems[nextIndex].path);
   };
 
+  const logoTarget = currentUser?.role === "kasir" ? "/transaksi" : "/";
+  const showProductSearch = !isClientMobile && canAccessPath(currentUser?.role, "/produk");
+
   return (
     <>
-      <header className="top-header">
-        <NavLink to="/toko" style={{ textDecoration: "none", display: "flex", alignItems: "center", gap: "8px" }}>
-          <LogoMark size={42} variant="wordmark" />
+      <header className="top-header mobile-top-header">
+        <NavLink to={logoTarget} style={{ textDecoration: "none", display: "flex", alignItems: "center", gap: "8px" }}>
+          <LogoMark size={38} variant="wordmark" />
         </NavLink>
-        <NavLink to="/produk" style={{ textDecoration: "none", color: "var(--color-primary)" }}>
-          <span className="material-symbols-outlined">search</span>
-        </NavLink>
+        <div className="mobile-top-header__right">
+          {currentUser && (
+            <span className="mobile-top-header__user" title={currentUser.nama_lengkap || currentUser.username}>
+              {currentUser.nama_lengkap || currentUser.username}
+            </span>
+          )}
+          {showProductSearch && (
+            <NavLink to="/produk" className="mobile-top-header__icon-btn" aria-label="Cari produk">
+              <span className="material-symbols-outlined">search</span>
+            </NavLink>
+          )}
+          {onLogout && (
+            <button
+              type="button"
+              className="btn-secondary mobile-top-header__logout"
+              onClick={onLogout}
+              disabled={loggingOut}
+            >
+              {loggingOut ? "Keluar…" : "Keluar"}
+            </button>
+          )}
+        </div>
       </header>
 
-      <main onTouchStart={onTouchStart} onTouchEnd={onTouchEnd} style={{ maxWidth: "480px", margin: "0 auto", padding: "1rem", touchAction: "pan-y", overflowX: "hidden" }}>
+      <main
+        className="mobile-main"
+        onTouchStart={onTouchStart}
+        onTouchEnd={onTouchEnd}
+      >
         <Outlet />
       </main>
 
-      <nav className="bottom-nav">
+      <nav className="bottom-nav mobile-bottom-nav" aria-label="Navigasi utama">
         {navItems.map((item) => (
-          <NavLink key={item.path} to={item.path} end={item.path === "/"} className={({ isActive }) => `nav-item${isActive ? " active" : ""}`}>
+          <NavLink
+            key={item.path}
+            to={item.path}
+            end={item.path === "/"}
+            className={({ isActive }) =>
+              `nav-item${isClientMobile ? (item.tab === activeTab ? " active" : "") : (isActive ? " active" : "")}`
+            }
+            onClick={() => setDrawerOpen(false)}
+          >
             <span className="material-symbols-outlined">{item.icon}</span>
             <span className="nav-label">{item.label}</span>
           </NavLink>
         ))}
+        {!isClientMobile && (
+          <button
+            type="button"
+            className={`nav-item nav-item--button${drawerOpen ? " active" : ""}`}
+            onClick={() => setDrawerOpen((prev) => !prev)}
+            aria-expanded={drawerOpen}
+          >
+            <span className="material-symbols-outlined">more_horiz</span>
+            <span className="nav-label">Lainnya</span>
+          </button>
+        )}
       </nav>
+
+      {drawerOpen && !isClientMobile && (
+        <div className="mobile-drawer-backdrop" onClick={() => setDrawerOpen(false)}>
+          <div className="mobile-drawer-sheet" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Menu lainnya">
+            <div className="mobile-drawer-handle" />
+            <div className="mobile-drawer-header">
+              <div>
+                <strong>{currentUser?.nama_lengkap || currentUser?.username || "Pengguna"}</strong>
+                <span>{currentUser?.role || "operator"}</span>
+              </div>
+              {onLogout && (
+                <button type="button" className="btn-secondary" onClick={onLogout} disabled={loggingOut}>
+                  <span className="material-symbols-outlined">logout</span>
+                  {loggingOut ? "Keluar…" : "Keluar"}
+                </button>
+              )}
+            </div>
+            <div className="mobile-drawer-grid">
+              {allowedDrawerRoutes.map((route) => (
+                <button
+                  key={route.path}
+                  type="button"
+                  className={`mobile-drawer-item${location.pathname === route.path ? " is-active" : ""}`}
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    navigate(route.path);
+                  }}
+                >
+                  <span className="material-symbols-outlined">{route.icon}</span>
+                  <span>{route.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

@@ -12,8 +12,10 @@ export default defineConfig(async () => ({
   // 1. prevent Vite from obscuring rust errors
   clearScreen: false,
   build: {
-    // Aktifkan source map untuk debugging error minified di WebView Android
-    sourcemap: true,
+    // Source map hanya untuk build debug (tauri dev / tauri build --debug).
+    // Build rilis tanpa .map: satu file .map berukuran ~9,8 MB dan ikut
+    // terbundel ke APK/installer tanpa manfaat di produksi.
+    sourcemap: process.env.TAURI_ENV_DEBUG === "true",
     // Satukan semua chunk dinamis ke bundle utama (Single JS File)
     // agar WebView lama tidak memicu error 'z is not a function' saat route loading.
     rollupOptions: {

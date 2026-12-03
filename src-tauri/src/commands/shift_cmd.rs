@@ -27,9 +27,10 @@ const ALLOWED_DENOMS: &[(i64, bool)] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        authorize_shift_close, buka_shift_persist, has_persisted_pecahan, pendapatan_aktual,
-        persisted_keys, require_authenticated_user, require_shift_access, total_akhir, total_awal,
-        validate_closing_rows, validate_qty, variance, CashCountRow,
+        _pendapatan_aktual as pendapatan_aktual, _persisted_keys as persisted_keys,
+        _total_akhir as total_akhir, _total_awal as total_awal, _validate_qty as validate_qty,
+        _variance as variance, authorize_shift_close, buka_shift_persist, has_persisted_pecahan,
+        require_authenticated_user, require_shift_access, validate_closing_rows, CashCountRow,
     };
     use crate::commands::user_cmd::{AuthState, User};
     use rusqlite::Connection;

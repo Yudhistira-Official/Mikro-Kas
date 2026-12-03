@@ -158,6 +158,10 @@ export const PAGE_CATALOG = {
     title: "Log Aplikasi",
     description: "Diagnostik dan jejak aktivitas aplikasi untuk debugging",
   },
+  "/update": {
+    title: "Update Aplikasi",
+    description: "Periksa versi terbaru dari GitHub, pasang update, lalu restart aplikasi",
+  },
   "/advanced": {
     title: "Modul Lanjutan",
     description: "Cek kesiapan command backend Phase 1–5: printer, user, pricing, gudang, akuntansi, konsinyasi, perakitan, HPP, maintenance",

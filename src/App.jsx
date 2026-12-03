@@ -9,6 +9,7 @@
 // Setiap navigasi & error dicatat ke file log via Rust logger.
 // ============================================================
 import { Routes, Route, Navigate, useLocation, useNavigate } from "react-router-dom";
+import { listen } from "@tauri-apps/api/event";
 import { ToastProvider } from "./hooks/useToast";
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "./utils/ipc";
@@ -17,6 +18,7 @@ import MobileLayout from "./layouts/MobileLayout";
 import { usePlatform } from "./layouts/usePlatform";
 import { applyWindowMode, getUserWindowMode, toggleFullscreen } from "./utils/windowMode";
 import { canAccessPath } from "./utils/permissions";
+import { isSnoozed, snoozeVersion } from "./utils/updateSnooze";
 
 // Android WebView pada perangkat ini crash saat memuat Vite dynamic chunks
 // (TypeError: z is not a function). Semua halaman memakai static import.
@@ -63,8 +65,13 @@ import Konsinyasi from "./pages/Konsinyasi";
 import Perakitan from "./pages/Perakitan";
 import HppManagement from "./pages/HppManagement";
 import DatabaseMaintenance from "./pages/DatabaseMaintenance";
+import AppUpdate from "./pages/AppUpdate";
 import MultiHarga from "./pages/MultiHarga";
 import Login from "./pages/Login";
+import LanNetwork from "./pages/LanNetwork";
+import MobilePairing from "./pages/MobilePairing";
+import MobileMonitoring from "./pages/MobileMonitoring";
+import ServerConfigModal from "./components/lan/ServerConfigModal";
 
 // ============================================================
 // Logger JS → Rust (fire-and-forget, tidak throw).
@@ -137,10 +144,16 @@ function RoleGuard({ currentUser, children }) {
 function App() {
   const platform = usePlatform();
   const navigate = useNavigate();
+  const location = useLocation();
   const [tokoReady, setTokoReady] = useState(null);
   const [errorLog, setErrorLog] = useState("");
   const [currentUser, setCurrentUser] = useState(undefined);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [runtimeConfig, setRuntimeConfig] = useState(undefined);
+  const [showServerConfig, setShowServerConfig] = useState(false);
+  const [forcePairing, setForcePairing] = useState(false);
+  const [clientPcOfflineMode, setClientPcOfflineMode] = useState(false);
+  const [updateBanner, setUpdateBanner] = useState(null);
   
   const AppLayout = platform === "mobile" ? MobileLayout : DesktopLayout;
   const rolePath = (path, element) => canAccessPath(currentUser?.role, path) ? element : <Navigate to={currentUser?.role === "kasir" ? "/transaksi" : "/"} replace />;
@@ -159,6 +172,38 @@ function App() {
       });
   }, []);
 
+  const refreshRuntimeAndUser = useCallback(async () => {
+    try {
+      const cfg = await invoke("get_runtime_config");
+      setRuntimeConfig(cfg);
+      const user = await invoke("get_current_user").catch(() => null);
+      setCurrentUser(user);
+
+      if (cfg?.mode === "client_pc" && cfg?.server_ip) {
+        try {
+          await invoke("test_and_save_server_connection", {
+            serverIp: cfg.server_ip,
+            port: cfg.server_port || 8080,
+            mode: "client_pc",
+          });
+          setClientPcOfflineMode(false);
+          setShowServerConfig(false);
+        } catch {
+          if (user) {
+            setClientPcOfflineMode(true);
+          } else {
+            setShowServerConfig(true);
+          }
+        }
+      } else {
+        setClientPcOfflineMode(false);
+      }
+    } catch {
+      setRuntimeConfig({ mode: "standalone" });
+      invoke("get_current_user").then(setCurrentUser).catch(() => setCurrentUser(null));
+    }
+  }, []);
+
   useEffect(() => {
     jslog("APP: App mount");
     // Flush errors yg tertangkap sebelum React mount
@@ -168,7 +213,9 @@ function App() {
     }
     fetchToko();
     applyWindowMode();
-    invoke("get_current_user").then(setCurrentUser).catch(() => setCurrentUser(null));
+    refreshRuntimeAndUser();
+    const onRuntimeChanged = () => refreshRuntimeAndUser();
+    window.addEventListener("runtime-config-changed", onRuntimeChanged);
     const handler = () => {
       jslog("APP: toko-saved event, refresh");
       fetchToko();
@@ -196,15 +243,31 @@ function App() {
         .then((next) => jslog(`APP: F11 fullscreen → ${next}`))
         .catch((err) => jslog(`APP: F11 gagal → ${err}`));
     };
+    // Banner update: Rust hanya memancarkan event bila versi lebih baru.
+    // Snooze 24 jam per versi disaring di sini (Rust tidak membaca localStorage).
+    let unlistenUpdate = null;
+    listen("update-available", (event) => {
+      const payload = event.payload || {};
+      const version = typeof payload.version === "string" ? payload.version : "";
+      if (!version) return;
+      if (isSnoozed(version)) {
+        jslog(`UPDATE: banner dilewati (snooze ${version})`);
+        return;
+      }
+      setUpdateBanner({ version, body: payload.body || "", date: payload.date || "" });
+      jslog(`UPDATE: banner versi ${version}`);
+    }).then((fn) => { unlistenUpdate = fn; }).catch(() => {});
     window.addEventListener("toko-saved", handler);
     window.addEventListener("user-updated", userHandler);
     document.addEventListener("click", auditClick);
     window.addEventListener("keydown", onF11, true);
     return () => {
+      window.removeEventListener("runtime-config-changed", onRuntimeChanged);
       window.removeEventListener("toko-saved", handler);
       window.removeEventListener("user-updated", userHandler);
       document.removeEventListener("click", auditClick);
       window.removeEventListener("keydown", onF11, true);
+      if (unlistenUpdate) unlistenUpdate();
       jslog("APP: App unmount");
     };
   }, [fetchToko]);
@@ -214,10 +277,16 @@ function App() {
     applyWindowMode(getUserWindowMode(currentUser.id));
   }, [currentUser]);
 
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     setLoggingOut(true);
     try {
-      await invoke("logout_user");
+      const mode = runtimeConfig?.mode;
+      if (mode === "client_pc" || mode === "client_mobile") {
+        await invoke("disconnect_monitoring_ws").catch(() => {});
+        await invoke("lan_logout");
+      } else {
+        await invoke("logout_user");
+      }
       setCurrentUser(null);
       navigate("/login", { replace: true });
     } catch (error) {
@@ -226,9 +295,9 @@ function App() {
     } finally {
       setLoggingOut(false);
     }
-  };
+  }, [runtimeConfig?.mode, navigate]);
 
-  if (tokoReady === null || currentUser === undefined) {
+  if (tokoReady === null || currentUser === undefined || runtimeConfig === undefined) {
     return (
       <div className="loading-page" style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '16px' }}>
         <div className="spinner" />
@@ -238,31 +307,189 @@ function App() {
     );
   }
 
+  const mode = runtimeConfig?.mode || "standalone";
+
+  if (mode === "client_mobile" && (!runtimeConfig.server_ip || !runtimeConfig.has_device_secret || forcePairing)) {
+    return (
+      <ToastProvider>
+        <MobilePairing
+          onPaired={() => {
+            setForcePairing(false);
+            refreshRuntimeAndUser();
+          }}
+          onResetStandalone={() => {
+            setForcePairing(false);
+            refreshRuntimeAndUser();
+          }}
+        />
+      </ToastProvider>
+    );
+  }
+
+  if (mode === "client_pc" && (!runtimeConfig.server_ip || (showServerConfig && !currentUser))) {
+    return (
+      <ToastProvider>
+        <ServerConfigModal
+          initialIp={runtimeConfig.server_ip || ""}
+          initialPort={runtimeConfig.server_port || 8080}
+          targetMode="client_pc"
+          isUpdateMode={Boolean(runtimeConfig.server_ip)}
+          allowClose={Boolean(currentUser)}
+          onClose={() => setShowServerConfig(false)}
+          onConnected={() => {
+            setShowServerConfig(false);
+            refreshRuntimeAndUser();
+          }}
+          onResetStandalone={() => {
+            setShowServerConfig(false);
+            refreshRuntimeAndUser();
+          }}
+        />
+      </ToastProvider>
+    );
+  }
+
   if (currentUser === null) {
-    return <ToastProvider><Routes><Route path="/login" element={<Login onLogin={setCurrentUser} />} /><Route path="*" element={<Navigate to="/login" replace />} /></Routes></ToastProvider>;
+    return (
+      <ToastProvider>
+        <Routes>
+          <Route
+            path="/login"
+            element={
+              <Login
+                onLogin={setCurrentUser}
+                runtimeConfig={runtimeConfig}
+                onOpenServerConfig={() => setShowServerConfig(true)}
+                onOpenMobilePairing={() => setForcePairing(true)}
+              />
+            }
+          />
+          <Route path="*" element={<Navigate to="/login" replace />} />
+        </Routes>
+        {showServerConfig && mode === "client_pc" && (
+          <ServerConfigModal
+            initialIp={runtimeConfig.server_ip || ""}
+            initialPort={runtimeConfig.server_port || 8080}
+            targetMode="client_pc"
+            isUpdateMode
+            allowClose
+            onClose={() => setShowServerConfig(false)}
+            onConnected={() => {
+              setShowServerConfig(false);
+              refreshRuntimeAndUser();
+            }}
+            onResetStandalone={() => {
+              setShowServerConfig(false);
+              refreshRuntimeAndUser();
+            }}
+          />
+        )}
+      </ToastProvider>
+    );
+  }
+
+  if (mode === "client_mobile") {
+    return (
+      <ToastProvider>
+        <RouteTracker />
+        <Routes>
+          <Route
+            element={
+              <MobileLayout
+                currentUser={currentUser}
+                onLogout={handleLogout}
+                loggingOut={loggingOut}
+                runtimeMode="client_mobile"
+              />
+            }
+          >
+            <Route
+              path="/"
+              element={
+                <MobileMonitoring
+                  runtimeConfig={runtimeConfig}
+                  onForceLogout={handleLogout}
+                  onOpenMobilePairing={() => setForcePairing(true)}
+                />
+              }
+            />
+            <Route path="/riwayat" element={<Navigate to="/?tab=riwayat" replace />} />
+            <Route path="/produk" element={<Navigate to="/?tab=stok" replace />} />
+            <Route path="/sistem" element={<Navigate to="/?tab=server" replace />} />
+            <Route path="*" element={<Navigate to="/?tab=ringkasan" replace />} />
+          </Route>
+        </Routes>
+      </ToastProvider>
+    );
   }
 
   return (
     <ToastProvider>
       <RouteTracker />
       {errorLog && <div role="alert" style={{ position: "fixed", top: 8, left: "50%", transform: "translateX(-50%)", zIndex: 30, padding: "8px 12px", borderRadius: "8px", background: "var(--color-error)", color: "white", fontSize: "13px" }}>{errorLog}</div>}
-      {currentUser.must_change_password && <div role="status" style={{ position: "fixed", top: 8, left: "50%", transform: "translateX(-50%)", zIndex: 20, padding: "8px 12px", borderRadius: "8px", background: "var(--color-warning, #fff3cd)", color: "var(--color-on-warning, #664d03)", fontSize: "13px" }}>Password default masih aktif. Segera ubah password melalui Pengaturan &gt; Data User.</div>}
-      {platform === "mobile" && (
-        <div style={{ position: "fixed", top: 8, right: 12, zIndex: 20, display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-          <span>{currentUser.nama_lengkap || currentUser.username}</span>
-          <button type="button" className="btn-secondary" onClick={handleLogout} disabled={loggingOut} style={{ padding: "4px 8px" }}>{loggingOut ? "Keluar…" : "Keluar"}</button>
+      {clientPcOfflineMode && mode === "client_pc" && (
+        <div className="offline-banner" role="status">
+          <span>Mode Kasir Offline — Server tidak terjangkau</span>
+          <button type="button" className="btn-secondary" onClick={() => setShowServerConfig(true)}>
+            Perbarui IP Server
+          </button>
         </div>
       )}
+      {updateBanner && location.pathname !== "/update" && (
+        <div className="update-banner" role="status" aria-live="polite">
+          <div className="update-banner__text">
+            <span className="material-symbols-outlined" aria-hidden="true">system_update</span>
+            <span>Versi {updateBanner.version} tersedia</span>
+          </div>
+          <div className="update-banner__actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setUpdateBanner(null);
+                navigate("/update");
+              }}
+            >
+              Detail
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                snoozeVersion(updateBanner.version);
+                setUpdateBanner(null);
+              }}
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      )}
+      {currentUser.must_change_password && <div role="status" style={{ position: "fixed", top: 8, left: "50%", transform: "translateX(-50%)", zIndex: 20, padding: "8px 12px", borderRadius: "8px", background: "var(--color-warning, #fff3cd)", color: "var(--color-on-warning, #664d03)", fontSize: "13px" }}>Password default masih aktif. Segera ubah password melalui Pengaturan &gt; Data User.</div>}
       <Routes>
         <Route path="/customer-display" element={<CustomerDisplay />} />
         <Route path="/login" element={<Navigate to="/" replace />} />
-        <Route element={<RoleGuard currentUser={currentUser}><AppLayout currentUser={currentUser} onLogout={handleLogout} loggingOut={loggingOut} /></RoleGuard>}>
+        <Route
+          element={
+            <RoleGuard currentUser={currentUser}>
+              <AppLayout
+                currentUser={currentUser}
+                onLogout={handleLogout}
+                loggingOut={loggingOut}
+                runtimeConfig={runtimeConfig}
+                runtimeMode={mode}
+                onOpenServerConfig={() => setShowServerConfig(true)}
+              />
+            </RoleGuard>
+          }
+        >
           <Route path="/" element={<Dashboard />} />
           <Route path="/produk" element={rolePath("/produk", <Produk />)} />
           <Route path="/transaksi" element={rolePath("/transaksi", <Transaksi />)} />
           <Route path="/kas" element={rolePath("/kas", <Kas />)} />
           <Route path="/qris" element={platform === "mobile" ? <Qris /> : <Navigate to="/" replace />} />
           <Route path="/toko" element={currentUser?.role === "admin" ? <Profile /> : <Navigate to="/" replace />} />
+          <Route path="/jaringan" element={currentUser?.role === "admin" ? <LanNetwork /> : <Navigate to="/" replace />} />
           <Route path="/sistem" element={<Sistem currentUser={currentUser} />} />
           <Route path="/qris-setup" element={platform === "mobile" ? <TokoSetup /> : <Navigate to="/" replace />} />
           <Route path="/profile" element={<Navigate to={currentUser?.role === "admin" ? "/toko" : "/sistem"} replace />} />
@@ -301,9 +528,28 @@ function App() {
           <Route path="/perakitan" element={<Perakitan />} />
           <Route path="/hpp" element={<HppManagement />} />
           <Route path="/database-maintenance" element={currentUser?.role === "admin" ? <DatabaseMaintenance /> : <Navigate to="/" replace />} />
+          <Route path="/update" element={currentUser?.role === "admin" ? <AppUpdate /> : <Navigate to="/sistem" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
+      {showServerConfig && mode === "client_pc" && (
+        <ServerConfigModal
+          initialIp={runtimeConfig.server_ip || ""}
+          initialPort={runtimeConfig.server_port || 8080}
+          targetMode="client_pc"
+          isUpdateMode
+          allowClose
+          onClose={() => setShowServerConfig(false)}
+          onConnected={() => {
+            setShowServerConfig(false);
+            refreshRuntimeAndUser();
+          }}
+          onResetStandalone={() => {
+            setShowServerConfig(false);
+            refreshRuntimeAndUser();
+          }}
+        />
+      )}
     </ToastProvider>
   );
 }

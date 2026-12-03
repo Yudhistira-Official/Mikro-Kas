@@ -542,20 +542,61 @@ export default function Transaksi() {
         // Uang diterima dari keranjang — dipakai struk (Tunai/Kembali)
         dibayar: Number(uangDiterima || 0) > 0 ? Number(uangDiterima) : Number(totalAkhir || 0),
       };
-      const r = await invoke("buat_transaksi_penjualan", payload);
-      log(`checkout sukses; transaksi_id=${r.transaksi_id}; total=${r.total}`);
-      localStorage.setItem("customer_display_transaction_id", String(r.transaksi_id));
+      const rt = await invoke("get_runtime_config").catch(() => null);
+      if (rt?.mode === "client_pc") {
+        const res = await invoke("submit_client_transaction", {
+          input: {
+            items: payload.items,
+            metode_bayar: String(payload.metodeBayar || "tunai").toLowerCase(),
+            catatan: payload.catatan,
+            dibayar: payload.dibayar,
+            diskon_nominal: payload.diskonNominal,
+            pajak_nominal: payload.pajakNominal,
+            biaya_layanan: payload.biayaLayanan,
+            ongkir: payload.ongkir,
+            customer_id: payload.customerId,
+            sales_id: payload.salesId,
+          },
+        });
+        log(`checkout client_pc; transaksi_id=${res.transaksi_id}; queued=${res.queued_offline}; total=${res.total}`);
+        if (res.transaksi_id) {
+          localStorage.setItem("customer_display_transaction_id", String(res.transaksi_id));
+        }
+        setCart([]);
+        setDiskonValue("");
+        setBiayaLayanan("");
+        setOngkir("");
+        setUangDiterima("");
+        load();
+        if (res.transaksi_id) {
+          setLastTransactionId(res.transaksi_id);
+          setShowPrintConfirm(true);
+        }
+        if (res.queued_offline) {
+          window.dispatchEvent(new Event("lan-queue-updated"));
+          addToast("Offline — transaksi disimpan ke antrean sinkronisasi", "warning");
+        } else {
+          addToast(`Penjualan selesai: ${rupiah(res.total)}`, "success");
+        }
+        if (res.stock_warning) {
+          addToast("Peringatan: stok produk minus sementara di Server", "warning");
+        }
+      } else {
+        const r = await invoke("buat_transaksi_penjualan", payload);
+        log(`checkout sukses; transaksi_id=${r.transaksi_id}; total=${r.total}`);
+        localStorage.setItem("customer_display_transaction_id", String(r.transaksi_id));
 
-      // Reset cart + diskon setelah sukses.
-      setCart([]);
-      setDiskonValue("");
-      setBiayaLayanan("");
-      setOngkir("");
-      setUangDiterima("");
-       load();
-       setLastTransactionId(r.transaksi_id);
-       setShowPrintConfirm(true);
-       addToast(`Penjualan selesai: ${rupiah(r.total)}`, "success");
+        // Reset cart + diskon setelah sukses.
+        setCart([]);
+        setDiskonValue("");
+        setBiayaLayanan("");
+        setOngkir("");
+        setUangDiterima("");
+        load();
+        setLastTransactionId(r.transaksi_id);
+        setShowPrintConfirm(true);
+        addToast(`Penjualan selesai: ${rupiah(r.total)}`, "success");
+      }
     } catch (e) {
       addToast(`Gagal: ${e}`, "error");
       log(`checkout gagal: ${String(e).slice(0, 200)}`);

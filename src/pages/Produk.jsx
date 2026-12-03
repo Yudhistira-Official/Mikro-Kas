@@ -1011,7 +1011,7 @@ function ProdukForm({ editId, kategori, onClose, onSaved, onCategoryCreated }) {
               }
             }} placeholder="0" />
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 2fr", gap: "0.75rem" }}>
+          <div className="responsive-form-grid">
             <div>
               <label className="input-label">Keuntungan (%)</label>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -1043,7 +1043,7 @@ function ProdukForm({ editId, kategori, onClose, onSaved, onCategoryCreated }) {
             <label className="input-label">Berlaku Sampai</label>
             <DateField value={form.diskon_berlaku_sampai} onChange={(v) => set("diskon_berlaku_sampai")({ target: { value: v } })} />
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+          <div className="responsive-form-grid">
             <div>
               <label className="input-label">Merek</label>
               <input className="input-field" value={form.merek} onChange={set("merek")} placeholder="Opsional" />

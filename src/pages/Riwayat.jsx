@@ -272,7 +272,7 @@ export default function Riwayat() {
       </InfoNote>
 
       <section className="sales-panel" style={{ padding: "1rem", marginBottom: "1rem" }}>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem" }}>
+        <div className="responsive-form-grid">
           <div>
             <label className="input-label">Dari</label>
             <DateField value={dari} onChange={setDari} />

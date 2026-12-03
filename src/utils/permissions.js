@@ -4,6 +4,8 @@ const ROLE_PATHS = {
 };
 
 export function canAccessPath(role, path) {
+  if (path === "/jaringan") return role === "admin";
+  if (path === "/update") return role === "admin";
   if (role === "admin" || role === "supervisor") return true;
   return ROLE_PATHS[role]?.has(path) ?? false;
 }

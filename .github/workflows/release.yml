@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag rilis, mis. v4.0.1"
+        required: true
+        type: string
 
 jobs:
   build-and-release:
@@ -12,6 +17,8 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
+      # Satu job matrix pada satu waktu agar latest.json tidak saling menimpa.
+      max-parallel: 1
       matrix:
         include:
           - platform: ubuntu-22.04
@@ -22,10 +29,25 @@ jobs:
             target: aarch64-apple-darwin
           - platform: macos-13
             target: x86_64-apple-darwin
+    outputs:
+      tag: ${{ steps.release_tag.outputs.tag }}
 
     runs-on: ${{ matrix.platform }}
 
     steps:
+      - name: Tentukan tag rilis
+        id: release_tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          case "$TAG" in
+            v*) echo "tag=$TAG" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Tag '$TAG' harus berawalan v (mis. v4.0.1)."; exit 1 ;;
+          esac
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -48,6 +70,44 @@ jobs:
           node-version: 20
           cache: npm
 
+      - name: Penjaga versi
+        # Runner windows-latest default PowerShell; skrip ini wajib bash.
+        shell: bash
+        env:
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          TAURI_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          CARGO_VERSION=$(grep -m1 '^version = ' src-tauri/Cargo.toml | sed -E 's/.*"(.+)".*/\1/')
+          FAILED=0
+          if [ "$TAURI_VERSION" != "$VERSION" ]; then
+            echo "::error::Tag $TAG ≠ versi di src-tauri/tauri.conf.json ($TAURI_VERSION). Naikkan ketiganya; updater memakai tauri.conf.json."
+            FAILED=1
+          fi
+          if [ "$CARGO_VERSION" != "$VERSION" ]; then
+            echo "::error::Tag $TAG ≠ versi di src-tauri/Cargo.toml ($CARGO_VERSION). Naikkan ketiganya; updater memakai tauri.conf.json."
+            FAILED=1
+          fi
+          if [ "$PKG_VERSION" != "$VERSION" ]; then
+            echo "::error::Tag $TAG ≠ versi di package.json ($PKG_VERSION). Naikkan ketiganya; updater memakai tauri.conf.json."
+            FAILED=1
+          fi
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Versi $VERSION konsisten di tiga berkas."
+
+      - name: Verifikasi signing key
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY kosong; build gagal setelah bundling tanpa .sig."
+            exit 1
+          fi
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -68,34 +128,70 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "MikroKas ${{ github.ref_name }} - Desktop"
+          tagName: ${{ steps.release_tag.outputs.tag }}
+          releaseName: "MikroKas ${{ steps.release_tag.outputs.tag }} - Desktop"
           releaseBody: |
-            ## MikroKas v4.0.0 — Desktop
+            ## MikroKas ${{ steps.release_tag.outputs.tag }} — Desktop
 
             ### Fitur Baru
-            - **Cek Harga**: Price checker full-page tanpa login — akses dari tombol FAB di halaman Login
-            - **Auto Update**: Mekanisme update otomatis via GitHub Releases
+            - Isi manual per rilis.
 
-            ### Peningkatan Performa
-            - `SearchSelect`: cap dropdown 100 item, stable useCallback
-            - `Dashboard`: IPC staggered, VirtualDataTable overscan dikurangi, konstanta dipindah ke module scope
-            - `Perakitan`, `HppManagement`, `MultiHarga`, `SerialManagement`, `Promo`: semua options via useMemo
+            ### Perbaikan
+            - Isi manual per rilis.
 
-            ### Perbaikan Bug
-            - `UserManagement`: fix `user_id` → `userId` untuk set/get security questions
-            - Pesan error printer diperbaiki menjadi lebih informatif
-            - Search produk: 3-tier ranking (exact → prefix → contains)
-
-            ### PDF Laporan
-            - Kolom No ditambahkan
-            - Alignment Rupiah diperbaiki (Rp + desimal terpisah)
-            - Word wrap custom per karakter
-            - Urutan baris mengikuti sort UI
-
-            ### Lain-lain
-            - Versi bumped ke 4.0.0
-            - Ukuran window default: 1280×800 (min 900×600)
+            ### Catatan
+            - Auto update tersedia untuk Windows, Linux, dan macOS.
+            - Lihat `docs/RELEASING.md` untuk prosedur rilis.
           releaseDraft: false
           prerelease: false
           args: --target ${{ matrix.target }}
+
+  verify-latest-json:
+    needs: build-and-release
+    # always(): verifikasi tetap jalan saat satu leg matrix dibatalkan
+    # (run v4.0.0: macos-13 cancelled). Kegagalan build asli tetap terlihat
+    # lewat langkah "Pastikan build tidak gagal" (R2-W4 + R3-N4).
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pastikan build tidak gagal
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build-and-release.result }}
+        run: |
+          if [ "$BUILD_RESULT" = "failure" ]; then
+            echo "::error::Build gagal ($BUILD_RESULT). Perbaiki job build-and-release dulu; verifikasi manifest dilewati agar penyebab asli tidak tertutup."
+            exit 1
+          fi
+          if [ "$BUILD_RESULT" = "cancelled" ]; then
+            echo "::warning::Job build berakhir '$BUILD_RESULT' (kemungkinan satu leg matrix dibatalkan). Manifest tetap diverifikasi."
+          fi
+
+      - name: Verifikasi latest.json
+        shell: bash
+        env:
+          TAG: ${{ needs.build-and-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          URL="https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest/download/latest.json"
+          MANIFEST=$(mktemp)
+          curl -fsSL "$URL" -o "$MANIFEST"
+
+          VERSION=$(jq -r '.version' "$MANIFEST")
+          EXPECTED="${TAG#v}"
+          if [ "$VERSION" != "$EXPECTED" ]; then
+            echo "::error::latest.json melaporkan versi $VERSION, tag $TAG."
+            exit 1
+          fi
+
+          FAILED=0
+          for KEY in windows-x86_64 linux-x86_64 darwin-x86_64 darwin-aarch64; do
+            if [ "$(jq -r --arg key "$KEY" '.platforms | has($key)' "$MANIFEST")" != "true" ]; then
+              echo "::error::latest.json tidak memuat platform '$KEY'."
+              FAILED=1
+            fi
+          done
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
+          echo "latest.json versi $VERSION lengkap dengan 4 platform."

@@ -498,7 +498,7 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: i64,
     pub username: String,
@@ -557,6 +557,21 @@ pub fn require_admin_internal(auth: &AuthState) -> Result<(), String> {
     match &*guard {
         Some(user) if user.role == "admin" && user.is_active => Ok(()),
         _ => Err("Akses ditolak: Hanya admin yang dapat melakukan tindakan ini".to_string()),
+    }
+}
+
+/// Guard admin yang mengizinkan sesi anonim (`None`) untuk setup awal aplikasi.
+/// Sesi yang sudah login tetap wajib admin aktif.
+pub fn require_admin_when_logged_in(auth: &AuthState) -> Result<(), String> {
+    let logged_in = auth
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if logged_in {
+        require_admin_internal(auth)
+    } else {
+        Ok(())
     }
 }
 

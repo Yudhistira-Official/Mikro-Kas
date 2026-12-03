@@ -221,13 +221,27 @@ CREATE TABLE IF NOT EXISTS coa (
 
 ---
 
+## MCP Tool Routing (Codebase Memory & Serena)
+
+### Codebase Memory MCP
+- **Registered project**: `mikro-kas-original` (`root_path: C:/Users/Yudhis/Documents/CodeProject/Mikro-Kas`).
+- **When to use first**: Use before deep code edits for architecture mapping, cross-module relationships, call graphs, and blast-radius analysis (`list_projects`, `get_architecture`, `search_graph`, `trace_path`, `detect_changes`, `check_index_coverage`).
+- **SQL coverage note**: Migration files under `src-tauri/migrations/*.sql` have partial tree-sitter SQL parsing (`parse_partial`); verify exact DDL/column definitions directly in the `.sql` files when needed.
+- **Project decisions**: Store architecture/decision records only in Codebase Memory (`manage_adr`); do not duplicate them into Serena memories.
+
+### Serena MCP
+- **Registered project**: `Mikro-Kas` (configured via `.serena/project.yml`, language servers: `typescript` for `src/**/*.js(x)` and `rust` for `src-tauri/src/**/*.rs`; `jsconfig.json` enables ESM/JSX resolution).
+- **Workflow**: Activate the project first with `activate_project`, then use symbolic tools (`get_symbols_overview`, `find_symbol`, `find_referencing_symbols`) and symbolic edits (`replace_symbol_body`, `insert_after_symbol`) instead of rewriting whole files.
+
+---
+
 ## AI Agent Specific Instructions
 
 When working on this codebase:
 1. **Read existing code first** — mimic style, use existing patterns
 2. **Comment every function, variable, and complex logic**
 3. **Test before claiming done** — run `cargo test`, `npm run build`
-4. **Check for conflicts** — grep for function names to avoid duplicates
+4. **Check for conflicts** — query Codebase Memory / Serena symbols (or grep as fallback) to avoid duplicates
 5. **Preserve idempotency** — migrations must be re-runnable
 6. **No hallucination** — if a function doesn't exist, create it; don't assume it exists
 

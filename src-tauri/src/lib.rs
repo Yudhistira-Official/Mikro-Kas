@@ -5,6 +5,9 @@
 
 mod commands;
 mod db;
+#[cfg(not(target_os = "android"))]
+mod lan_server;
+mod lan_client;
 mod logger;
 mod models;
 mod pdf_plugin;
@@ -29,8 +32,52 @@ pub fn run() {
             logger::init_logger(app_dir.clone());
             logger::log("APP: setup dimulai");
             let conn = db::init_db(app_dir).map_err(anyhow::Error::msg)?;
+            let runtime_mode: String = conn
+                .query_row(
+                    "SELECT mode FROM app_runtime_config WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|_| "standalone".to_string());
+
+            let auth_state = commands::user_cmd::AuthState(std::sync::Mutex::new(None));
+            // R2-N1: Client PC yang restart offline tetap punya AuthState Rust.
+            if runtime_mode == "client_pc" {
+                commands::lan_server_cmd::restore_cached_lan_session(&conn, &auth_state);
+            }
+
             app.manage(db::DbState(std::sync::Mutex::new(conn)));
-            app.manage(commands::user_cmd::AuthState(std::sync::Mutex::new(None)));
+            app.manage(auth_state);
+            app.manage(lan_client::ws_client::MonitoringWsHandle::default());
+            // Worker selalu hidup; tiap tick memeriksa mode & token sebelum menyinkronkan,
+            // sehingga pergantian mode ke `client_pc` ikut terlayani tanpa restart.
+            lan_client::spawn_offline_sync_worker(app.handle().clone());
+
+            app.manage(commands::update_cmd::UpdateState::default());
+            spawn_update_auto_checker(app.handle().clone());
+
+            #[cfg(not(target_os = "android"))]
+            {
+                app.manage(lan_server::LanServerState::new(app.handle().clone()));
+                app.manage(lan_server::LanServerHandle::default());
+                if runtime_mode == "server" {
+                    let port = {
+                        let state = app.state::<db::DbState>();
+                        let conn = state.0.lock().map_err(|e| anyhow::Error::msg(e.to_string()))?;
+                        conn.query_row(
+                            "SELECT server_port FROM app_runtime_config WHERE id = 1",
+                            [],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .unwrap_or(8080)
+                    };
+                    match lan_server::start_lan_server(app.handle(), port.max(1) as u16) {
+                        Ok(actual) => logger::log(&format!("LAN_SERVER: aktif di port {actual}")),
+                        Err(e) => logger::log(&format!("LAN_SERVER: gagal start otomatis: {e}")),
+                    }
+                }
+            }
+
             logger::log("APP: setup selesai");
             Ok(())
         })
@@ -291,7 +338,73 @@ pub fn run() {
             commands::stats_cmd::get_konsinyasi_stats,
             // Factory reset command (admin only)
             commands::factory_reset_cmd::factory_reset,
+            // Mode runtime & LAN Server / QR pairing / perangkat
+            commands::lan_server_cmd::get_runtime_config,
+            commands::lan_server_cmd::set_runtime_mode,
+            commands::lan_server_cmd::get_lan_server_status,
+            commands::lan_server_cmd::start_lan_server,
+            commands::lan_server_cmd::stop_lan_server,
+            commands::lan_server_cmd::generate_pairing_qr,
+            commands::lan_server_cmd::list_paired_devices,
+            commands::lan_server_cmd::revoke_paired_device,
+            // Client LAN: koneksi, pairing, login, katalog, transaksi offline, monitoring, WS
+            commands::lan_client_cmd::test_and_save_server_connection,
+            commands::lan_client_cmd::verify_mobile_pairing_qr,
+            commands::lan_client_cmd::lan_login,
+            commands::lan_client_cmd::lan_logout,
+            commands::lan_client_cmd::disconnect_lan_server,
+            commands::lan_client_cmd::sync_catalog_from_server,
+            commands::lan_client_cmd::submit_client_transaction,
+            commands::lan_client_cmd::get_offline_queue_status,
+            commands::lan_client_cmd::trigger_offline_sync,
+            commands::lan_client_cmd::fetch_monitoring_summary,
+            commands::lan_client_cmd::fetch_monitoring_transactions,
+            commands::lan_client_cmd::fetch_monitoring_transaction_detail,
+            commands::lan_client_cmd::fetch_monitoring_low_stock,
+            commands::lan_client_cmd::connect_monitoring_ws,
+            commands::lan_client_cmd::disconnect_monitoring_ws,
+            // Auto update aplikasi & info versi LAN
+            commands::update_cmd::get_app_version,
+            commands::update_cmd::check_app_update,
+            commands::update_cmd::get_update_state,
+            commands::update_cmd::install_app_update,
+            commands::update_cmd::restart_app,
+            commands::update_cmd::get_lan_version_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running MikroKas");
 }
+
+/// Cek update otomatis: tunda 45 detik pertama, lalu ulang tiap 6 jam.
+///
+/// Crate ini tidak punya runtime Tokio global, jadi pakai thread + runtime
+/// sendiri (pola `lan_client::spawn_offline_sync_worker`), bukan
+/// `tokio::time::interval` telanjang.
+#[cfg(not(target_os = "android"))]
+fn spawn_update_auto_checker(app: tauri::AppHandle) {
+    std::thread::Builder::new()
+        .name("mikrokas-update-check".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    logger::log(&format!("UPDATE: runtime gagal dibuat: {error}"));
+                    return;
+                }
+            };
+            std::thread::sleep(std::time::Duration::from_secs(45));
+            loop {
+                logger::log("UPDATE: cek otomatis");
+                runtime.block_on(commands::update_cmd::run_check(&app, true));
+                std::thread::sleep(std::time::Duration::from_secs(6 * 60 * 60));
+            }
+        })
+        .ok();
+}
+
+#[cfg(target_os = "android")]
+fn spawn_update_auto_checker(_app: tauri::AppHandle) {}
+

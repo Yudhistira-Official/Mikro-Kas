@@ -2,12 +2,12 @@ import { useEffect, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { invoke } from "../utils/ipc";
 import { useToast } from "../hooks/useToast";
-import { PageShell, DataPanel, InfoNote } from "../components/PageKit";
+import { PageShell, InfoNote } from "../components/PageKit";
 import DropZoneImport from "../components/DropZoneImport";
 
 /**
- * Profile — Data Perusahaan.
- * Termasuk upload logo yang ditampilkan di layar login.
+ * Profile — Data Perusahaan / Informasi Toko.
+ * Termasuk upload logo yang ditampilkan di layar login & struk.
  */
 export default function Profile() {
   const { addToast } = useToast();
@@ -118,6 +118,7 @@ export default function Profile() {
   };
 
   const logoSrc = logoPreview || (form.logo_path ? convertFileSrc(form.logo_path) : "");
+  const qrisSrc = qrisPreview || (form.qris_foto_path ? convertFileSrc(form.qris_foto_path) : "");
 
   return (
     <PageShell
@@ -128,174 +129,199 @@ export default function Profile() {
     >
       <InfoNote>Logo perusahaan tampil di layar login. Data lain tampil pada struk.</InfoNote>
 
-      <DataPanel isEmpty={false}>
-        <form onSubmit={save} style={{ padding: "1.25rem", display: "grid", gap: 14 }}>
-          <div>
-            <label className="input-label">Logo Perusahaan</label>
-            <p style={{ fontSize: 12, color: "var(--color-text-secondary)", margin: "0 0 8px" }}>
-              PNG / JPG / WEBP — maks 2MB. Ditampilkan di login.
-            </p>
-            <div className="dropzone-wrap">
-              <DropZoneImport
-                title="Upload Logo"
-                subtitle="PNG, JPG, WEBP — maks 2MB"
-                icon="image"
-                accept="image/*"
-                onFile={handleLogo}
-              />
-            </div>
-            {logoSrc ? (
-              <div
-                className="dropzone-preview"
-                style={{
-                  marginTop: 12,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 12,
-                  padding: 12,
-                  borderRadius: 12,
-                  border: "1px solid var(--color-surface-border)",
-                  background: "var(--color-surface-container-low)",
-                }}
-              >
-                <img
-                  src={logoSrc}
-                  alt="Logo perusahaan"
-                  style={{
-                    width: 88,
-                    height: 88,
-                    objectFit: "contain",
-                    borderRadius: 12,
-                    background: "#fff",
-                  }}
-                />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <strong style={{ display: "block", marginBottom: 4 }}>Logo aktif</strong>
-                  <span style={{ fontSize: 12, color: "var(--color-text-secondary)" }}>
-                    {logoPreview ? "Belum disimpan — tekan Simpan" : "Tersimpan di data toko"}
-                  </span>
+      <form onSubmit={save} className="profile-form">
+        <div className="profile-grid">
+          <div className="profile-col">
+            {/* Kartu 1: Brand & Identitas */}
+            <section className="profile-card">
+              <div className="profile-card__header">
+                <span className="material-symbols-outlined profile-card__icon">storefront</span>
+                <div>
+                  <h2 className="profile-card__title">Brand &amp; Identitas</h2>
+                  <p className="profile-card__subtitle">Logo dan nama resmi toko untuk struk &amp; layar login</p>
                 </div>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => {
-                    if (logoPreview) setLogoPreview("");
-                    else removeLogo();
-                  }}
-                >
-                  Hapus
-                </button>
               </div>
-            ) : null}
+
+              <div className="profile-card__body">
+                <div>
+                  <label className="input-label">Logo Perusahaan</label>
+                  <p className="profile-hint">PNG / JPG / WEBP — maks 2MB. Ditampilkan di login.</p>
+                  <div className="dropzone-wrap">
+                    <DropZoneImport
+                      title="Upload Logo"
+                      subtitle="PNG, JPG, WEBP — maks 2MB"
+                      icon="image"
+                      accept="image/*"
+                      onFile={handleLogo}
+                    />
+                  </div>
+                  {logoSrc ? (
+                    <div className="profile-logo-preview">
+                      <img src={logoSrc} alt="Logo perusahaan" className="profile-logo-preview__img" />
+                      <div className="profile-logo-preview__meta">
+                        <strong>Logo aktif</strong>
+                        <span>{logoPreview ? "Belum disimpan — tekan Simpan" : "Tersimpan di data toko"}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-secondary profile-touch-btn"
+                        onClick={() => {
+                          if (logoPreview) setLogoPreview("");
+                          else removeLogo();
+                        }}
+                      >
+                        Hapus
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+
+                <label className="input-label">
+                  Nama Toko / Perusahaan
+                  <input
+                    className="input-field profile-input"
+                    value={form.nama_toko}
+                    onChange={(e) => setForm({ ...form, nama_toko: e.target.value })}
+                    required
+                  />
+                </label>
+
+                <label className="input-label">
+                  Deskripsi
+                  <textarea
+                    className="input-field profile-input"
+                    rows={2}
+                    value={form.deskripsi}
+                    onChange={(e) => setForm({ ...form, deskripsi: e.target.value })}
+                  />
+                </label>
+              </div>
+            </section>
+
+            {/* Kartu 2: Kontak & Legalitas */}
+            <section className="profile-card">
+              <div className="profile-card__header">
+                <span className="material-symbols-outlined profile-card__icon">contact_mail</span>
+                <div>
+                  <h2 className="profile-card__title">Kontak &amp; Legalitas</h2>
+                  <p className="profile-card__subtitle">Alamat, kontak pelanggan, dan NPWP badan usaha</p>
+                </div>
+              </div>
+
+              <div className="profile-card__body">
+                <label className="input-label">
+                  Alamat
+                  <textarea
+                    className="input-field profile-input"
+                    rows={2}
+                    value={form.alamat}
+                    onChange={(e) => setForm({ ...form, alamat: e.target.value })}
+                  />
+                </label>
+
+                <div className="profile-form-row">
+                  <label className="input-label">
+                    Telepon
+                    <input
+                      className="input-field profile-input"
+                      value={form.telepon}
+                      onChange={(e) => setForm({ ...form, telepon: e.target.value })}
+                    />
+                  </label>
+                  <label className="input-label">
+                    Email
+                    <input
+                      className="input-field profile-input"
+                      type="email"
+                      value={form.email}
+                      onChange={(e) => setForm({ ...form, email: e.target.value })}
+                    />
+                  </label>
+                </div>
+
+                <div className="profile-form-row">
+                  <label className="input-label">
+                    Website
+                    <input
+                      className="input-field profile-input"
+                      value={form.website}
+                      onChange={(e) => setForm({ ...form, website: e.target.value })}
+                    />
+                  </label>
+                  <label className="input-label">
+                    NPWP
+                    <input
+                      className="input-field profile-input"
+                      value={form.npwp}
+                      onChange={(e) => setForm({ ...form, npwp: e.target.value })}
+                    />
+                  </label>
+                </div>
+              </div>
+            </section>
           </div>
 
-          <label className="input-label">
-            Nama Toko / Perusahaan
-            <input
-              className="input-field"
-              value={form.nama_toko}
-              onChange={(e) => setForm({ ...form, nama_toko: e.target.value })}
-              required
-            />
-          </label>
-          <label className="input-label">
-            Alamat
-            <textarea
-              className="input-field"
-              rows={2}
-              value={form.alamat}
-              onChange={(e) => setForm({ ...form, alamat: e.target.value })}
-            />
-          </label>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            <label className="input-label">
-              Telepon
-              <input
-                className="input-field"
-                value={form.telepon}
-                onChange={(e) => setForm({ ...form, telepon: e.target.value })}
-              />
-            </label>
-            <label className="input-label">
-              Email
-              <input
-                className="input-field"
-                type="email"
-                value={form.email}
-                onChange={(e) => setForm({ ...form, email: e.target.value })}
-              />
-            </label>
+          <div className="profile-col">
+            {/* Kartu 3: Pembayaran QRIS Statis */}
+            <section className="profile-card">
+              <div className="profile-card__header">
+                <span className="material-symbols-outlined profile-card__icon">qr_code_2</span>
+                <div>
+                  <h2 className="profile-card__title">Pembayaran QRIS Statis</h2>
+                  <p className="profile-card__subtitle">Payload string atau gambar QRIS untuk pembayaran kasir</p>
+                </div>
+              </div>
+
+              <div className="profile-card__body">
+                <label className="input-label">
+                  QRIS Statis
+                  <textarea
+                    className="input-field profile-input"
+                    rows={3}
+                    value={form.qris_statis}
+                    onChange={(e) => setForm({ ...form, qris_statis: e.target.value })}
+                    placeholder="Tempel payload QRIS statis (opsional)"
+                  />
+                </label>
+
+                <div>
+                  <label className="input-label">Gambar QRIS</label>
+                  <div className="dropzone-wrap" style={{ marginTop: 6 }}>
+                    <DropZoneImport
+                      title="Upload Gambar QRIS"
+                      subtitle="PNG, JPG, WEBP — maks 2MB"
+                      icon="qr_code_scanner"
+                      accept="image/*"
+                      onFile={handleQrisFoto}
+                    />
+                  </div>
+                  {qrisSrc ? (
+                    <div className="dropzone-preview" style={{ marginTop: 12 }}>
+                      <img src={qrisSrc} alt="QRIS toko" />
+                      {qrisPreview && (
+                        <button
+                          type="button"
+                          className="dropzone-preview__remove material-symbols-outlined"
+                          onClick={() => setQrisPreview("")}
+                        >
+                          close
+                        </button>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </section>
           </div>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            <label className="input-label">
-              Website
-              <input
-                className="input-field"
-                value={form.website}
-                onChange={(e) => setForm({ ...form, website: e.target.value })}
-              />
-            </label>
-            <label className="input-label">
-              NPWP
-              <input
-                className="input-field"
-                value={form.npwp}
-                onChange={(e) => setForm({ ...form, npwp: e.target.value })}
-              />
-            </label>
-          </div>
-          <label className="input-label">
-            Deskripsi
-            <textarea
-              className="input-field"
-              rows={2}
-              value={form.deskripsi}
-              onChange={(e) => setForm({ ...form, deskripsi: e.target.value })}
-            />
-          </label>
-          <label className="input-label">
-            QRIS Statis
-            <textarea
-              className="input-field"
-              rows={3}
-              value={form.qris_statis}
-              onChange={(e) => setForm({ ...form, qris_statis: e.target.value })}
-              placeholder="Tempel payload QRIS statis (opsional)"
-            />
-          </label>
-          <label className="input-label">Gambar QRIS</label>
-          <div className="dropzone-wrap">
-            <DropZoneImport
-              title="Upload Gambar QRIS"
-              subtitle="PNG, JPG, WEBP — maks 2MB"
-              icon="qr_code_scanner"
-              accept="image/*"
-              onFile={handleQrisFoto}
-            />
-          </div>
-          {(qrisPreview || form.qris_foto_path) && (
-            <div className="dropzone-preview">
-              <img
-                src={qrisPreview || (form.qris_foto_path ? convertFileSrc(form.qris_foto_path) : "")}
-                alt="QRIS toko"
-              />
-              {qrisPreview && (
-                <button
-                  type="button"
-                  className="dropzone-preview__remove material-symbols-outlined"
-                  onClick={() => setQrisPreview("")}
-                >
-                  close
-                </button>
-              )}
-            </div>
-          )}
-          <button type="submit" className="btn-primary" disabled={saving}>
+        </div>
+
+        <div className="profile-actions">
+          <button type="submit" className="btn-primary profile-save-btn" disabled={saving}>
             <span className="material-symbols-outlined">save</span>
             {saving ? "Menyimpan..." : "Simpan Identitas Toko"}
           </button>
-        </form>
-      </DataPanel>
+        </div>
+      </form>
     </PageShell>
   );
 }

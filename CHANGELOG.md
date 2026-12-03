@@ -5,6 +5,21 @@ All notable changes to MikroKas will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.1] - 2026-12-03
+
+### Added
+- **Auto Update**: `tauri.conf.json` menghasilkan artefak updater (`createUpdaterArtifacts`); command Rust `get_app_version`, `check_app_update`, `get_update_state`, `install_app_update`, `restart_app`, `get_lan_version_info`; cek otomatis tiap 6 jam setelah 45 detik.
+- **Pipeline Rilis**: satu variabel tag dari `workflow_dispatch.inputs.tag`/`github.ref_name`, penjaga versi tiga berkas, gagal-cepat signing key, `max-parallel: 1`, dan job `verify-latest-json` yang mewajibkan 4 platform.
+- **Docs**: `docs/RELEASING.md` berisi prosedur rilis 5 langkah.
+
+### Changed
+- **Ukuran rilis**: sourcemap frontend hanya dibuat pada build debug; APK release arm64 turun 266 MB -> 12,4 MB, installer NSIS 3,8 MB.
+- **Dependensi Rust**: `zip` hanya fitur `deflate`, `qrcode` tanpa default feature, `crc` dihapus (CRC16 QRIS memakai implementasi sendiri).
+- **Server LAN**: runtime Tokio dibatasi 2 worker thread (melayani 1-3 klien toko).
+- **Android release**: `isShrinkResources` aktif.
+
+---
+
 ## [4.0.0] - 2025-01-08
 
 ### Added

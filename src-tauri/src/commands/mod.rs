@@ -24,6 +24,10 @@ pub mod hutang_piutang_cmd;
 pub mod import_export_cmd;
 pub mod kas_cmd;
 pub mod kategori_cmd;
+/// Client LAN (Client PC & Client Mobile Admin): HTTP, offline queue, WS.
+pub mod lan_client_cmd;
+/// Mode runtime & LAN Server (Server/Client PC/Client Mobile).
+pub mod lan_server_cmd;
 /// Phase 4-5: Konsinyasi masuk dan keluar
 pub mod konsinyasi_cmd;
 /// Debug log operations
@@ -62,5 +66,7 @@ pub mod toko_cmd;
 pub mod transaksi_cmd;
 /// Phase 4-5: Tukar tambah barang
 pub mod tukar_tambah_cmd;
+/// Auto update aplikasi (GitHub Releases) + info versi LAN.
+pub mod update_cmd;
 pub mod user_cmd;
 pub mod factory_reset_cmd;

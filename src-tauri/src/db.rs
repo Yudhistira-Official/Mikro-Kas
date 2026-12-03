@@ -227,9 +227,73 @@ pub fn init_db(app_dir: PathBuf) -> Result<Connection, String> {
     ensure_column(&conn, "toko", "logo_path", "TEXT");
     ensure_column(&conn, "toko", "qris_foto_path", "TEXT");
 
+    // Migrasi 044: mode runtime, QR pairing LAN, sesi LAN, dan antrean offline Client PC.
+    let _ = conn.execute_batch(include_str!("../migrations/044_lan_client_server.sql"));
+    ensure_column(&conn, "transaksi", "client_tx_uuid", "TEXT");
+    ensure_column(&conn, "transaksi", "source_device_id", "TEXT");
+    ensure_column(&conn, "transaksi", "stock_warning", "INTEGER NOT NULL DEFAULT 0");
+    // Indeks unik dibuat SETELAH kolom dipastikan ada (DB lama belum punya client_tx_uuid).
+    let _ = conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_transaksi_client_tx_uuid
+             ON transaksi(client_tx_uuid) WHERE client_tx_uuid IS NOT NULL;",
+    );
+    ensure_column(&conn, "app_runtime_config", "device_secret", "TEXT");
+    ensure_column(&conn, "app_runtime_config", "cached_user_json", "TEXT");
+    ensure_column(&conn, "app_runtime_config", "session_expires_at", "TEXT");
+    ensure_column(&conn, "lan_paired_devices", "device_secret_hash", "TEXT");
+    ensure_runtime_config(&conn);
+
+    // Mode Server aktif: WAL untuk performa commit. Android tetap memakai konfigurasi eksisting.
+    #[cfg(not(target_os = "android"))]
+    {
+        let mode: Option<String> = conn
+            .query_row(
+                "SELECT mode FROM app_runtime_config WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if mode.as_deref() == Some("server") {
+            apply_server_pragmas(&conn);
+        }
+    }
+
     crate::commands::hardware_cmd::ensure_hardware_table(&conn);
     eprintln!("DB_INIT: Success");
     Ok(conn)
+}
+
+/// Seeding baris runtime config tunggal (id = 1) jika belum ada.
+pub fn ensure_runtime_config(conn: &Connection) {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM app_runtime_config WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap_or(0);
+    if count > 0 {
+        return;
+    }
+    let device_id = uuid::Uuid::new_v4().to_string();
+    // R2-N3: hostname dari environment, tanpa crate tambahan.
+    let device_name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "MikroKas-Device".to_string());
+    if let Err(e) = conn.execute(
+        "INSERT INTO app_runtime_config (id, mode, server_port, device_id, device_name)
+         VALUES (1, 'standalone', 8080, ?1, ?2)",
+        rusqlite::params![device_id, device_name],
+    ) {
+        eprintln!("DB_INIT: Gagal seed app_runtime_config: {e}");
+    }
+}
+
+/// Pragma SQLite untuk mode Server (desktop saja). Serialisasi tetap dijaga Mutex<Connection>.
+pub fn apply_server_pragmas(conn: &Connection) {
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA busy_timeout=5000;",
+    );
 }
 
 pub fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) {
