@@ -45,6 +45,8 @@ src-tauri/target/
 # Android signing keys
 *.jks
 *.keystore
+# Berisi path + password keystore rilis; jangan pernah di-commit.
+keystore.properties
 
 # UI References (local design files)
 ui-references/

@@ -13,9 +13,30 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Keystore rilis: dibaca dari <gen/android>/keystore.properties yang TIDAK
+// di-commit (berisi path + password). Tidak ada file -> release tetap unsigned,
+// jadi build lokal tanpa keystore tidak gagal.
+val keystoreFile = file("../keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystoreFile.exists()) {
+        keystoreFile.inputStream().use { load(it) }
+    }
+}
+val hasReleaseKeystore = keystoreProps.getProperty("storeFile")?.let { file(it).exists() } == true
+
 android {
     compileSdk = 36
     namespace = "com.yudhis.mikrokas"
+    if (hasReleaseKeystore) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.yudhis.mikrokas"
@@ -40,6 +61,9 @@ android {
             isMinifyEnabled = true
             // Buang resource yang tidak dirujuk kode (butuh minify).
             isShrinkResources = true
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
                     .plus(getDefaultProguardFile("proguard-android-optimize.txt"))
