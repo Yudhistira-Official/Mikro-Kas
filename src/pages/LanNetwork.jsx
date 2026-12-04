@@ -7,8 +7,10 @@ const RUNTIME_MODES = [
   { id: "standalone", label: "Standalone", icon: "computer", desc: "Database lokal tanpa jaringan LAN" },
   { id: "server", label: "Server LAN", icon: "dns", desc: "Host database utama & QR Pairing" },
   { id: "client_pc", label: "Client PC Kasir", icon: "point_of_sale", desc: "Terhubung ke IP Server LAN" },
-  { id: "client_mobile", label: "Client Mobile Admin", icon: "smartphone", desc: "Monitoring HP via Scan QR" },
 ];
+
+// Data lama bisa menyimpan client_mobile di desktop sebelum normalisasi Rust berjalan.
+const toDesktopMode = (value) => (RUNTIME_MODES.some((m) => m.id === value) ? value : "standalone");
 
 export default function LanNetwork() {
   const { addToast } = useToast();
@@ -27,7 +29,7 @@ export default function LanNetwork() {
     try {
       const cfg = await invoke("get_runtime_config");
       setConfig(cfg);
-      setSelectedMode(cfg.mode || "standalone");
+      setSelectedMode(toDesktopMode(cfg.mode || "standalone"));
       setServerPort(cfg.server_port || 8080);
 
       if (cfg.mode === "server") {
@@ -160,7 +162,7 @@ export default function LanNetwork() {
         <section className="lan-card">
           <div className="lan-card__header">
             <h2 className="lan-card__title">Mode Runtime Terminal</h2>
-            <span className="lan-badge lan-badge--info">Aktif: {config?.mode || "standalone"}</span>
+            <span className="lan-badge lan-badge--info">Aktif: {toDesktopMode(config?.mode || "standalone")}</span>
           </div>
           <div className="lan-mode-grid">
             {RUNTIME_MODES.map((m) => (
@@ -245,7 +247,7 @@ export default function LanNetwork() {
 
             <section className="lan-card">
               <div className="lan-card__header">
-                <h2 className="lan-card__title">Hubungkan Perangkat Mobile (QR Pairing)</h2>
+                <h2 className="lan-card__title">Hubungkan HP sebagai Client Mobile</h2>
                 {countdown > 0 ? (
                   <span className="lan-badge lan-badge--warning">{formatCountdown(countdown)}</span>
                 ) : qrData ? (
@@ -346,7 +348,7 @@ export default function LanNetwork() {
           </div>
         ) : (
           <InfoNote>
-            {config?.mode === "client_pc" || config?.mode === "client_mobile"
+            {config?.mode === "client_pc"
               ? "Mode Client aktif. Gunakan layar Login/Pairing atau status bar untuk mengelola koneksi ke Server."
               : "Pilih mode Server LAN di atas untuk mengaktifkan layanan API, WebSocket, dan QR Pairing."}
           </InfoNote>

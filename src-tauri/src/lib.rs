@@ -17,6 +17,12 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Wajib paling awal: reqwest 0.13 (lewat tauri-plugin-updater) memakai
+    // `rustls-no-provider` dan panic bila tidak ada provider global. Reqwest 0.12 kita
+    // memasangnya sendiri, jadi tanpa ini hasilnya balapan thread dan SIGABRT acak.
+    // Err berarti provider sudah terpasang — abaikan.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(pdf_plugin::init())
@@ -347,6 +353,8 @@ pub fn run() {
             commands::lan_server_cmd::generate_pairing_qr,
             commands::lan_server_cmd::list_paired_devices,
             commands::lan_server_cmd::revoke_paired_device,
+            // Setup awal (first-run wizard)
+            commands::setup_cmd::complete_initial_setup,
             // Client LAN: koneksi, pairing, login, katalog, transaksi offline, monitoring, WS
             commands::lan_client_cmd::test_and_save_server_connection,
             commands::lan_client_cmd::verify_mobile_pairing_qr,

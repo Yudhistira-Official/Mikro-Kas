@@ -1,6 +1,6 @@
 [package]
 name = "mikrokas"
-version = "4.0.1"
+version = "4.0.2"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -39,6 +39,9 @@ serialport = "4"
 rand = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Provider crypto rustls dipasang eksplisit di awal `run()`; reqwest 0.13 lewat
+# tauri-plugin-updater memakai `rustls-no-provider` dan panic bila belum ada provider.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
 local-ip-address = "0.6"

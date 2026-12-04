@@ -10,7 +10,22 @@ use std::net::Ipv4Addr;
 use std::str::FromStr;
 use tauri::{AppHandle, Manager, State};
 
-const MODE_VALID: [&str; 4] = ["standalone", "server", "client_pc", "client_mobile"];
+// Peran perangkat ditegakkan per platform: Android hanya client_mobile, desktop tanpa client_mobile.
+#[cfg(not(target_os = "android"))]
+const MODE_VALID: [&str; 3] = ["standalone", "server", "client_pc"];
+#[cfg(target_os = "android")]
+const MODE_VALID: [&str; 1] = ["client_mobile"];
+
+pub(crate) fn mode_allowed(mode: &str) -> bool {
+    MODE_VALID.contains(&mode)
+}
+
+pub(crate) fn mode_error(mode: &str) -> String {
+    format!(
+        "Mode tidak valid di platform ini: {mode}. Mode yang diizinkan: {}",
+        MODE_VALID.join(", ")
+    )
+}
 
 #[derive(Debug, Serialize)]
 pub struct RuntimeConfig {
@@ -24,6 +39,7 @@ pub struct RuntimeConfig {
     pub session_expires_at: Option<String>,
     pub has_device_secret: bool,
     pub has_session_token: bool,
+    pub setup_completed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,12 +74,12 @@ pub struct LanServerStatusView {
     pub paired_devices_count: i64,
 }
 
-fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, String> {
+pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, String> {
     db::ensure_runtime_config(conn);
     conn.query_row(
         "SELECT mode, server_port, server_ip, device_id, device_name, paired_server_name,
                 last_catalog_sync_at, session_expires_at,
-                device_secret IS NOT NULL, session_token IS NOT NULL
+                device_secret IS NOT NULL, session_token IS NOT NULL, setup_completed
          FROM app_runtime_config WHERE id = 1",
         [],
         |row| {
@@ -78,6 +94,7 @@ fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, String> {
                 session_expires_at: row.get(7)?,
                 has_device_secret: row.get::<_, i64>(8)? != 0,
                 has_session_token: row.get::<_, i64>(9)? != 0,
+                setup_completed: row.get::<_, i64>(10)? != 0,
             })
         },
     )
@@ -164,8 +181,8 @@ pub fn set_runtime_mode(
 ) -> Result<RuntimeConfig, String> {
     require_admin_when_logged_in(auth.inner())?;
     let mode = mode.trim().to_ascii_lowercase();
-    if !MODE_VALID.contains(&mode.as_str()) {
-        return Err(format!("Mode tidak valid: {mode}"));
+    if !mode_allowed(&mode) {
+        return Err(mode_error(&mode));
     }
     {
         let conn = state.0.lock().map_err(|e| e.to_string())?;

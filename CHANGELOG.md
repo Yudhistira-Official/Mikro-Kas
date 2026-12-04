@@ -5,6 +5,34 @@ All notable changes to MikroKas will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.2] - 2026-12-04
+
+### Added
+- **Setup Awal (First-Run Wizard)**: desktop menampilkan wizard sekali pada instalasi baru — pilih peran perangkat (`standalone` / `server` / `client_pc`), isi nama toko + password admin (mode `server` menambah port; `client_pc` mengisi IP server + port dengan uji koneksi), lalu ringkasan dan **Mulai Pakai**. Command Rust `complete_initial_setup` menulis mode + toko + password admin + flag dalam satu transaksi SQLite, dijaga `setup_completed = 0` agar tidak bisa dipakai mereset password tanpa autentikasi.
+- **Peran perangkat tetap**: Android hanya `client_mobile` (dipaksa di Rust, bukan sekadar menyembunyikan tombol); desktop hanya `standalone` / `server` / `client_pc`. Baris `app_runtime_config` dinormalkan saat start, termasuk DB hasil restore backup.
+
+### Changed
+- **Tab Jaringan desktop**: opsi "Client Mobile" dihapus; kartu QR menjadi "Hubungkan HP sebagai Client Mobile".
+- **Layar pairing Android**: tombol "Kembali ke Mode Standalone" dihapus; setelah pairing sukses UI menandai setup selesai.
+
+### Fixed
+- **Crash startup Android**: `tauri-plugin-updater` memakai reqwest dengan `rustls-no-provider`, dan tidak ada yang memasang crypto provider — aplikasi SIGABRT bila client updater dibuat lebih dulu. Provider `ring` sekarang dipasang eksplisit di awal `run()`.
+- **Crash startup Android**: kelas `PdfOpenerPlugin.kt` hilang karena `.gitignore` mengabaikan `gen/android/app/src/main/java`; folder kelas kustom kini ikut repo.
+
+---
+
+## [4.0.2] - 2026-12-04
+
+### Fixed
+- **Crash startup Android**: `tauri-plugin-updater` menarik `reqwest` 0.13 dengan fitur `rustls-no-provider`, sementara client `reqwest` 0.12 aplikasi memasang provider secara global saat pertama kali dibuat. Bila client updater terbentuk lebih dulu, proses panic (`No rustls crypto provider is configured`) lalu SIGABRT dalam <1 detik. Crypto provider `ring` kini dipasang eksplisit di awal `run()`, sebelum plugin mana pun.
+- **`PdfOpenerPlugin.kt` hilang saat regenerate**: `src-tauri/gen/android/app/src/main/java/` ikut di-ignore, sehingga `tauri android init` menghapus kelas Kotlin dan aplikasi gagal start (`ClassNotFoundException`). Folder itu sekarang di-whitelist di `.gitignore`.
+- **Ikon launcher Android**: `ic_launcher*.png` per density diganti dengan logo resmi.
+
+### Added
+- **Peran perangkat tetap + setup awal**: Android hanya `client_mobile`, desktop hanya `standalone`/`server`/`client_pc`. Mode dinormalkan saat DB dibuka dan divalidasi per platform di Rust.
+- **Wizard setup awal**: instalasi bersih memilih peran (Standalone / Server LAN / Client PC), mengisi nama toko dan password admin, lalu menyalakan server LAN bila dipilih. Instalasi lama tidak melihat wizard (`setup_completed` di-backfill).
+- **Command `complete_initial_setup`**: guard sekali-pakai, validasi password (min 6, bukan `admin`), tulis data dalam satu transaksi SQLite.
+
 ## [4.0.1] - 2026-12-03
 
 ### Added

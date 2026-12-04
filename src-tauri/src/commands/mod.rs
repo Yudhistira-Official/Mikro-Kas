@@ -57,6 +57,7 @@ pub mod qris_util_cmd;
 /// Phase 4-5: Sales representative dan komisi
 pub mod sales_cmd;
 pub mod serial_cmd;
+pub mod setup_cmd;
 pub mod shift_cmd;
 /// Stock opname (stok fisik vs stok sistem)
 pub mod stats_cmd;

@@ -3,7 +3,7 @@ import { invoke } from "../utils/ipc";
 import { useToast } from "../hooks/useToast";
 import QrPairingScanner from "../components/lan/QrPairingScanner";
 
-export default function MobilePairing({ onPaired, onResetStandalone }) {
+export default function MobilePairing({ onPaired }) {
   const { addToast } = useToast();
   const [verifying, setVerifying] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
@@ -17,24 +17,13 @@ export default function MobilePairing({ onPaired, onResetStandalone }) {
         payloadJson,
         deviceName: null,
       });
+      // Tandai setup awal selesai; guard backend menolak bila sudah pernah.
+      await invoke("complete_initial_setup", { input: { mode: "client_mobile" } }).catch(() => {});
       addToast(`Terhubung ke ${res.store_name || "Server MikroKas"}`, "success");
       window.dispatchEvent(new Event("runtime-config-changed"));
       onPaired?.(res);
     } catch (err) {
       setErrorMsg(String(err) || "QR Pairing tidak valid atau kedaluwarsa. Refresh QR di layar Server.");
-    } finally {
-      setVerifying(false);
-    }
-  };
-
-  const handleStandalone = async () => {
-    setVerifying(true);
-    try {
-      await invoke("set_runtime_mode", { mode: "standalone", serverPort: null });
-      window.dispatchEvent(new Event("runtime-config-changed"));
-      onResetStandalone?.();
-    } catch (err) {
-      setErrorMsg(String(err));
     } finally {
       setVerifying(false);
     }
@@ -59,12 +48,6 @@ export default function MobilePairing({ onPaired, onResetStandalone }) {
         )}
 
         <QrPairingScanner onDetected={handleDetected} disabled={verifying} />
-
-        <div className="mobile-pairing-actions">
-          <button type="button" className="btn-secondary" onClick={handleStandalone} disabled={verifying}>
-            Kembali ke Mode Standalone
-          </button>
-        </div>
       </div>
     </div>
   );

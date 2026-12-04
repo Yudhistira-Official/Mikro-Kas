@@ -19,6 +19,15 @@ src-tauri/gen/android/app/src/*
 !src-tauri/gen/android/app/src/main/
 src-tauri/gen/android/app/src/main/*
 !src-tauri/gen/android/app/src/main/AndroidManifest.xml
+# Kelas Kotlin kustom (PdfOpenerPlugin.kt, MainActivity.kt) harus ikut repo:
+# kalau tidak, `tauri android init` menghapusnya dan aplikasi crash saat start
+# (ClassNotFoundException di WryActivity.getAppClass). Folder `generated/` tetap abaikan.
+!src-tauri/gen/android/app/src/main/java/
+src-tauri/gen/android/app/src/main/java/generated/
+!src-tauri/gen/android/app/src/main/java/com/
+!src-tauri/gen/android/app/src/main/java/com/yudhis/
+!src-tauri/gen/android/app/src/main/java/com/yudhis/mikrokas/
+!src-tauri/gen/android/app/src/main/java/com/yudhis/mikrokas/*.kt
 # Konfigurasi keamanan jaringan Android: ketat di Release, cleartext hanya di Debug.
 !src-tauri/gen/android/app/src/main/res/
 !src-tauri/gen/android/app/src/main/res/xml/

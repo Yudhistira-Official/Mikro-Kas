@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "mikrokas"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2438,6 +2438,7 @@ dependencies = [
  "rand 0.8.7",
  "reqwest 0.12.28",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "serialport",

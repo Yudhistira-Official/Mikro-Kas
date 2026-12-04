@@ -3371,3 +3371,109 @@ select optgroup {
     padding: 6px 14px;
   }
 }
+
+/* ============================================================
+   WP-B: Setup Wizard awal (first-run)
+   ============================================================ */
+.setup-wizard-page {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--color-surface, #F8FAFC);
+}
+
+.setup-wizard-card {
+  width: 100%;
+  max-width: 640px;
+  gap: 16px;
+}
+
+.setup-wizard-progress {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.setup-wizard-progress-dot {
+  width: 28px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-surface-container-high, #E2E8F0);
+}
+
+.setup-wizard-progress-dot.is-done {
+  background: var(--color-primary-fixed-dim, #BFDBFE);
+}
+
+.setup-wizard-progress-dot.is-active {
+  background: var(--color-primary, #3B82F6);
+}
+
+.setup-wizard-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.setup-wizard-form .material-symbols-outlined {
+  font-size: 22px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.setup-wizard-form .lan-mode-option .material-symbols-outlined {
+  font-size: 24px;
+  color: var(--color-primary);
+}
+
+.setup-wizard-form .lan-mode-option {
+  min-height: 44px;
+  padding: 16px;
+}
+
+.setup-wizard-form .input-field,
+.setup-wizard-form .btn-primary,
+.setup-wizard-form .btn-secondary {
+  min-height: 44px;
+}
+
+.setup-wizard-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.setup-wizard-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--color-surface-border, #E2E8F0);
+  background: var(--color-surface-container-low, #F8FAFC);
+}
+
+@media (max-width: 767px) {
+  .setup-wizard-page {
+    align-items: flex-start;
+    padding: 16px 12px;
+  }
+
+  .setup-wizard-card {
+    padding: 14px;
+  }
+
+  .setup-wizard-form .lan-mode-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .setup-wizard-actions,
+  .setup-wizard-actions > button {
+    width: 100%;
+  }
+}

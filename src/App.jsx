@@ -71,6 +71,7 @@ import Login from "./pages/Login";
 import LanNetwork from "./pages/LanNetwork";
 import MobilePairing from "./pages/MobilePairing";
 import MobileMonitoring from "./pages/MobileMonitoring";
+import SetupWizard from "./pages/SetupWizard";
 import ServerConfigModal from "./components/lan/ServerConfigModal";
 
 // ============================================================
@@ -199,7 +200,8 @@ function App() {
         setClientPcOfflineMode(false);
       }
     } catch {
-      setRuntimeConfig({ mode: "standalone" });
+      // Kegagalan baca DB tidak boleh mengunci aplikasi di wizard (§6).
+      setRuntimeConfig({ mode: "standalone", setup_completed: true });
       invoke("get_current_user").then(setCurrentUser).catch(() => setCurrentUser(null));
     }
   }, []);
@@ -309,15 +311,15 @@ function App() {
 
   const mode = runtimeConfig?.mode || "standalone";
 
-  if (mode === "client_mobile" && (!runtimeConfig.server_ip || !runtimeConfig.has_device_secret || forcePairing)) {
+  if (
+    mode === "client_mobile" &&
+    platform === "mobile" &&
+    (!runtimeConfig.server_ip || !runtimeConfig.has_device_secret || forcePairing)
+  ) {
     return (
       <ToastProvider>
         <MobilePairing
           onPaired={() => {
-            setForcePairing(false);
-            refreshRuntimeAndUser();
-          }}
-          onResetStandalone={() => {
             setForcePairing(false);
             refreshRuntimeAndUser();
           }}
@@ -345,6 +347,15 @@ function App() {
             refreshRuntimeAndUser();
           }}
         />
+      </ToastProvider>
+    );
+  }
+
+  // Gate setup awal: hanya desktop (Android selalu client_mobile → layar pairing).
+  if (runtimeConfig?.setup_completed === false && mode !== "client_mobile") {
+    return (
+      <ToastProvider>
+        <SetupWizard runtimeConfig={runtimeConfig} onDone={refreshRuntimeAndUser} />
       </ToastProvider>
     );
   }
@@ -388,7 +399,7 @@ function App() {
     );
   }
 
-  if (mode === "client_mobile") {
+  if (mode === "client_mobile" && platform === "mobile") {
     return (
       <ToastProvider>
         <RouteTracker />

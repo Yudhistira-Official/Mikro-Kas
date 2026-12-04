@@ -241,7 +241,7 @@ pub fn init_db(app_dir: PathBuf) -> Result<Connection, String> {
     ensure_column(&conn, "app_runtime_config", "cached_user_json", "TEXT");
     ensure_column(&conn, "app_runtime_config", "session_expires_at", "TEXT");
     ensure_column(&conn, "lan_paired_devices", "device_secret_hash", "TEXT");
-    ensure_runtime_config(&conn);
+    ensure_setup_state(&conn);
 
     // Mode Server aktif: WAL untuk performa commit. Android tetap memakai konfigurasi eksisting.
     #[cfg(not(target_os = "android"))]
@@ -287,6 +287,53 @@ pub fn ensure_runtime_config(conn: &Connection) {
     }
 }
 
+/// Kolom `setup_completed` + backfill instalasi lama + normalisasi peran per platform.
+///
+/// R1: backfill hanya boleh terjadi SEKALI, pada saat kolom belum ada. Baris runtime config
+/// lama tanpa kolom = instalasi pra-fitur (wizard tidak pernah ada) → dianggap selesai.
+/// Memakai `COUNT(*) > 0` sebagai sinyal salah: instalasi bersih yang sudah punya baris
+/// (dibuat `ensure_runtime_config` saat start pertama) tapi wizard belum selesai akan
+/// ter-backfill `1` dan wizard hilang selamanya.
+pub fn ensure_setup_state(conn: &Connection) {
+    let had_setup_column = column_exists(conn, "app_runtime_config", "setup_completed");
+    let had_runtime_config: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM app_runtime_config WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    ensure_column(
+        conn,
+        "app_runtime_config",
+        "setup_completed",
+        "INTEGER NOT NULL DEFAULT 0",
+    );
+    ensure_runtime_config(conn);
+
+    if !had_setup_column && had_runtime_config {
+        // Instalasi lama (naik versi) tidak boleh melihat wizard setup.
+        let _ = conn.execute(
+            "UPDATE app_runtime_config SET setup_completed = 1 WHERE id = 1",
+            [],
+        );
+    }
+
+    // Normalisasi peran per platform: Android hanya client_mobile, desktop tanpa client_mobile.
+    #[cfg(target_os = "android")]
+    let _ = conn.execute(
+        "UPDATE app_runtime_config SET mode = 'client_mobile' WHERE id = 1 AND mode <> 'client_mobile'",
+        [],
+    );
+    #[cfg(not(target_os = "android"))]
+    let _ = conn.execute(
+        "UPDATE app_runtime_config SET mode = 'standalone' WHERE id = 1 AND mode = 'client_mobile'",
+        [],
+    );
+}
+
 /// Pragma SQLite untuk mode Server (desktop saja). Serialisasi tetap dijaga Mutex<Connection>.
 pub fn apply_server_pragmas(conn: &Connection) {
     let _ = conn.execute_batch(
@@ -297,16 +344,28 @@ pub fn apply_server_pragmas(conn: &Connection) {
 }
 
 pub fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) {
+    if column_exists(conn, table, column) {
+        return;
+    }
+
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
+    match conn.execute(&sql, []) {
+        Ok(_) => eprintln!("DB_INIT: Kolom {table}.{column} ditambahkan"),
+        Err(e) => eprintln!("DB_INIT: Kolom {table}.{column} gagal ditambahkan: {e}"),
+    }
+}
+
+/// True bila tabel punya kolom tersebut. Tabel tidak ada / PRAGMA gagal → false.
+pub fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
     let pragma = format!("PRAGMA table_info({table})");
     let mut stmt = match conn.prepare(&pragma) {
         Ok(stmt) => stmt,
         Err(e) => {
             eprintln!("DB_INIT: PRAGMA {table} gagal: {e}");
-            return;
+            return false;
         }
     };
-    let has_column = stmt
-        .query_map([], |row| row.get::<_, String>(1))
+    stmt.query_map([], |row| row.get::<_, String>(1))
         .ok()
         .and_then(|rows| {
             for row in rows {
@@ -316,17 +375,7 @@ pub fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &
             }
             Some(false)
         })
-        .unwrap_or(false);
-
-    if has_column {
-        return;
-    }
-
-    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
-    match conn.execute(&sql, []) {
-        Ok(_) => eprintln!("DB_INIT: Kolom {table}.{column} ditambahkan"),
-        Err(e) => eprintln!("DB_INIT: Kolom {table}.{column} gagal ditambahkan: {e}"),
-    }
+        .unwrap_or(false)
 }
 
 fn ensure_dir(dir: &PathBuf) -> Result<(), String> {
@@ -373,7 +422,7 @@ fn seed_default_admin(conn: &Connection) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::seed_default_admin;
+    use super::{ensure_setup_state, seed_default_admin};
     use bcrypt::verify;
     use rusqlite::{params, Connection};
 
@@ -530,5 +579,94 @@ mod tests {
         let (_, _, active) = seeded_admin_fields(&conn);
         assert_eq!(active, 1);
         assert!(verify("admin", &password_hash(&conn, "admin")).unwrap());
+    }
+
+    // --- R1: backfill `setup_completed` & normalisasi mode per platform ---
+
+    /// Tabel runtime config persis seperti migrasi 044 (tanpa `setup_completed`).
+    fn test_connection_with_runtime_config(seed_row: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mode TEXT NOT NULL DEFAULT 'standalone'
+                    CHECK (mode IN ('standalone', 'server', 'client_pc', 'client_mobile')),
+                server_port INTEGER NOT NULL DEFAULT 8080,
+                server_ip TEXT,
+                device_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                device_secret TEXT,
+                paired_server_name TEXT,
+                session_token TEXT,
+                cached_user_json TEXT,
+                session_expires_at TEXT,
+                last_catalog_sync_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+        if seed_row {
+            conn.execute(
+                "INSERT INTO app_runtime_config (id, mode, device_id, device_name)
+                 VALUES (1, 'client_mobile', 'dev-lama', 'PC Lama')",
+                [],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn runtime_row(conn: &Connection) -> (String, i64) {
+        conn.query_row(
+            "SELECT mode, setup_completed FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fresh_install_starts_with_setup_incomplete() {
+        let conn = test_connection_with_runtime_config(false);
+        ensure_setup_state(&conn);
+        let (mode, flag) = runtime_row(&conn);
+        assert_eq!(flag, 0, "instalasi bersih harus melihat wizard");
+        assert_eq!(mode, "standalone");
+    }
+
+    #[test]
+    fn existing_config_row_is_backfilled_as_setup_completed() {
+        let conn = test_connection_with_runtime_config(true);
+        ensure_setup_state(&conn);
+        let (_, flag) = runtime_row(&conn);
+        assert_eq!(flag, 1, "instalasi lama tidak boleh melihat wizard");
+    }
+
+    #[test]
+    fn desktop_normalizes_client_mobile_to_standalone() {
+        let conn = test_connection_with_runtime_config(true);
+        ensure_setup_state(&conn);
+        let (mode, _) = runtime_row(&conn);
+        assert_eq!(mode, "standalone");
+    }
+
+    #[test]
+    fn ensure_setup_state_is_idempotent() {
+        let conn = test_connection_with_runtime_config(true);
+        ensure_setup_state(&conn);
+        ensure_setup_state(&conn);
+        let (mode, flag) = runtime_row(&conn);
+        assert_eq!(mode, "standalone");
+        assert_eq!(flag, 1);
+    }
+
+    #[test]
+    fn fresh_install_restart_before_wizard_still_incomplete() {
+        // Regresi R1: start kedua pada instalasi baru tidak boleh menganggapnya "instalasi lama".
+        let conn = test_connection_with_runtime_config(false);
+        ensure_setup_state(&conn);
+        ensure_setup_state(&conn);
+        let (_, flag) = runtime_row(&conn);
+        assert_eq!(flag, 0, "wizard harus tetap muncul setelah restart");
     }
 }
