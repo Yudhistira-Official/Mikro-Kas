@@ -3,14 +3,14 @@
 //! Modul ini hanya dikompilasi pada target non-Android. Proses `cloudflared`
 //! dijalankan sebagai child process dengan pip stdout/stderr yang terus dikuras
 //! oleh thread latar belakang, sehingga child tidak pernah memblokir karena pipe
-//! penuh. Token tunnel hanya dipakai sebagai argumen proses dan TIDAK PERNAH
-//! ditulis ke log, DTO, atau pesan error.
+//! penuh. Token tunnel hanya dikirim lewat environment variable `TUNNEL_TOKEN`
+//! dan TIDAK PERNAH ditulis ke argv, log, DTO, atau pesan error.
 #![cfg(not(target_os = "android"))]
 
 use crate::db::DbState;
 use crate::lan_types::TunnelStatusView;
 use rusqlite::Connection;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -46,9 +46,11 @@ struct TunnelInner {
     /// sehingga `build_tunnel_status` boleh memakai mode tersimpan di DB.
     mode: String,
     /// URL eksternal hasil quick tunnel / named tunnel.
-    public_url: Option<String>,
+    pub(crate) public_url: Option<String>,
     /// Pesan error terakhir (tanpa token).
-    last_error: Option<String>,
+    pub(crate) last_error: Option<String>,
+    /// Counter monotonic untuk membatalkan start lama yang tertunda.
+    generation: u64,
 }
 
 impl Default for TunnelInner {
@@ -59,6 +61,7 @@ impl Default for TunnelInner {
             mode: String::new(),
             public_url: None,
             last_error: None,
+            generation: 0,
         }
     }
 }
@@ -69,18 +72,25 @@ impl Default for TunnelInner {
 #[derive(Default)]
 pub struct TunnelHandle {
     inner: Mutex<TunnelInner>,
+    /// Serialisasi operasi start agar dua start tidak saling menggantikan child.
+    start_lock: tokio::sync::Mutex<()>,
+    /// Serialisasi unduhan biner agar tidak ada dua penulis file bersamaan.
+    install_lock: tokio::sync::Mutex<()>,
 }
 
 impl Drop for TunnelHandle {
     fn drop(&mut self) {
-        // State Tauri dilepas saat event loop selesai. Hentikan child secara paksa
-        // dan tunggu agar tidak ada proses orphan pada Windows maupun Unix.
-        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(child) = guard.child.as_mut() {
+        // Ambil child lalu LEPASKAN mutex sebelum kill/wait yang memblokir.
+        let child = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .child
+            .take();
+        if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
-        guard.child = None;
     }
 }
 
@@ -206,9 +216,18 @@ fn official_download_url() -> Option<&'static str> {
 /// - `Err(String)` bila unduhan gagal, ukuran mencurigakan, atau platform tidak didukung.
 ///
 /// Side effects:
-/// - Menulis `<app_data>/bin/cloudflared.tmp` lalu rename ke nama biner final.
-/// - Menandai biner executable (0o755) pada Unix.
+/// - Menulis `<app_data>/bin/cloudflared.<uuid>.tmp` lalu rename atomik ke nama final.
+/// - Menandai biner executable (0o755) pada Unix; file temporer dihapus bila gagal.
 pub async fn ensure_cloudflared_binary(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(existing) = resolve_cloudflared_binary(app) {
+        return Ok(existing);
+    }
+    // Serialisasi unduhan: dua pemanggil tidak boleh menulis biner bersamaan.
+    let handle = app
+        .try_state::<TunnelHandle>()
+        .ok_or_else(|| "State tunnel tidak tersedia".to_string())?;
+    let _install_guard = handle.install_lock.lock().await;
+    // Cek ulang setelah mutex: pemanggil lain mungkin baru saja memasang biner.
     if let Some(existing) = resolve_cloudflared_binary(app) {
         return Ok(existing);
     }
@@ -241,20 +260,50 @@ pub async fn ensure_cloudflared_binary(app: &AppHandle) -> Result<PathBuf, Strin
         .join("bin");
     std::fs::create_dir_all(&bin_dir)
         .map_err(|e| format!("Gagal membuat direktori bin cloudflared: {e}"))?;
-    // Tulis ke .tmp dulu agar biner lama tidak rusak bila unduhan terputus.
-    let temporary = bin_dir.join("cloudflared.tmp");
-    std::fs::write(&temporary, bytes.as_ref())
-        .map_err(|e| format!("Gagal menulis biner cloudflared sementara: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("Gagal menandai cloudflared sebagai executable: {e}"))?;
+    write_binary_atomically(&bin_dir, bytes.as_ref())
+}
+
+/// Tulis biner ke file temporer unik lalu pindahkan ke path final secara atomik.
+///
+/// Parameters:
+/// - `bin_dir`: direktori tujuan pemasangan biner.
+/// - `bytes`: isi biner cloudflared yang sudah divalidasi.
+///
+/// Returns:
+/// - `Ok(PathBuf)` path biner final setelah rename.
+/// - `Err(String)` bila create/write/sync/chmod/rename gagal.
+///
+/// Side effects:
+/// - Membuat `cloudflared.<uuid>.tmp` dengan `create_new(true)`, menulis +
+///   `sync_all`, menandai 0o755 pada Unix, lalu `fs::rename`.
+/// - File temporer SELALU dihapus pada jalur gagal.
+fn write_binary_atomically(bin_dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let final_path = bin_dir.join(CLOUDFLARED_FILE_NAME);
+    let temporary = bin_dir.join(format!("cloudflared.{}.tmp", uuid::Uuid::new_v4()));
+    let outcome = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|e| format!("Gagal membuat berkas sementara cloudflared: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("Gagal menulis biner cloudflared: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Gagal menyinkronkan biner cloudflared: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("Gagal menandai cloudflared sebagai executable: {e}"))?;
+        }
+        std::fs::rename(&temporary, &final_path)
+            .map_err(|e| format!("Gagal memasang biner cloudflared: {e}"))?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&temporary);
     }
-    let target = bin_dir.join(CLOUDFLARED_FILE_NAME);
-    std::fs::rename(&temporary, &target)
-        .map_err(|e| format!("Gagal memasang biner cloudflared: {e}"))?;
-    Ok(target)
+    outcome.map(|()| final_path)
 }
 
 /// Ekstrak URL quick tunnel dari satu baris output cloudflared.
@@ -337,7 +386,7 @@ pub(crate) fn validate_remote_url(raw: &str) -> Result<String, String> {
 /// - `binary`: path biner cloudflared.
 /// - `mode`: `quick` atau `named`.
 /// - `local_port`: port LAN Server yang diteruskan pada mode quick.
-/// - `tunnel_token`: token named tunnel (hanya dipakai sebagai argumen proses).
+/// - `tunnel_token`: token named tunnel (hanya lewat env `TUNNEL_TOKEN`, bukan argv).
 ///
 /// Returns:
 /// - `Ok(Command)` dengan stdin null, stdout/stderr piped, dan CREATE_NO_WINDOW di Windows.
@@ -359,10 +408,10 @@ fn build_command(
                 .arg(format!("http://127.0.0.1:{local_port}"));
         }
         "named" => {
-            command.arg("run").arg("--token");
-            // Token tidak pernah diprint/ddilog; hanya argumen proses child.
+            command.arg("run");
+            // Token lewat environment variable agar tidak terlihat di ps/process list.
             if let Some(token) = tunnel_token {
-                command.arg(token);
+                command.env("TUNNEL_TOKEN", token);
             }
         }
         other => return Err(format!("Mode tunnel tidak dikenal: {other}")),
@@ -417,25 +466,66 @@ fn drain_stream<R: std::io::Read + Send + 'static>(
         });
 }
 
-/// Hentikan dan tunggu child process tunnel apa pun (tanpa mengubah status).
-fn terminate_child(app: &AppHandle) {
-    let Some(handle) = app.try_state::<TunnelHandle>() else {
-        return;
-    };
+/// Ambil child dan naikkan generation tanpa menahan mutex saat kill/wait.
+///
+/// Returns: child yang diambil (None bila tidak ada / state tidak tersedia).
+///
+/// Side effects: status `stopped`, mode `off`, URL/error dibersihkan, generation +1.
+fn take_child_for_stop(app: &AppHandle) -> Option<Child> {
+    let handle = app.try_state::<TunnelHandle>()?;
     let mut guard = inner_lock(&handle);
-    if let Some(child) = guard.child.as_mut() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    guard.child = None;
+    guard.generation = guard.generation.wrapping_add(1);
+    guard.status = "stopped".to_string();
+    guard.mode = "off".to_string();
+    guard.public_url = None;
+    guard.last_error = None;
+    guard.child.take()
 }
 
-/// True bila child cloudflared sudah keluar sendiri (dan sudah di-reap).
-fn child_exited(app: &AppHandle) -> bool {
+/// Matikan dan tunggu child di luar mutex (dipakai caller sinkron).
+fn kill_and_wait(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Terapkan status baru HANYA bila generation masih sama.
+///
+/// Parameters:
+/// - `inner`: state runtime tunnel yang sudah dikunci.
+/// - `my_gen`: generation yang dicatat saat start dimulai.
+/// - `mode`/`status`/`public_url`/`last_error`: nilai baru yang akan ditulis.
+///
+/// Returns: `true` bila commit dilakukan, `false` bila sesi sudah usang.
+///
+/// Side effects: tidak ada I/O; murni mutasi state bersyarat (mudah diuji).
+fn commit_if_current(
+    inner: &mut TunnelInner,
+    my_gen: u64,
+    mode: &str,
+    status: &str,
+    public_url: Option<String>,
+    last_error: Option<String>,
+) -> bool {
+    if inner.generation != my_gen {
+        return false;
+    }
+    inner.mode = mode.to_string();
+    inner.status = status.to_string();
+    inner.public_url = public_url;
+    inner.last_error = last_error;
+    true
+}
+
+/// True bila child cloudflared sudah keluar sendiri; generasi usang = abort.
+fn child_exited(app: &AppHandle, my_gen: u64) -> bool {
     let Some(handle) = app.try_state::<TunnelHandle>() else {
         return true;
     };
     let mut guard = inner_lock(&handle);
+    // Stop/start lain sudah menggantikan sesi: jangan menyentuh child barunya.
+    if guard.generation != my_gen {
+        return true;
+    }
     let Some(child) = guard.child.as_mut() else {
         return true;
     };
@@ -448,14 +538,23 @@ fn child_exited(app: &AppHandle) -> bool {
     }
 }
 
-/// Simpan status error runtime dan bersihkan child bila masih hidup.
-fn set_tunnel_error(app: &AppHandle, message: &str) {
-    terminate_child(app);
-    if let Some(handle) = app.try_state::<TunnelHandle>() {
+/// Simpan status error HANYA untuk sesi aktif, lalu matikan child via spawn_blocking.
+async fn set_tunnel_error(app: &AppHandle, my_gen: u64, message: &str) {
+    let child = {
+        let Some(handle) = app.try_state::<TunnelHandle>() else {
+            return;
+        };
         let mut guard = inner_lock(&handle);
+        if guard.generation != my_gen {
+            return;
+        }
         guard.status = "error".to_string();
         guard.last_error = Some(message.to_string());
         guard.public_url = None;
+        guard.child.take()
+    };
+    if let Some(child) = child {
+        let _ = tokio::task::spawn_blocking(move || kill_and_wait(child)).await;
     }
 }
 
@@ -475,13 +574,22 @@ fn status_view(app: &AppHandle) -> Result<TunnelStatusView, String> {
 ///
 /// Side effects: mematikan child cloudflared, mengubah status runtime menjadi `stopped`.
 pub fn stop_tunnel(app: &AppHandle) {
-    terminate_child(app);
-    if let Some(handle) = app.try_state::<TunnelHandle>() {
-        let mut guard = inner_lock(&handle);
-        guard.status = "stopped".to_string();
-        guard.mode = "off".to_string();
-        guard.public_url = None;
-        guard.last_error = None;
+    if let Some(child) = take_child_for_stop(app) {
+        kill_and_wait(child);
+    }
+}
+
+/// Varian async: `kill()`/`wait()` berjalan di `spawn_blocking` agar runtime tidak stall.
+///
+/// Parameters:
+/// - `app`: AppHandle Tauri yang mengelola [`TunnelHandle`].
+///
+/// Returns: tidak ada.
+///
+/// Side effects: sama dengan [`stop_tunnel`], tanpa memblokir thread async.
+pub async fn stop_tunnel_async(app: &AppHandle) {
+    if let Some(child) = take_child_for_stop(app) {
+        let _ = tokio::task::spawn_blocking(move || kill_and_wait(child)).await;
     }
 }
 
@@ -507,7 +615,7 @@ pub fn build_tunnel_status(app: &AppHandle, conn: &Connection) -> TunnelStatusVi
     let binary_path = resolve_cloudflared_binary(app).map(|path| path.to_string_lossy().into_owned());
     let installed = binary_path.is_some();
 
-    let (mut status, mut mode, mut public_url, mut last_error): (
+    let (mut status, mode, mut public_url, last_error): (
         String,
         String,
         Option<String>,
@@ -611,8 +719,18 @@ pub async fn start_tunnel(
     remote_url: Option<String>,
     tunnel_token: Option<String>,
 ) -> Result<TunnelStatusView, String> {
-    // Satu tunnel aktif per aplikasi: hentikan yang lama sebelum yang baru.
-    stop_tunnel(app);
+    // Serialisasi start: dua start paralel tidak boleh saling menggantikan child.
+    let handle = app
+        .try_state::<TunnelHandle>()
+        .ok_or_else(|| "State tunnel tidak tersedia".to_string())?;
+    let _start_guard = handle.start_lock.lock().await;
+    // Hentikan sesi lama, lalu buat generation baru milik sesi ini.
+    stop_tunnel_async(app).await;
+    let my_gen = {
+        let mut guard = inner_lock(&handle);
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.generation
+    };
     let mode = mode.trim().to_ascii_lowercase();
 
     if mode == "off" {
@@ -625,12 +743,12 @@ pub async fn start_tunnel(
             .as_deref()
             .ok_or_else(|| "Mode custom memerlukan remote_url".to_string())
             .and_then(validate_remote_url)?;
-        if let Some(handle) = app.try_state::<TunnelHandle>() {
+        let committed = {
             let mut guard = inner_lock(&handle);
-            guard.status = "running".to_string();
-            guard.mode = "custom".to_string();
-            guard.public_url = Some(url);
-            guard.last_error = None;
+            commit_if_current(&mut guard, my_gen, "custom", "running", Some(url), None)
+        };
+        if !committed {
+            return Err("Start tunnel dibatalkan karena konfigurasi berubah.".to_string());
         }
         return status_view(app);
     }
@@ -669,25 +787,42 @@ pub async fn start_tunnel(
         if let Some(stream) = stderr {
             drain_stream(stream, None);
         }
-        if let Some(handle) = app.try_state::<TunnelHandle>() {
+        // Simpan child HANYA bila sesi masih aktif; jika tidak, matikan di
+        // spawn_blocking (di luar mutex) dan batalkan tanpa mengubah state.
+        let mut child_slot = Some(child);
+        let accepted = {
             let mut guard = inner_lock(&handle);
-            guard.child = Some(child);
-            guard.status = "starting".to_string();
-            guard.mode = "named".to_string();
-            guard.public_url = Some(url);
-            guard.last_error = None;
+            if guard.generation != my_gen {
+                false
+            } else {
+                guard.child = child_slot.take();
+                guard.status = "starting".to_string();
+                guard.mode = "named".to_string();
+                guard.public_url = Some(url);
+                guard.last_error = None;
+                true
+            }
+        };
+        if !accepted {
+            if let Some(stale) = child_slot.take() {
+                let _ = tokio::task::spawn_blocking(move || kill_and_wait(stale)).await;
+            }
+            return Err("Start tunnel dibatalkan karena tunnel dihentikan.".to_string());
         }
 
         tokio::time::sleep(Duration::from_millis(NAMED_STARTUP_CHECK_MS)).await;
-        if child_exited(app) {
+        if child_exited(app, my_gen) {
             let message = "cloudflared berhenti segera setelah dijalankan. Periksa token tunnel dan koneksi internet.";
-            set_tunnel_error(app, message);
+            set_tunnel_error(app, my_gen, message).await;
             return Err(message.to_string());
         }
-        if let Some(handle) = app.try_state::<TunnelHandle>() {
+        let committed = {
             let mut guard = inner_lock(&handle);
-            guard.status = "running".to_string();
-            guard.last_error = None;
+            let current_url = guard.public_url.clone();
+            commit_if_current(&mut guard, my_gen, "named", "running", current_url, None)
+        };
+        if !committed {
+            return Err("Start tunnel dibatalkan karena tunnel dihentikan.".to_string());
         }
         return status_view(app);
     }
@@ -707,13 +842,25 @@ pub async fn start_tunnel(
         drain_stream(stream, Some(url_tx.clone()));
     }
     drop(url_tx);
-    if let Some(handle) = app.try_state::<TunnelHandle>() {
+    let mut child_slot = Some(child);
+    let accepted = {
         let mut guard = inner_lock(&handle);
-        guard.child = Some(child);
-        guard.status = "starting".to_string();
-        guard.mode = "quick".to_string();
-        guard.public_url = None;
-        guard.last_error = None;
+        if guard.generation != my_gen {
+            false
+        } else {
+            guard.child = child_slot.take();
+            guard.status = "starting".to_string();
+            guard.mode = "quick".to_string();
+            guard.public_url = None;
+            guard.last_error = None;
+            true
+        }
+    };
+    if !accepted {
+        if let Some(stale) = child_slot.take() {
+            let _ = tokio::task::spawn_blocking(move || kill_and_wait(stale)).await;
+        }
+        return Err("Start tunnel dibatalkan karena tunnel dihentikan.".to_string());
     }
 
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
@@ -723,7 +870,7 @@ pub async fn start_tunnel(
             tokio::select! {
                 maybe_url = url_rx.recv() => break maybe_url,
                 _ = ticker.tick() => {
-                    if child_exited(app) {
+                    if child_exited(app, my_gen) {
                         break None;
                     }
                 }
@@ -734,22 +881,23 @@ pub async fn start_tunnel(
 
     match outcome {
         Ok(Some(url)) => {
-            if let Some(handle) = app.try_state::<TunnelHandle>() {
+            let committed = {
                 let mut guard = inner_lock(&handle);
-                guard.status = "running".to_string();
-                guard.public_url = Some(url);
-                guard.last_error = None;
+                commit_if_current(&mut guard, my_gen, "quick", "running", Some(url), None)
+            };
+            if !committed {
+                return Err("Start tunnel dibatalkan karena tunnel dihentikan.".to_string());
             }
             status_view(app)
         }
         Ok(None) => {
             let message = "cloudflared berhenti sebelum URL quick tunnel tersedia. Periksa koneksi internet dan coba lagi.";
-            set_tunnel_error(app, message);
+            set_tunnel_error(app, my_gen, message).await;
             Err(message.to_string())
         }
         Err(_) => {
             let message = "Waktu tunggu URL quick tunnel habis (25 detik). Periksa koneksi internet dan coba lagi.";
-            set_tunnel_error(app, message);
+            set_tunnel_error(app, my_gen, message).await;
             Err(message.to_string())
         }
     }
@@ -757,7 +905,110 @@ pub async fn start_tunnel(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_trycloudflare_url, validate_remote_url};
+    use super::{
+        build_command, commit_if_current, extract_trycloudflare_url, validate_remote_url,
+        write_binary_atomically, TunnelInner, CLOUDFLARED_FILE_NAME,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn stale_generation_cannot_overwrite_status_or_public_url() {
+        let mut inner = TunnelInner::default();
+        inner.generation = 7;
+        inner.status = "starting".to_string();
+        inner.mode = "quick".to_string();
+
+        // Sesi lama (generation 6) mencoba publish URL basi setelah di-stop.
+        assert!(!commit_if_current(
+            &mut inner,
+            6,
+            "quick",
+            "running",
+            Some("https://stale.trycloudflare.com".to_string()),
+            None,
+        ));
+        assert_eq!(inner.status, "starting");
+        assert_eq!(inner.public_url, None, "URL basi tidak boleh menang");
+
+        // Sesi aktif generation 7 masih boleh commit.
+        assert!(commit_if_current(
+            &mut inner,
+            7,
+            "quick",
+            "running",
+            Some("https://fresh.trycloudflare.com".to_string()),
+            None,
+        ));
+        assert_eq!(inner.status, "running");
+        assert_eq!(
+            inner.public_url.as_deref(),
+            Some("https://fresh.trycloudflare.com")
+        );
+    }
+
+    #[test]
+    fn named_tunnel_command_uses_token_env_and_not_argv() {
+        let token = "token-rahasia-named";
+        let command = build_command(Path::new("cloudflared"), "named", 8080, Some(token))
+            .expect("perintah named valid");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["tunnel", "--no-autoupdate", "run"]);
+        assert!(
+            !args.iter().any(|arg| arg.contains(token)),
+            "token tidak boleh terlihat di argv/ps"
+        );
+        let token_env: Vec<_> = command
+            .get_envs()
+            .filter(|(key, _)| *key == "TUNNEL_TOKEN")
+            .collect();
+        assert_eq!(token_env.len(), 1, "TUNNEL_TOKEN wajib di-set tepat sekali");
+        assert_eq!(
+            token_env[0]
+                .1
+                .map(|value| value.to_string_lossy().into_owned())
+                .as_deref(),
+            Some(token)
+        );
+    }
+
+    #[test]
+    fn atomic_binary_write_commits_and_cleans_temp_on_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "mikrokas_tunnel_install_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let bin_dir = base.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("temp bin dir");
+        let payload = vec![7u8; 2048];
+
+        // Happy path: biner final terbentuk, tidak ada sisa .tmp.
+        let installed = write_binary_atomically(&bin_dir, &payload).expect("install sukses");
+        assert_eq!(installed, bin_dir.join(CLOUDFLARED_FILE_NAME));
+        assert_eq!(std::fs::read(&installed).expect("baca biner"), payload);
+        let temp_leftovers = |dir: &Path| -> usize {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(temp_leftovers(&bin_dir), 0, "temp dihapus setelah rename");
+
+        // Failure path: rename ke direktori gagal, temp tetap dibersihkan.
+        std::fs::remove_file(&installed).expect("hapus biner");
+        std::fs::create_dir(&installed).expect("buat direktori penghalang rename");
+        assert!(write_binary_atomically(&bin_dir, &payload).is_err());
+        assert_eq!(temp_leftovers(&bin_dir), 0, "temp dihapus pada kegagalan");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn quick_tunnel_url_is_extracted_from_cloudflared_table_line() {
