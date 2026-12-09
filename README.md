@@ -73,12 +73,20 @@ xattr -cr /Applications/mikrokas.app
 - Backend: Tauri v2 + Rust
 - Database: SQLite lokal pada `app_data_dir`
 - Desktop: Tauri desktop layout dengan sidebar
-- Android: Tauri Android layout dengan bottom navigation dan menu Lainnya
+- Android: Tauri Android layout dengan empat tab bawah (Ringkasan, Riwayat, Stok, Server) untuk monitoring hanya-baca
 - PDF: jsPDF + native viewer/share handoff
 - Barcode/QR: ZXing, jsQR, QRIS TLV/CRC parser
 - Printer: ESC/POS thermal printer melalui device USB/COM yang tersedia
 
 ## Fitur
+
+### Setup Awal dan Perangkat
+
+- **Fase 1 (sebelum login)**: instalasi desktop baru memilih peran **Standalone**, **Server LAN**, atau **Client PC Kasir**. Password admin wajib kuat (minimal 6 karakter, bukan `admin`); nama toko boleh kosong dan akan diisi **Toko Saya**. Client PC memasukkan **Alamat IP Server Kasir** dan **Port**, lalu **Uji Koneksi** sebelum **Mulai Pakai**. Karena sengaja dibuat singkat, pengaturan lain tidak tersedia di wizard ini.
+- **Fase 2 (sesudah login)**: kartu **Lengkapi pengaturan toko** pada Dashboard admin berisi enam tautan cepat — Data Perusahaan, Sistem, Setting Nomor, Pengaturan PPN, Jaringan & Perangkat, dan Data User. Kartu dapat ditutup dengan **Tutup Checklist** dan tidak muncul lagi setelahnya.
+- **Server LAN**: dari **Pengaturan → Jaringan & Perangkat**, tombol **"Aktifkan Mode Server & Buat QR"** menyalakan Server dan membuat Kode QR sekali klik. Halaman menampilkan alamat IP yang terpakai, Kode QR pairing dengan beberapa alamat kandidat, Token Pairing beserta masa berlakunya, dan jumlah perangkat yang pernah mencoba terhubung.
+- **Client PC Kasir**: data toko, PPN, penomoran, dan user dikelola Server; halaman terkait berstatus **Dikelola oleh Server** (hanya-baca). Pengaturan Sistem untuk printer dan scanner tetap lokal.
+- **HP Android**: berperan sebagai **Client Mobile** untuk monitoring langsung. Bila sambungan langsung terputus, layar menampilkan penanda mode polling 15 detik dan tetap memperbarui data otomatis.
 
 ### Dashboard
 
@@ -141,7 +149,7 @@ xattr -cr /Applications/mikrokas.app
 
 ### Pengaturan Toko
 
-- **Profil Perusahaan**: nama toko/perusahaan, alamat, telepon, email, website, NPWP, deskripsi usaha, dan QRIS statis.
+- **Profil Perusahaan**: nama toko/perusahaan, alamat, telepon, email, website, NPWP, deskripsi usaha, logo (maks 200 KB), dan QRIS statis (maks 2 MB, lokal).
 - **Profil QRIS Pembayaran**: profil QRIS statis multi-merchant untuk perangkat mobile.
 - User dan role (admin, kasir, supervisor, inventori), PIN kasir, reset password, dan status user.
 - Setting nomor transaksi dan generate nomor transaksi.
@@ -155,7 +163,7 @@ xattr -cr /Applications/mikrokas.app
 
 - Desktop memakai sidebar berdasarkan kelompok kerja: Utama, Master Data, Pembelian, Penjualan, Perakitan, Konsinyasi, Persediaan, Akuntansi, Laporan, dan Pengaturan.
 - Sidebar desktop memiliki pencarian fitur berdasarkan judul dan deskripsi tersembunyi.
-- Android memakai bottom navigation dan menu **Lainnya** berbentuk titik tiga.
+- Android memakai empat tab bawah — **Ringkasan**, **Riwayat**, **Stok**, dan **Server** — tanpa menu **Lainnya**. Tampilan monitoring menyediakan status koneksi langsung (WebSocket), polling 15 detik bila koneksi langsung turun, daftar transaksi dan stok menipis, serta detail transaksi; tombol **Putuskan Koneksi** meminta konfirmasi lebih dulu.
 - Keyboard shortcut: F1-F10 untuk navigasi halaman, F11 untuk toggle fullscreen.
 - VirtualDataTable dengan ukuran baris dinamis (measureElement) agar tidak tumpang tindih.
 - Form penting menggunakan modal, label penjelas, preview hasil, empty state, loading state, validasi input, dan toast feedback.
@@ -170,6 +178,10 @@ xattr -cr /Applications/mikrokas.app
 - Password user di-hash di backend.
 - Input backend divalidasi dan query database menggunakan parameter.
 - Android backup otomatis dinonaktifkan melalui konfigurasi aplikasi.
+- Alur LAN hanya tersedia setelah setup awal selesai; pairing dan login melalui LAN ditolak sebelum perangkat siap.
+- Identitas sistem operasi perangkat dipakai untuk menentukan rute dan peran; bila pembacaan konfigurasi gagal, aplikasi berhenti dengan aman dan menyediakan tombol **Coba Lagi**.
+- Token Pairing hanya disimpan dalam memori aplikasi selama proses pairing, tidak ditulis ke penyimpanan browser atau log.
+- Installer Windows menambahkan aturan firewall masuk TCP `8080` untuk jaringan lokal. Bila memakai build portabel atau firewall pihak ketiga, buka port tersebut manual (panduan dan perintah `netsh` tersedia di **Pengaturan → Jaringan & Perangkat**).
 
 ## Menjalankan
 
@@ -178,6 +190,19 @@ npm install
 npm run tauri dev
 ```
 Atau dapat mendownload melalui [Releases](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
+
+### Menyiapkan PC Server dan HP Android
+
+1. Selesaikan wizard Fase 1 pada PC: pilih **Server LAN**, isi password admin, lalu **Mulai Pakai**. Masuk sebagai `admin`, lalu gunakan kartu checklist di Dashboard bila ingin mengatur identitas toko, PPN, penomoran, jaringan, atau user.
+2. Di PC, buka **Pengaturan → Jaringan & Perangkat → "Aktifkan Mode Server & Buat QR"**. Installer Windows sudah menambahkan aturan firewall masuk TCP `8080`; untuk build portabel gunakan panduan pada halaman tersebut. HP dan PC harus berada di Jaringan Wi-Fi yang sama; hindari Wi-Fi tamu yang memisahkan perangkat.
+3. Di HP Android, ikuti panduan awal (boleh dilewati dan dibuka lagi lewat **Lihat Panduan**), lalu pindai Kode QR. Bila kamera tidak tersedia, pilih formulir manual: isi **Alamat IP Server Kasir**, **Port** (bawaan `8080`), dan **Token Pairing**, tekan **Uji Koneksi**, lalu **Hubungkan**.
+4. Setelah terhubung, HP menampilkan monitoring pada empat tab bawah. Gunakan **Scan QR Ulang** pada tab **Server** untuk mengganti Kode QR, atau **Putuskan Koneksi** untuk mengakhiri sambungan.
+
+### Menyiapkan Client PC Kasir
+
+1. Pada wizard Fase 1, pilih **Client PC Kasir**, isi **Alamat IP Server Kasir** dan **Port**, tekan **Uji Koneksi**, lalu **Mulai Pakai**.
+2. Login memakai akun yang tersedia di Server. Pengaturan toko, PPN, penomoran, dan user bersifat **Dikelola oleh Server**; printer dan scanner tetap diatur lokal melalui **Pengaturan → Sistem**.
+3. Bila Server tidak terjangkau, panel **Server tidak terjangkau** menawarkan pemeriksaan alamat IP/Port baru. **Reset Konfigurasi Perangkat** hanya boleh dipakai setelah transaksi lokal selesai tersinkron, kecuali pengguna secara eksplisit memilih untuk membuangnya.
 
 ## Struktur Project
 

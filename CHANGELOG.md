@@ -5,6 +5,38 @@ All notable changes to MikroKas will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Panduan awal Android**: instalasi baru menampilkan panduan berbahasa Indonesia yang bisa dilewati, dibuka lagi lewat **Lihat Panduan**, dan tidak muncul ulang pada HP yang sudah terpasang. Langkah pertama mengarahkan ke PC: **Pengaturan → Jaringan & Perangkat → "Aktifkan Mode Server & Buat QR"**.
+- **Pairing QR dengan tujuh keadaan**: pemindaian kamera memiliki batas waktu 8 detik, tombol **Scan Ulang**, status verifikasi dengan waktu berjalan, dan tombol **Batal**. Kamera tidak lagi berhenti permanen setelah pembacaan gagal.
+- **Formulir pairing manual**: **Alamat IP Server Kasir**, **Port**, dan **Token Pairing** tersedia sebagai alternatif kamera, lengkap dengan **Uji Koneksi** yang tidak menyimpan data dan **Hubungkan**. Token tidak disimpan di penyimpanan browser atau log.
+- **Pemeriksaan banyak alamat IP**: HP mencoba hingga empat alamat kandidat dari Kode QR secara paralel dan mencocokkan identitas Server. Server lama yang belum mengirim identitas memerlukan konfirmasi eksplisit sebelum tersambung.
+- **Pesan kegagalan yang spesifik**: alamat yang gagal dicoba, Server salah, token kedaluwarsa, dan batas percobaan terlalu banyak kini dijelaskan satu per satu. Batas 429 menampilkan hitungan mundur dan arahan bila Kode QR harus dibuat ulang.
+- **Aktivasi Server sekali klik**: tombol **"Aktifkan Mode Server & Buat QR"** di **Pengaturan → Jaringan & Perangkat** mengaktifkan Server LAN, menyalakan layanan, lalu membuat Kode QR dalam satu alur.
+- **Urutan alamat IP LAN**: alamat Wi-Fi utama didahulukan, adapter virtual dan VPN ditempatkan di urutan belakang, sehingga HP fisik lebih mudah menjangkau PC Server.
+- **Catatan koneksi masuk**: halaman Jaringan & Perangkat menampilkan jumlah alamat perangkat yang pernah menghubungi Server sejak Kode QR terakhir dibuat, plus panduan firewall dan isolasi Wi-Fi.
+- **Aturan firewall Windows**: installer NSIS menambahkan aturan masuk TCP `8080` untuk jaringan lokal saat instalasi dan menghapusnya saat uninstall. Tidak ada perintah PowerShell yang dijalankan aplikasi saat berjalan.
+- **Checklist setup Fase 2**: kartu **Lengkapi pengaturan toko** muncul pada Dashboard admin setelah setup awal, berisi enam tautan cepat (Data Perusahaan, Sistem, Setting Nomor, Pengaturan PPN, Jaringan & Perangkat, Data User) dan tombol **Tutup Checklist**.
+- **Pemulihan Client PC offline**: panel **Server tidak terjangkau** menampilkan jumlah transaksi yang menunggu sinkronisasi secara hanya-baca. **Reset Konfigurasi Perangkat** menolak menghapus transaksi yang belum selesai dikirim kecuali pengguna mengonfirmasi penghapusan secara eksplisit.
+- **Tujuh keadaan monitoring Android**: tampilan mencakup pemuatan awal, WebSocket langsung, polling 15 detik saat koneksi langsung turun, daftar transaksi kosong, stok kosong, detail transaksi, dan tab **Server** dengan konfirmasi sebelum memutus koneksi.
+
+### Changed
+- **Setup awal desktop Fase 1**: lebih ringkas — peran dapat dipilih dan dikembangkan, password admin wajib kuat, nama toko opsional dengan nilai awal **Toko Saya**, dan alamat IP/Port Client PC disimpan bersamaan dengan selesainya setup. Kegagalan menyalakan port Server kini menawarkan **Coba Nyalakan Lagi** dan **Buka Jaringan & Perangkat** tanpa mengulang setup.
+- **Pengaturan pada Client PC**: **Data Perusahaan**, **Pengaturan PPN**, **Setting Nomor**, dan **Data User** menjadi hanya-baca dengan penanda **Dikelola oleh Server**. **Sistem** tetap bisa diatur lokal untuk printer dan scanner PC setempat.
+- **Navigasi Android**: hanya empat tab bawah — **Ringkasan**, **Riwayat**, **Stok**, dan **Server** — tanpa menu geser dan tanpa tombol kembali ke mode Standalone. Rute berikut identitas sistem operasi perangkat, bukan ukuran jendela.
+- **Pemeriksaan perangkat saat start**: bila konfigurasi perangkat gagal dibaca atau tidak merespons dalam 10 detik, aplikasi menampilkan layar hambat dengan tombol **Coba Lagi** alih-alih memakai pengaturan standar.
+- **Reset pabrik**: mengembalikan perangkat ke setup awal dan mencabut sesi serta perangkat yang terpasang, tetapi mempertahankan identitas Server agar koneksi yang sudah ada tidak terputus.
+- **Log aplikasi**: log sesi sebelumnya dipindahkan ke `mikrokas_log.prev.txt` sebelum log aktif dibuat, sehingga jejak kegagalan pairing tidak hilang saat aplikasi dibuka ulang.
+- **Aksesibilitas**: kontras teks memenuhi WCAG AA, sasaran sentuh minimal 44 px, dan animasi mengikuti preferensi **prefers-reduced-motion**.
+
+### Fixed
+- **Endpoint LAN sebelum setup selesai**: Server menolak pairing dan login dengan status `503` sampai setup awal selesai; kata sandi bawaan juga ditolak untuk login melalui LAN.
+- **Sesi Client PC**: hak akses dan status pengguna diperiksa ulang terhadap Server saat tersambung kembali, sehingga pengguna yang dinonaktifkan atau diturunkan perannya tidak tetap masuk.
+- **Ukuran unggahan logo**: logo toko dibatasi 200 KB agar sesuai dengan batas sinkronisasi katalog. Gambar QRIS statis tetap 2 MB dan hanya disimpan lokal.
+
+---
+
 ## [4.0.2] - 2026-12-04
 
 ### Added
