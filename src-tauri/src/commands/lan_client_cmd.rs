@@ -4,10 +4,11 @@ use crate::commands::user_cmd::{AuthState, User};
 use crate::db::DbState;
 use crate::lan_client::sync::{self, OfflineQueueStatus, SyncBatchResult};
 use crate::lan_client::{
-    self, CachedSessionVerdict, CatalogSyncSummary, ClientError, ClientTransactionInput,
-    ClientTransactionResult, LanLoginResponse, LowStockItem, MonitoringSummary,
-    MonitoringTransactionDetail, MonitoringTransactionsPage, PairingVerifyResult,
-    RuntimeSnapshot, ServerHealthResponse, ServerLoginUser, ServerPairingResponse,
+    self, CachedSessionVerdict, CatalogSyncSummary, ClientError, ClientErrorCode,
+    ClientTransactionInput, ClientTransactionResult, LanLoginResponse, LowStockItem,
+    MonitoringSummary, MonitoringTransactionDetail, MonitoringTransactionsPage,
+    PairingVerifyResult, RuntimeSnapshot, ServerHealthResponse, ServerPairingResponse,
+    ServerSessionUser,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -122,36 +123,87 @@ fn fail_closed_session(
     lan_client::enforce_cached_session(&conn, auth, verdict).map_err(ClientError::invalid_payload)
 }
 
-/// Ambil identitas user dari payload Server bila dikirim (field aditif `user`).
-fn server_user_from_payload(payload: &Value) -> Option<ServerLoginUser> {
-    payload
-        .get("user")
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
-}
-
-/// Revalidasi role/is_active user cache terhadap identitas Server.
+/// Terapkan identitas live Server pada sesi cache Client PC (fail closed).
 ///
-/// Fail closed bila user dicabut (`is_active == false`) atau role berubah.
-fn revalidate_cached_user(
+/// Parameters:
+/// - `state`: DB state; sesi cache dibaca dan dibersihkan di sini.
+/// - `auth`: `AuthState` Rust yang ikut dibersihkan saat sesi tidak sah.
+/// - `payload`: payload `/api/catalog/sync` (field aditif `user`).
+///
+/// Returns:
+/// - `Ok(())` bila field `user` tidak ada (Server lama) atau identitas cocok.
+/// - `Err(ClientError)` bila user dihapus (`user: null`), nonaktif, atau role
+///   berubah; token/cache/AuthState sudah dibersihkan sebelum error dikembalikan.
+pub(crate) fn revalidate_cached_user(
     state: &DbState,
     auth: &AuthState,
-    server_user: &ServerLoginUser,
-) -> Result<(), String> {
-    let Some(cached) = cached_user(state).map_err(|e| e.message)? else {
+    payload: &Value,
+) -> Result<(), ClientError> {
+    let Some(user_value) = payload.get("user") else {
+        // Server lama tanpa field `user`: autentikasi 401/403 tetap fail closed.
         return Ok(());
     };
-    // Server hanya mengirim identitas untuk user aktif, jadi sisi Server aktif.
+    let Some(cached) = cached_user(state)? else {
+        // Belum ada sesi cache yang perlu divalidasi.
+        return Ok(());
+    };
+
+    // `user: null` (atau bentuk tak dikenal) berarti baris user sudah dihapus.
+    let parsed = user_value
+        .is_object()
+        .then(|| serde_json::from_value::<ServerSessionUser>(user_value.clone()).ok())
+        .flatten();
+    let Some(server_user) = parsed else {
+        return fail_closed_with(
+            state,
+            auth,
+            CachedSessionVerdict::Revoked,
+            "Akun pengguna sudah tidak ada di Server. Silakan login ulang.",
+        );
+    };
+
+    // Identitas live harus merujuk baris user yang sama dengan cache sesi.
+    if server_user.id != cached.id {
+        return fail_closed_with(
+            state,
+            auth,
+            CachedSessionVerdict::Revoked,
+            "Sesi pengguna tidak cocok dengan Server. Silakan login ulang.",
+        );
+    }
+
     let verdict = lan_client::evaluate_cached_session(
         &cached.role,
         cached.is_active,
         &server_user.role,
-        true,
+        server_user.is_active.unwrap_or(true),
     );
     if verdict.is_valid() {
         return Ok(());
     }
-    fail_closed_session(state, auth, verdict).map_err(|e| e.message)?;
-    Err("Sesi tidak lagi berlaku di Server. Silakan login ulang.".to_string())
+    let message = match verdict {
+        CachedSessionVerdict::RoleChanged => {
+            "Role pengguna berubah di Server. Silakan login ulang."
+        }
+        _ => "Akun pengguna tidak aktif lagi di Server. Silakan login ulang.",
+    };
+    fail_closed_with(state, auth, verdict, message)
+}
+
+/// Bersihkan sesi lokal lalu kembalikan error terstruktur (fail closed).
+fn fail_closed_with(
+    state: &DbState,
+    auth: &AuthState,
+    verdict: CachedSessionVerdict,
+    message: &str,
+) -> Result<(), ClientError> {
+    fail_closed_session(state, auth, verdict)?;
+    Err(ClientError::new(
+        verdict
+            .error_code()
+            .unwrap_or(ClientErrorCode::TokenInvalid),
+        message,
+    ))
 }
 
 fn transaction_result(response: &Value, uuid: String) -> ClientTransactionResult {
@@ -374,16 +426,21 @@ pub async fn sync_catalog_from_server(
             // Reconnect pertama yang ditolak Server (401/403) berarti sesi/perangkat
             // sudah dicabut atau kedaluwarsa: hapus cache sesi agar fail closed.
             if error.is_auth() {
-                let _ = fail_closed_session(&state, &auth, CachedSessionVerdict::Revoked);
+                if let Err(clear_error) =
+                    fail_closed_session(&state, &auth, CachedSessionVerdict::Revoked)
+                {
+                    eprintln!(
+                        "LAN_CLIENT: gagal membersihkan sesi setelah '{}': {}",
+                        error.message, clear_error.message
+                    );
+                }
             }
             return Err(error.message);
         }
     };
 
-    // Revalidasi role/is_active user cache bila Server menyertakan identitasnya.
-    if let Some(server_user) = server_user_from_payload(&payload) {
-        revalidate_cached_user(&state, &auth, &server_user)?;
-    }
+    // Revalidasi role/is_active user cache terhadap identitas live Server.
+    revalidate_cached_user(&state, &auth, &payload).map_err(|e| e.message)?;
 
     let logo_dir = app
         .path()

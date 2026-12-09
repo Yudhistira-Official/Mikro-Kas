@@ -699,6 +699,7 @@ mod tests {
         .unwrap()
     }
 
+    #[allow(dead_code)] // Helper uji lama; dipertahankan agar fixture lain tetap tersedia.
     fn insert_test_user(conn: &Connection, username: &str) {
         conn.execute(
             "INSERT INTO users (username, password_hash, nama_lengkap, role, is_active) VALUES (?1, ?2, ?3, ?4, 1)",

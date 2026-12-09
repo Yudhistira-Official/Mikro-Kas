@@ -92,7 +92,9 @@ pub struct ClientError {
 ///
 /// Aturan utama:
 /// - `429` → `rate_limited` (dengan `retry_after_seconds` dari body Server).
-/// - `503` → `unverified_server` (Server belum menyelesaikan setup awal).
+/// - `503` → `server_unreachable` (Server belum menyelesaikan setup awal);
+///   `unverified_server` HANYA berasal dari `evaluate_server_id` saat
+///   `server_id` yang diharapkan tidak dikirim `/api/health`.
 /// - `401` dengan kata `kadaluarsa`/`expired` → `token_expired`, selain itu `token_invalid`.
 /// - `403` → `device_rejected` (perangkat dicabut/ditolak).
 /// - `400`/`404` → `invalid_payload`/`wrong_server`.
@@ -100,7 +102,7 @@ pub fn classify_error_code(status: u16, message: &str) -> ClientErrorCode {
     let lower = message.to_ascii_lowercase();
     match status {
         429 => ClientErrorCode::RateLimited,
-        503 => ClientErrorCode::UnverifiedServer,
+        503 => ClientErrorCode::ServerUnreachable,
         401 => {
             if lower.contains("kadaluarsa") || lower.contains("expired") {
                 ClientErrorCode::TokenExpired
@@ -706,6 +708,22 @@ pub struct ServerLoginUser {
     #[serde(default)]
     pub nama_lengkap: Option<String>,
     pub role: String,
+}
+
+/// Identitas live user dari payload `/api/catalog/sync` (field aditif `user`).
+///
+/// Dipakai Client PC untuk memvalidasi ulang `role`/`is_active` cache sesi
+/// pada reconnect pertama yang sukses.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerSessionUser {
+    pub id: i64,
+    /// Nama user live; dikirim Server untuk diagnostik (klien memakai id/role/is_active).
+    #[allow(dead_code)]
+    pub username: String,
+    pub role: String,
+    /// `None` untuk Server lama yang belum mengirim `is_active` (dianggap aktif).
+    #[serde(default)]
+    pub is_active: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -245,10 +245,14 @@ async fn catalog_sync(
     let session = authenticate_headers(&state, &headers).await?;
     require_role(&session, &["kasir", "admin", "supervisor"])?;
     let since = parse_since(query.since.as_deref())?;
+    let user_id = session.user_id;
 
     let payload = with_db(&state.app, move |conn| {
         Ok(json!({
             "synced_at": chrono::Utc::now().to_rfc3339(),
+            // Aditif: identitas live user agar Client PC bisa memvalidasi ulang
+            // role/is_active cache sesi pada reconnect. Klien lama mengabaikannya.
+            "user": catalog_user_payload(conn, user_id)?,
             "toko": toko_payload(conn)?,
             "kategori": kategori_payload(conn)?,
             "produk": produk_payload(conn, since.as_deref())?,
@@ -256,6 +260,35 @@ async fn catalog_sync(
     })
     .await?;
     Ok(Json(payload))
+}
+
+/// Identitas live user untuk payload `/api/catalog/sync` (field aditif `user`).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite Server.
+/// - `user_id`: id user dari sesi Bearer yang sudah diautentikasi.
+///
+/// Returns:
+/// - Objek `{id, username, role, is_active}` dengan `is_active` boolean.
+/// - `null` bila baris user sudah dihapus (klien wajib fail closed).
+pub(crate) fn catalog_user_payload(conn: &Connection, user_id: i64) -> Result<Value, ApiError> {
+    let row: Option<(i64, String, String, i64)> = conn
+        .query_row(
+            "SELECT id, username, role, is_active FROM users WHERE id = ?1",
+            params![user_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(match row {
+        Some((id, username, role, is_active)) => json!({
+            "id": id,
+            "username": username,
+            "role": role,
+            "is_active": is_active != 0,
+        }),
+        None => Value::Null,
+    })
 }
 
 fn toko_payload(conn: &Connection) -> Result<Value, ApiError> {

@@ -487,10 +487,11 @@ fn http_status_and_message_map_to_structured_codes() {
         ClientError::http(429, "Terlalu banyak percobaan").code,
         ClientErrorCode::RateLimited
     );
-    assert_eq!(
-        ClientError::http(503, "Setup belum selesai").code,
-        ClientErrorCode::UnverifiedServer
-    );
+    // 503 = Server belum menyelesaikan setup awal: bukan `unverified_server`
+    // (kode itu hanya berasal dari `evaluate_server_id`), pesan Server dipertahankan.
+    let unavailable = ClientError::http(503, "Setup belum selesai");
+    assert_eq!(unavailable.code, ClientErrorCode::ServerUnreachable);
+    assert_eq!(unavailable.message, "Setup belum selesai");
     assert_eq!(
         ClientError::http(401, "Sesi kadaluarsa").code,
         ClientErrorCode::TokenExpired
@@ -603,4 +604,115 @@ fn enforce_cached_session_clears_revoked_but_keeps_valid_session() {
         auth_revoked.0.lock().unwrap().is_none(),
         "AuthState harus dibersihkan saat fail closed"
     );
+}
+
+/// Seed sesi cache Client PC (role admin) untuk uji revalidasi reconnect.
+fn seed_cached_admin_session(conn: &Connection) -> User {
+    let user = User {
+        id: 7,
+        username: "admin7".into(),
+        nama_lengkap: None,
+        role: "admin".into(),
+        is_active: true,
+        must_change_password: false,
+    };
+    let cached = serde_json::to_string(&user).unwrap();
+    conn.execute(
+        "UPDATE app_runtime_config
+         SET session_token = 'tok-uji', cached_user_json = ?1,
+             session_expires_at = '2999-01-01 00:00:00'
+         WHERE id = 1",
+        rusqlite::params![cached],
+    )
+    .unwrap();
+    user
+}
+
+/// Baca tiga kolom sesi cache dari `app_runtime_config`.
+fn session_columns(conn: &Connection) -> (Option<String>, Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT session_token, cached_user_json, session_expires_at
+         FROM app_runtime_config WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn catalog_sync_identity_demotion_inactivation_or_deletion_fails_closed() {
+    use crate::commands::lan_client_cmd::revalidate_cached_user;
+
+    let cases: [(&str, Value); 3] = [
+        (
+            "demoted",
+            json!({ "user": { "id": 7, "username": "admin7", "role": "kasir", "is_active": true } }),
+        ),
+        (
+            "inactive",
+            json!({ "user": { "id": 7, "username": "admin7", "role": "admin", "is_active": false } }),
+        ),
+        // `user` hadir sebagai null = baris user sudah dihapus di Server.
+        ("deleted", json!({ "user": null })),
+    ];
+
+    for (label, payload) in cases {
+        let conn = test_db(&format!("revalidate_{label}"));
+        let user = seed_cached_admin_session(&conn);
+        let state = crate::db::DbState(Mutex::new(conn));
+        let auth = AuthState(Mutex::new(Some(user)));
+
+        let error = revalidate_cached_user(&state, &auth, &payload).unwrap_err();
+        assert!(
+            matches!(
+                error.code,
+                ClientErrorCode::DeviceRejected | ClientErrorCode::TokenInvalid
+            ),
+            "{label}: kode tak terduga {:?}",
+            error.code
+        );
+        assert!(
+            auth.0.lock().unwrap().is_none(),
+            "{label}: AuthState harus dibersihkan"
+        );
+
+        let conn = state.0.lock().unwrap();
+        let (token, cached_json, expires) = session_columns(&conn);
+        assert!(token.is_none(), "{label}: session_token harus dihapus");
+        assert!(
+            cached_json.is_none(),
+            "{label}: cached_user_json harus dihapus"
+        );
+        assert!(
+            expires.is_none(),
+            "{label}: session_expires_at harus dihapus"
+        );
+    }
+}
+
+#[test]
+fn catalog_sync_matching_identity_or_legacy_payload_keeps_session() {
+    use crate::commands::lan_client_cmd::revalidate_cached_user;
+
+    let conn = test_db("revalidate_ok");
+    let user = seed_cached_admin_session(&conn);
+    let state = crate::db::DbState(Mutex::new(conn));
+    let auth = AuthState(Mutex::new(Some(user)));
+
+    // Server lama tanpa field `user`: tidak ada yang perlu divalidasi.
+    revalidate_cached_user(&state, &auth, &json!({ "produk": [] })).unwrap();
+    // Identitas live cocok dengan cache.
+    revalidate_cached_user(
+        &state,
+        &auth,
+        &json!({ "user": { "id": 7, "username": "admin7", "role": "admin", "is_active": true } }),
+    )
+    .unwrap();
+
+    let conn = state.0.lock().unwrap();
+    let (token, cached_json, expires) = session_columns(&conn);
+    assert_eq!(token.as_deref(), Some("tok-uji"));
+    assert!(cached_json.is_some());
+    assert!(expires.is_some());
+    assert!(auth.0.lock().unwrap().is_some());
 }

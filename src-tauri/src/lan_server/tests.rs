@@ -867,3 +867,32 @@ fn login_lan_rejects_generic_401_when_setup_incomplete_or_default_password() {
     assert_eq!(default_pw.status, 401);
     assert_eq!(default_pw.message, "Username atau password salah");
 }
+
+// --- Slice 2: identitas live user pada payload katalog untuk revalidasi Client PC ---
+
+#[test]
+fn catalog_user_payload_exposes_live_identity_and_null_when_deleted() {
+    let conn = test_db("catalog_user");
+    let user_id = seed_user(&conn, "kasir_catalog", "rahasia", "kasir");
+
+    let payload = super::routes::catalog_user_payload(&conn, user_id).unwrap();
+    assert_eq!(payload["id"], user_id);
+    assert_eq!(payload["username"], "kasir_catalog");
+    assert_eq!(payload["role"], "kasir");
+    assert_eq!(payload["is_active"], true);
+
+    // Role berubah di Server tetap terbaca apa adanya (klien yang memutuskan fail closed).
+    conn.execute(
+        "UPDATE users SET role = 'supervisor', is_active = 0 WHERE id = ?1",
+        params![user_id],
+    )
+    .unwrap();
+    let payload = super::routes::catalog_user_payload(&conn, user_id).unwrap();
+    assert_eq!(payload["role"], "supervisor");
+    assert_eq!(payload["is_active"], false);
+
+    conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])
+        .unwrap();
+    let payload = super::routes::catalog_user_payload(&conn, user_id).unwrap();
+    assert!(payload.is_null(), "user dihapus harus menghasilkan null");
+}
