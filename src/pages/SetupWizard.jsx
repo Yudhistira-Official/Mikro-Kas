@@ -10,7 +10,7 @@
 // - Mode standalone/server: password admin wajib kuat + nama toko opsional.
 // - Mode client_pc: hanya Alamat IP Server Kasir + Port yang diminta.
 // ============================================================
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "../utils/ipc";
 import { InfoNote } from "../components/PageKit";
@@ -97,6 +97,12 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
   const queueKnown = !queueLoading && !queueError && queue !== null;
   const resetting = resetStep === "resetting";
 
+  const modeToggleRef = useRef(null);
+  const modePanelRef = useRef(null);
+  const confirmRef = useRef(null);
+  const resetBtnRef = useRef(null);
+  const prevResetStepRef = useRef("idle");
+
   /**
    * Muat jumlah transaksi offline (read-only) untuk panel pemulihan Client PC.
    *
@@ -119,6 +125,46 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
   useEffect(() => {
     if (isClientRecovery) loadQueue();
   }, [isClientRecovery, loadQueue]);
+
+  // Fokus pindah ke blok konfirmasi reset saat dibuka, dan kembali ke tombol
+  // reset saat dibatalkan agar fokus tidak jatuh ke <body>.
+  useEffect(() => {
+    const previous = prevResetStepRef.current;
+    prevResetStepRef.current = resetStep;
+    if (resetStep === "confirm" && previous !== "confirm") {
+      confirmRef.current?.focus();
+    } else if (previous === "confirm" && resetStep === "idle") {
+      resetBtnRef.current?.focus();
+    }
+  }, [resetStep]);
+
+  /**
+   * Navigasi panah pada radiogroup peran (roving tabindex).
+   *
+   * ArrowRight/ArrowDown memilih peran berikutnya, ArrowLeft/ArrowUp memilih
+   * peran sebelumnya (melingkar). Fokus dipindah ke radio yang baru dipilih.
+   *
+   * @param {React.KeyboardEvent<HTMLDivElement>} event
+   * @returns {void}
+   */
+  const handleModeKeyDown = (event) => {
+    const arrows = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"];
+    if (!arrows.includes(event.key)) return;
+    event.preventDefault();
+    const currentIndex = modes.findIndex((item) => item.value === mode);
+    const delta =
+      event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+    const nextIndex = (currentIndex + delta + modes.length) % modes.length;
+    const nextMode = modes[nextIndex];
+    setMode(nextMode.value);
+    setErrorMsg("");
+    window.requestAnimationFrame(() => {
+      const node = modePanelRef.current?.querySelector(
+        `[data-mode="${nextMode.value}"]`,
+      );
+      node?.focus();
+    });
+  };
 
   /**
    * Validasi formulir standalone/server, cermin `validate_admin_password`
@@ -305,12 +351,17 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
       <div className="lan-card setup-wizard-card">
         <div className="lan-card__header">
           <div>
-            <p className="sales-page__eyebrow">PENGATURAN AWAL</p>
+            <p
+              className="sales-page__eyebrow"
+              style={{ color: "var(--color-primary-container)" }}
+            >
+              PENGATURAN AWAL
+            </p>
             <h1 className="text-headline-md" style={{ margin: 0 }}>
               Selamat Datang di MikroKas
             </h1>
             <p
-              className="text-body-sm"
+              className="text-body-md"
               style={{ color: "var(--color-text-secondary)", marginTop: 4 }}
             >
               Lengkapi data singkat berikut, lalu mulai pakai.
@@ -325,7 +376,8 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
         )}
 
         {/* Pemilih peran kolaps: default ringkas untuk pemilik satu PC. */}
-        <section aria-labelledby="setup-mode-title">
+        {!finished && !bindRecovery && (
+          <section aria-labelledby="setup-mode-title">
           <div
             style={{
               display: "flex",
@@ -355,7 +407,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                   {activeMode?.label || "Standalone"}
                 </p>
                 <p
-                  className="text-body-sm"
+                  className="text-body-md"
                   style={{
                     margin: 0,
                     color: "var(--color-on-surface-variant)",
@@ -366,6 +418,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
               </div>
             </div>
             <button
+              ref={modeToggleRef}
               type="button"
               className="btn-secondary"
               onClick={() => setModePickerOpen((open) => !open)}
@@ -384,9 +437,11 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
             style={{ marginTop: 10 }}
           >
             <div
+              ref={modePanelRef}
               className="lan-mode-grid"
               role="radiogroup"
               aria-label="Peran perangkat"
+              onKeyDown={handleModeKeyDown}
             >
               {modes.map((item) => (
                 <button
@@ -394,6 +449,8 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                   type="button"
                   role="radio"
                   aria-checked={mode === item.value}
+                  tabIndex={mode === item.value ? 0 : -1}
+                  data-mode={item.value}
                   className={`lan-mode-option${
                     mode === item.value ? " is-selected" : ""
                   }`}
@@ -401,16 +458,26 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                     setMode(item.value);
                     setModePickerOpen(false);
                     setErrorMsg("");
+                    modeToggleRef.current?.focus();
                   }}
                 >
                   <span className="material-symbols-outlined">{item.icon}</span>
                   <strong>{item.label}</strong>
-                  <span>{item.shortDesc}</span>
+                  <span
+                    style={
+                      mode === item.value
+                        ? { color: "var(--color-on-surface-variant)" }
+                        : undefined
+                    }
+                  >
+                    {item.shortDesc}
+                  </span>
                 </button>
               ))}
             </div>
           </div>
-        </section>
+          </section>
+        )}
 
         {!finished && !bindRecovery && (
           <form className="setup-wizard-form" onSubmit={handleSubmit}>
@@ -454,7 +521,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 {connectedOk && (
                   <p
                     role="status"
-                    className="text-body-sm"
+                    className="text-body-md"
                     style={{
                       margin: 0,
                       padding: "8px 10px",
@@ -503,10 +570,12 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                   <button
                     type="submit"
                     className="btn-primary"
-                    disabled={testing || submitting}
+                    disabled={testing || submitting || !connectedOk}
                     style={{
                       minHeight: 44,
-                      ...(testing || submitting ? DISABLED_STYLE : {}),
+                      ...(testing || submitting || !connectedOk
+                        ? DISABLED_STYLE
+                        : {}),
                     }}
                   >
                     {submitting ? "Menyimpan…" : "Mulai Pakai"}
@@ -514,13 +583,13 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 </div>
                 {!connectedOk && (
                   <p
-                    className="text-body-sm"
+                    className="text-body-md"
                     style={{
                       margin: 0,
                       color: "var(--color-on-surface-variant)",
                     }}
                   >
-                    Uji koneksi dulu agar tombol Mulai Pakai dapat dipakai.
+                    Uji koneksi dulu sebelum memulai.
                   </p>
                 )}
 
@@ -552,7 +621,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                       Server tidak terjangkau
                     </h2>
                     <p
-                      className="text-body-sm"
+                      className="text-body-md"
                       style={{
                         margin: 0,
                         color: "var(--color-on-surface-variant)",
@@ -566,7 +635,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                       <strong>{queueLoading ? "Memuat…" : pendingCount}</strong>
                     </div>
                     {queueError && (
-                      <p role="alert" className="text-body-sm" style={ALERT_STYLE}>
+                      <p role="alert" className="text-body-md" style={ALERT_STYLE}>
                         {queueError}
                       </p>
                     )}
@@ -595,6 +664,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
 
                     {resetStep === "idle" && (
                       <button
+                        ref={resetBtnRef}
                         type="button"
                         className="btn-secondary"
                         onClick={startReset}
@@ -611,12 +681,28 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                         Reset Konfigurasi Perangkat
                       </button>
                     )}
+                    {resetStep === "idle" && !queueKnown && (
+                      <p
+                        className="text-body-md"
+                        style={{
+                          margin: 0,
+                          color: "var(--color-on-surface-variant)",
+                        }}
+                      >
+                        Muat ulang antrean offline terlebih dahulu agar jumlah
+                        transaksi diketahui sebelum reset.
+                      </p>
+                    )}
 
                     {resetStep !== "idle" && (
-                      <div style={{ display: "grid", gap: 10 }}>
+                      <div
+                        ref={confirmRef}
+                        tabIndex={-1}
+                        style={{ display: "grid", gap: 10 }}
+                      >
                         {pendingCount > 0 ? (
-                          <div role="alert" style={ALERT_STYLE}>
-                            <strong>
+                          <div style={ALERT_STYLE}>
+                            <strong role="alert">
                               Peringatan: {pendingCount} transaksi offline yang
                               belum tersinkron akan dihapus permanen.
                             </strong>
@@ -650,7 +736,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                             </label>
                           </div>
                         ) : (
-                          <p className="text-body-sm" style={{ margin: 0 }}>
+                          <p className="text-body-md" style={{ margin: 0 }}>
                             Tidak ada transaksi offline yang menunggu. Lanjutkan
                             reset konfigurasi perangkat?
                           </p>
@@ -694,7 +780,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                         </div>
                         {pendingCount > 0 && !acknowledged && (
                           <p
-                            className="text-body-sm"
+                            className="text-body-md"
                             style={{
                               margin: 0,
                               color: "var(--color-on-surface-variant)",

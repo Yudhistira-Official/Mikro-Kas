@@ -78,6 +78,9 @@ export default function ServerConfigModal({
   const modalRef = useRef(null);
   const firstFieldRef = useRef(null);
   const lastFocusedRef = useRef(null);
+  const confirmRef = useRef(null);
+  const resetBtnRef = useRef(null);
+  const prevResetStepRef = useRef("idle");
 
   const resetting = resetStep === "resetting";
   const busy = testing || saving || resetting;
@@ -138,38 +141,60 @@ export default function ServerConfigModal({
     onClose?.();
   };
 
-  /**
-   * Tangani Escape (tutup) dan Tab (focus trap) di dalam modal.
-   *
-   * @param {React.KeyboardEvent<HTMLDivElement>} event
-   * @returns {void}
-   */
-  const handleKeyDown = (event) => {
-    if (event.key === "Escape") {
-      if (!allowClose || busy) return;
-      event.stopPropagation();
-      requestClose();
-      return;
-    }
-    if (event.key !== "Tab") return;
+  // Escape & Tab trap dipasang di level dokumen agar tetap bekerja walau tombol
+  // yang sedang fokus unmount saat transisi state (mis. resetStep).
+  useEffect(() => {
+    const handleDocumentKeyDown = (event) => {
+      if (event.key === "Escape") {
+        if (!allowClose || busy) return;
+        event.stopPropagation();
+        onClose?.();
+        return;
+      }
+      if (event.key !== "Tab") return;
 
-    const root = modalRef.current;
-    if (!root) return;
-    const nodes = Array.from(root.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
-      (node) => node.getClientRects().length > 0,
-    );
-    if (nodes.length === 0) return;
+      const root = modalRef.current;
+      if (!root) return;
+      const nodes = Array.from(root.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+        (node) => node.getClientRects().length > 0,
+      );
+      if (nodes.length === 0) return;
 
-    const first = nodes[0];
-    const last = nodes[nodes.length - 1];
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      const active = document.activeElement;
+
+      // Fokus jatuh ke <body>: tarik kembali ke dalam dialog.
+      if (!root.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleDocumentKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", handleDocumentKeyDown, true);
+    };
+  }, [allowClose, busy, onClose]);
+
+  // Pindahkan fokus saat blok konfirmasi reset terbuka/tertutup.
+  useEffect(() => {
+    const previous = prevResetStepRef.current;
+    prevResetStepRef.current = resetStep;
+    if (resetStep === "confirm" && previous !== "confirm") {
+      confirmRef.current?.focus();
+    } else if (previous === "confirm" && resetStep === "idle") {
+      resetBtnRef.current?.focus();
     }
-  };
+  }, [resetStep]);
 
   /**
    * Uji koneksi non-saving ke Server Kasir.
@@ -261,15 +286,15 @@ export default function ServerConfigModal({
     <div
       className="modal-overlay"
       onClick={allowClose && !busy ? requestClose : undefined}
-      onKeyDown={handleKeyDown}
     >
       <div
         ref={modalRef}
-        className="modal-content lan-modal"
+        className="modal-content"
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-labelledby="server-config-title"
+        aria-describedby="server-config-description"
       >
         <div className="sales-modal__header">
           <div>
@@ -277,7 +302,8 @@ export default function ServerConfigModal({
               {title}
             </h2>
             <p
-              className="text-body-sm"
+              id="server-config-description"
+              className="text-body-md"
               style={{ color: "var(--color-text-secondary)", marginTop: 2 }}
             >
               {isUpdateMode
@@ -330,7 +356,7 @@ export default function ServerConfigModal({
               Server tidak terjangkau
             </h3>
             <p
-              className="text-body-sm"
+              className="text-body-md"
               style={{
                 margin: "4px 0 0",
                 color: "var(--color-on-surface-variant)",
@@ -346,7 +372,7 @@ export default function ServerConfigModal({
             {queueError && (
               <p
                 role="alert"
-                className="text-body-sm"
+                className="text-body-md"
                 style={{ ...ALERT_STYLE, margin: "8px 0 0" }}
               >
                 {queueError}
@@ -427,7 +453,7 @@ export default function ServerConfigModal({
           {health && !error && (
             <p
               role="status"
-              className="text-body-sm"
+              className="text-body-md"
               style={{
                 margin: 0,
                 padding: "8px 10px",
@@ -466,7 +492,7 @@ export default function ServerConfigModal({
           </div>
           {busy && (
             <p
-              className="text-body-sm"
+              className="text-body-md"
               style={{ margin: 0, color: "var(--color-on-surface-variant)" }}
             >
               Tunggu proses selesai sebelum mengubah pengaturan.
@@ -493,7 +519,7 @@ export default function ServerConfigModal({
               Reset Konfigurasi Perangkat
             </h3>
             <p
-              className="text-body-sm"
+              className="text-body-md"
               style={{
                 margin: "4px 0 8px",
                 color: "var(--color-on-surface-variant)",
@@ -511,6 +537,7 @@ export default function ServerConfigModal({
 
             {resetStep === "idle" && (
               <button
+                ref={resetBtnRef}
                 type="button"
                 className="btn-secondary"
                 onClick={startReset}
@@ -524,12 +551,28 @@ export default function ServerConfigModal({
                 Reset Konfigurasi Perangkat
               </button>
             )}
+            {resetStep === "idle" && !queueKnown && (
+              <p
+                className="text-body-md"
+                style={{
+                  margin: "6px 0 0",
+                  color: "var(--color-on-surface-variant)",
+                }}
+              >
+                Muat ulang antrean offline terlebih dahulu agar jumlah transaksi
+                diketahui sebelum reset.
+              </p>
+            )}
 
             {resetStep !== "idle" && (
-              <div style={{ display: "grid", gap: 10 }}>
+              <div
+                ref={confirmRef}
+                tabIndex={-1}
+                style={{ display: "grid", gap: 10 }}
+              >
                 {pendingCount > 0 ? (
-                  <div role="alert" style={ALERT_STYLE}>
-                    <strong>
+                  <div style={ALERT_STYLE}>
+                    <strong role="alert">
                       Peringatan: {pendingCount} transaksi offline yang belum
                       tersinkron akan dihapus permanen.
                     </strong>
@@ -559,7 +602,7 @@ export default function ServerConfigModal({
                     </label>
                   </div>
                 ) : (
-                  <p className="text-body-sm" style={{ margin: 0 }}>
+                  <p className="text-body-md" style={{ margin: 0 }}>
                     Tidak ada transaksi offline yang menunggu. Lanjutkan reset
                     konfigurasi perangkat?
                   </p>
@@ -602,7 +645,7 @@ export default function ServerConfigModal({
 
                 {pendingCount > 0 && !acknowledged && (
                   <p
-                    className="text-body-sm"
+                    className="text-body-md"
                     style={{
                       margin: 0,
                       color: "var(--color-on-surface-variant)",
@@ -613,7 +656,7 @@ export default function ServerConfigModal({
                 )}
                 {!queueKnown && (
                   <p
-                    className="text-body-sm"
+                    className="text-body-md"
                     style={{
                       margin: 0,
                       color: "var(--color-on-surface-variant)",
