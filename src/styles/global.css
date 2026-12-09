@@ -2959,6 +2959,220 @@ select optgroup {
   flex-wrap: wrap;
 }
 
+/* Task R3 — Akses Luar Jaringan (desktop /jaringan).
+   Warna memakai token POS Flat Light yang sama dengan kartu LAN lainnya. */
+.lan-remote-card {
+  gap: 14px;
+}
+
+.lan-remote-badge--neutral {
+  background: var(--color-surface-container);
+  color: var(--color-on-surface-variant);
+  border: 1px solid var(--color-surface-border);
+}
+
+.lan-remote-modes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.lan-remote-mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--color-surface-border);
+  border-radius: 12px;
+  background: var(--color-surface-container-low);
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.lan-remote-mode:hover {
+  border-color: var(--color-primary);
+}
+
+.lan-remote-mode.is-selected {
+  border-color: var(--color-primary-container);
+  background: var(--color-primary-fixed);
+}
+
+.lan-remote-mode-radio {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  accent-color: var(--color-primary-container);
+  cursor: pointer;
+}
+
+.lan-remote-mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lan-remote-mode-copy strong {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.lan-remote-mode-copy span {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-remote-mode-radio:focus-visible,
+.lan-remote-action:focus-visible,
+.lan-remote-input:focus-visible {
+  outline: 2px solid var(--color-primary-container);
+  outline-offset: 2px;
+}
+
+.lan-remote-fields {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+@media (min-width: 768px) {
+  .lan-remote-fields {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.lan-remote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lan-remote-field-help {
+  color: var(--color-on-surface-variant);
+}
+
+.lan-remote-token-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lan-remote-actions {
+  align-items: center;
+}
+
+.lan-remote-url-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px;
+  border: 1px solid var(--color-surface-border);
+  border-radius: 12px;
+  background: var(--color-surface-container-low);
+}
+
+.lan-remote-url-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.lan-remote-url-copy .text-label-md {
+  color: var(--color-on-surface-variant);
+}
+
+.lan-remote-url-copy code {
+  font-size: 13px;
+  word-break: break-all;
+  color: var(--color-text-primary);
+}
+
+.lan-remote-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-danger-border);
+  border-radius: 10px;
+  background: var(--color-danger-surface);
+  color: var(--color-danger-on);
+  font-size: 13px;
+}
+
+.lan-remote-alert--refresh {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-surface);
+  color: var(--color-warning-on);
+}
+
+.lan-remote-endpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+}
+
+.lan-remote-endpoints .text-label-md {
+  color: var(--color-on-surface-variant);
+}
+
+.lan-remote-endpoint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.lan-remote-endpoint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid var(--color-surface-border);
+  border-radius: 10px;
+  background: var(--color-surface-container-low);
+}
+
+.lan-remote-endpoint code {
+  font-size: 12px;
+  word-break: break-all;
+  color: var(--color-text-primary);
+}
+
+.lan-remote-firewall-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lan-remote-admin-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-remote-admin-note strong {
+  color: var(--color-text-primary);
+}
+
 .offline-banner {
   display: flex;
   align-items: center;
