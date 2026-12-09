@@ -369,6 +369,13 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
           </div>
         </div>
 
+        {/* Progres ringkas hanya tampil pada viewport handphone. */}
+        <div className="setup-wizard-progress setup-wizard-progress--mobile" aria-hidden="true">
+          <span className={`setup-wizard-progress-dot${finished || bindRecovery ? " is-done" : ""}`} />
+          <span className={`setup-wizard-progress-dot${finished || bindRecovery ? " is-done" : modePickerOpen ? " is-active" : ""}`} />
+          <span className={`setup-wizard-progress-dot${finished || bindRecovery ? " is-active" : ""}`} />
+        </div>
+
         {errorMsg && (
           <div role="alert" style={ALERT_STYLE}>
             {errorMsg}
@@ -424,7 +431,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
               onClick={() => setModePickerOpen((open) => !open)}
               aria-expanded={modePickerOpen}
               aria-controls="setup-mode-panel"
-              style={{ minHeight: 44 }}
+              style={{ minHeight: "var(--r4-action-height, 44px)" }}
             >
               <span className="material-symbols-outlined">swap_horiz</span>
               {modePickerOpen ? "Tutup Pilihan Peran" : "Ubah Peran Perangkat"}
@@ -558,7 +565,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                     onClick={handleTestConnection}
                     disabled={testing || submitting}
                     style={{
-                      minHeight: 44,
+                      minHeight: "var(--r4-action-height, 44px)",
                       ...(testing || submitting ? DISABLED_STYLE : {}),
                     }}
                   >
@@ -572,7 +579,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                     className="btn-primary"
                     disabled={testing || submitting || !connectedOk}
                     style={{
-                      minHeight: 44,
+                      minHeight: "var(--r4-action-height, 44px)",
                       ...(testing || submitting || !connectedOk
                         ? DISABLED_STYLE
                         : {}),
@@ -645,7 +652,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                       onClick={loadQueue}
                       disabled={queueLoading || submitting || resetting}
                       style={{
-                        minHeight: 44,
+                        minHeight: "var(--r4-action-height, 44px)",
                         justifySelf: "start",
                         ...(queueLoading || submitting || resetting
                           ? DISABLED_STYLE
@@ -670,7 +677,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                         onClick={startReset}
                         disabled={!queueKnown || submitting}
                         style={{
-                          minHeight: 44,
+                          minHeight: "var(--r4-action-height, 44px)",
                           justifySelf: "start",
                           ...(!queueKnown || submitting ? DISABLED_STYLE : {}),
                         }}
@@ -712,7 +719,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                                 gap: 8,
                                 alignItems: "flex-start",
                                 marginTop: 8,
-                                minHeight: 44,
+                                minHeight: "var(--r4-action-height, 44px)",
                                 cursor: resetting ? "not-allowed" : "pointer",
                               }}
                             >
@@ -751,7 +758,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                             }}
                             disabled={resetting}
                             style={{
-                              minHeight: 44,
+                              minHeight: "var(--r4-action-height, 44px)",
                               ...(resetting ? DISABLED_STYLE : {}),
                             }}
                           >
@@ -765,7 +772,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                               resetting || (pendingCount > 0 && !acknowledged)
                             }
                             style={{
-                              minHeight: 44,
+                              minHeight: "var(--r4-action-height, 44px)",
                               ...(resetting ||
                               (pendingCount > 0 && !acknowledged)
                                 ? DISABLED_STYLE
@@ -866,7 +873,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                     className="btn-primary"
                     disabled={submitting}
                     style={{
-                      minHeight: 44,
+                      minHeight: "var(--r4-action-height, 44px)",
                       ...(submitting ? DISABLED_STYLE : {}),
                     }}
                   >
@@ -921,7 +928,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 onClick={handleOpenNetwork}
                 disabled={retrying}
                 style={{
-                  minHeight: 44,
+                  minHeight: "var(--r4-action-height, 44px)",
                   ...(retrying ? DISABLED_STYLE : {}),
                 }}
               >
@@ -934,7 +941,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 onClick={handleRetryServer}
                 disabled={retrying}
                 style={{
-                  minHeight: 44,
+                  minHeight: "var(--r4-action-height, 44px)",
                   ...(retrying ? DISABLED_STYLE : {}),
                 }}
               >
@@ -971,7 +978,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 type="button"
                 className="btn-primary"
                 onClick={() => onDone?.()}
-                style={{ minHeight: 44 }}
+                style={{ minHeight: "var(--r4-action-height, 44px)" }}
               >
                 Login sebagai Admin
                 <span className="material-symbols-outlined">arrow_forward</span>
