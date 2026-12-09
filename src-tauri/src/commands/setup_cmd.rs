@@ -153,9 +153,43 @@ pub fn complete_initial_setup(
     lan_server_cmd::read_runtime_config(&conn)
 }
 
+/// Tandai tutorial onboarding sudah selesai/dilewati (`onboarding_tutorial_completed = 1`).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+///
+/// Returns:
+/// - `Ok(())` bila baris `id = 1` diperbarui.
+/// - `Err(String)` bila tabel/baris tidak tersedia.
+///
+/// Side effects:
+/// - Mengubah `onboarding_tutorial_completed` (dan `updated_at`) saja.
+///   `setup_completed` sengaja tidak disentuh.
+pub fn mark_onboarding_tutorial_completed_db(conn: &Connection) -> Result<(), String> {
+    db::ensure_setup_state(conn);
+    let updated = conn
+        .execute(
+            "UPDATE app_runtime_config
+             SET onboarding_tutorial_completed = 1, updated_at = datetime('now')
+             WHERE id = 1",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated == 0 {
+        return Err("Konfigurasi runtime tidak ditemukan".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mark_onboarding_tutorial_completed(state: State<DbState>) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    mark_onboarding_tutorial_completed_db(&conn)
+}
+
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
-    use super::{apply_setup, validate_admin_password, SetupInput};
+    use super::{apply_setup, mark_onboarding_tutorial_completed_db, validate_admin_password, SetupInput};
     use rusqlite::Connection;
 
     fn test_db() -> Connection {
@@ -342,5 +376,39 @@ mod tests {
             .unwrap();
         assert_eq!(toko, 0);
         assert_eq!(setup_flag(&conn), 1);
+    }
+
+    #[test]
+    fn mark_onboarding_tutorial_completed_sets_flag_without_touching_setup() {
+        let conn = test_db();
+        // Siapkan skema runtime lengkap (kolom onboarding_* ditambahkan idempotent).
+        crate::db::ensure_setup_state(&conn);
+        conn.execute(
+            "UPDATE app_runtime_config SET setup_completed = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+
+        let before: i64 = conn
+            .query_row(
+                "SELECT onboarding_tutorial_completed FROM app_runtime_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 0, "flag tutorial harus mulai dari 0");
+
+        mark_onboarding_tutorial_completed_db(&conn).unwrap();
+
+        let (tutorial, setup): (i64, i64) = conn
+            .query_row(
+                "SELECT onboarding_tutorial_completed, setup_completed
+                 FROM app_runtime_config WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(tutorial, 1, "tutorial harus ditandai selesai");
+        assert_eq!(setup, 1, "setup_completed tidak boleh berubah");
     }
 }

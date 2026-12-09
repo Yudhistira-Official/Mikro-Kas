@@ -23,30 +23,206 @@ pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
 pub const LOGO_MAX_BYTES: usize = 200 * 1024;
 pub const METODE_BAYAR_VALID: [&str; 4] = ["tunai", "qris", "transfer", "lainnya"];
 
-/// Kesalahan klien LAN: `status = None` berarti gagal jaringan/timeout.
-#[derive(Debug, Clone)]
+/// Kode error terstruktur klien LAN.
+///
+/// Frontend memetakan kode ini ke pesan STE Indonesia dan aksi pemulihan
+/// (lihat `src/content/androidOnboardingCopy.js` pada Slice 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientErrorCode {
+    /// Server tidak dapat dihubungi di seluruh kandidat IP.
+    ServerUnreachable,
+    /// Kandidat health menjawab, tetapi `server_id` bukan Server yang dituju.
+    WrongServer,
+    /// Server tidak mengirim `server_id` dan klien belum diizinkan menerimanya.
+    UnverifiedServer,
+    /// Permintaan melewati batas waktu jaringan (`HEALTH_TIMEOUT`/`REQUEST_TIMEOUT`).
+    NetworkTimeout,
+    /// Server membalas HTTP 429 beserta `retry_after_seconds`.
+    RateLimited,
+    /// Token sesi sudah kedaluwarsa di Server.
+    TokenExpired,
+    /// Token sesi tidak valid atau sudah dicabut.
+    TokenInvalid,
+    /// Perangkat ditolak/dicabut oleh Server.
+    DeviceRejected,
+    /// Payload/parameter dari klien tidak valid.
+    InvalidPayload,
+}
+
+impl ClientErrorCode {
+    /// Nama kode stabil untuk JSON dan log, mis. `server_unreachable`.
+    #[allow(dead_code)] // Dipakai unit test + pemetaan pesan frontend (Slice 2).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerUnreachable => "server_unreachable",
+            Self::WrongServer => "wrong_server",
+            Self::UnverifiedServer => "unverified_server",
+            Self::NetworkTimeout => "network_timeout",
+            Self::RateLimited => "rate_limited",
+            Self::TokenExpired => "token_expired",
+            Self::TokenInvalid => "token_invalid",
+            Self::DeviceRejected => "device_rejected",
+            Self::InvalidPayload => "invalid_payload",
+        }
+    }
+}
+
+/// Kesalahan klien LAN.
+///
+/// Serialisasi ke JS menghasilkan JSON terstruktur:
+/// `{ "code": "...", "message": "...", "attempted_ips": [...], "retry_after_seconds": N }`.
+/// `status` hanya dipakai percabangan internal Rust dan tidak dikirim ke frontend.
+#[derive(Debug, Clone, Serialize)]
 pub struct ClientError {
-    pub status: Option<u16>,
+    /// Kode terstruktur untuk pemetaan pesan/recovery di frontend.
+    pub code: ClientErrorCode,
     pub message: String,
+    /// IP kandidat yang sudah dicoba saat probing; kosong bila tidak relevan.
+    pub attempted_ips: Vec<String>,
+    /// Detik sampai klien boleh mencoba lagi (hanya HTTP 429).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    /// Status HTTP asal error (`None` = gagal jaringan/timeout).
+    #[serde(skip)]
+    pub status: Option<u16>,
+}
+
+/// Petakan status HTTP + pesan Server ke kode error terstruktur.
+///
+/// Aturan utama:
+/// - `429` → `rate_limited` (dengan `retry_after_seconds` dari body Server).
+/// - `503` → `unverified_server` (Server belum menyelesaikan setup awal).
+/// - `401` dengan kata `kadaluarsa`/`expired` → `token_expired`, selain itu `token_invalid`.
+/// - `403` → `device_rejected` (perangkat dicabut/ditolak).
+/// - `400`/`404` → `invalid_payload`/`wrong_server`.
+pub fn classify_error_code(status: u16, message: &str) -> ClientErrorCode {
+    let lower = message.to_ascii_lowercase();
+    match status {
+        429 => ClientErrorCode::RateLimited,
+        503 => ClientErrorCode::UnverifiedServer,
+        401 => {
+            if lower.contains("kadaluarsa") || lower.contains("expired") {
+                ClientErrorCode::TokenExpired
+            } else {
+                ClientErrorCode::TokenInvalid
+            }
+        }
+        403 => ClientErrorCode::DeviceRejected,
+        400 => ClientErrorCode::InvalidPayload,
+        404 => ClientErrorCode::WrongServer,
+        408 | 504 => ClientErrorCode::NetworkTimeout,
+        _ => ClientErrorCode::ServerUnreachable,
+    }
 }
 
 impl ClientError {
-    pub fn network(message: impl Into<String>) -> Self {
+    /// Error dengan kode eksplisit tanpa status HTTP.
+    pub fn new(code: ClientErrorCode, message: impl Into<String>) -> Self {
         Self {
-            status: None,
+            code,
             message: message.into(),
+            attempted_ips: Vec::new(),
+            retry_after_seconds: None,
+            status: None,
         }
     }
 
+    /// Gagal jaringan umum: server tidak terjangkau.
+    pub fn network(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::ServerUnreachable, message)
+    }
+
+    /// Alias lama `network` agar pemanggil lama tetap kompatibel.
     pub fn message(message: impl Into<String>) -> Self {
         Self::network(message)
     }
 
+    /// Error HTTP dari Server; kode diturunkan dari status + pesan.
     pub fn http(status: u16, message: impl Into<String>) -> Self {
+        Self::http_with_retry(status, message, None)
+    }
+
+    /// Error HTTP dengan `retry_after_seconds` opsional (dipakai HTTP 429).
+    pub fn http_with_retry(
+        status: u16,
+        message: impl Into<String>,
+        retry_after_seconds: Option<u64>,
+    ) -> Self {
+        let message = message.into();
+        let code = classify_error_code(status, &message);
         Self {
+            code,
+            message,
+            attempted_ips: Vec::new(),
+            // Hanya HTTP 429 yang membawa hitung mundur; status lain mengabaikannya.
+            retry_after_seconds: if code == ClientErrorCode::RateLimited {
+                retry_after_seconds
+            } else {
+                None
+            },
             status: Some(status),
-            message: message.into(),
         }
+    }
+
+    /// Server tidak dapat dihubungi di semua kandidat IP.
+    pub fn server_unreachable(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::ServerUnreachable, message)
+    }
+
+    /// Server terjangkau, tetapi bukan Server Kasir yang dituju.
+    pub fn wrong_server(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::WrongServer, message)
+    }
+
+    /// Server terjangkau, tetapi tidak mengirim identitas `server_id`.
+    pub fn unverified_server(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::UnverifiedServer, message)
+    }
+
+    /// Permintaan melewati batas waktu jaringan.
+    pub fn network_timeout(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::NetworkTimeout, message)
+    }
+
+    /// Server membatasi laju permintaan (HTTP 429).
+    #[allow(dead_code)] // Konstruktor eksplisit untuk pemetaan error frontend (Slice 2).
+    pub fn rate_limited(message: impl Into<String>, retry_after_seconds: u64) -> Self {
+        Self {
+            code: ClientErrorCode::RateLimited,
+            message: message.into(),
+            attempted_ips: Vec::new(),
+            retry_after_seconds: Some(retry_after_seconds.max(1)),
+            status: Some(429),
+        }
+    }
+
+    /// Token sesi sudah kedaluwarsa.
+    #[allow(dead_code)] // Konstruktor eksplisit untuk pemetaan error frontend (Slice 2).
+    pub fn token_expired(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::TokenExpired, message)
+    }
+
+    /// Token sesi tidak valid/dicabut.
+    #[allow(dead_code)] // Konstruktor eksplisit untuk pemetaan error frontend (Slice 2).
+    pub fn token_invalid(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::TokenInvalid, message)
+    }
+
+    /// Perangkat ditolak/dicabut oleh Server.
+    pub fn device_rejected(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::DeviceRejected, message)
+    }
+
+    /// Payload/parameter klien tidak valid.
+    pub fn invalid_payload(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::InvalidPayload, message)
+    }
+
+    /// Lampirkan daftar IP kandidat yang sudah dicoba (untuk pesan diagnostik).
+    pub fn with_attempted_ips(mut self, attempted_ips: Vec<String>) -> Self {
+        self.attempted_ips = attempted_ips;
+        self
     }
 
     pub fn is_auth(&self) -> bool {
@@ -136,7 +312,20 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, ClientError> {
     reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .map_err(|e| ClientError::network(format!("Gagal membuat HTTP client: {e}")))
+        .map_err(|e| ClientError::server_unreachable(format!("Gagal membuat HTTP client: {e}")))
+}
+
+/// Petakan error `reqwest` ke `network_timeout` atau `server_unreachable`.
+///
+/// Parameters:
+/// - `context`: awalan pesan Indonesia, mis. `"Gagal menghubungi server"`.
+/// - `error`: error transport dari `reqwest`.
+fn network_error(context: &str, error: reqwest::Error) -> ClientError {
+    if error.is_timeout() {
+        ClientError::network_timeout(format!("{context}: {error}"))
+    } else {
+        ClientError::server_unreachable(format!("{context}: {error}"))
+    }
 }
 
 async fn parse_response(response: reqwest::Response) -> Result<Value, ClientError> {
@@ -144,10 +333,11 @@ async fn parse_response(response: reqwest::Response) -> Result<Value, ClientErro
     let text = response
         .text()
         .await
-        .map_err(|e| ClientError::network(format!("Gagal membaca respons: {e}")))?;
+        .map_err(|e| ClientError::server_unreachable(format!("Gagal membaca respons: {e}")))?;
     if !(200..300).contains(&status) {
-        let message = serde_json::from_str::<Value>(&text)
-            .ok()
+        let parsed = serde_json::from_str::<Value>(&text).ok();
+        let message = parsed
+            .as_ref()
             .and_then(|value| {
                 value
                     .get("error")
@@ -155,10 +345,20 @@ async fn parse_response(response: reqwest::Response) -> Result<Value, ClientErro
                     .map(str::to_string)
             })
             .unwrap_or_else(|| text.chars().take(300).collect());
-        return Err(ClientError::http(status, message));
+        // HTTP 429 dari LAN Server menyertakan hitung mundur di body JSON.
+        let retry_after_seconds = parsed.as_ref().and_then(|value| {
+            value
+                .get("retry_after_seconds")
+                .and_then(|seconds| seconds.as_u64())
+        });
+        return Err(ClientError::http_with_retry(
+            status,
+            message,
+            retry_after_seconds,
+        ));
     }
     serde_json::from_str(&text)
-        .map_err(|e| ClientError::network(format!("Respons JSON tidak valid: {e}")))
+        .map_err(|e| ClientError::server_unreachable(format!("Respons JSON tidak valid: {e}")))
 }
 
 async fn get_json(
@@ -174,7 +374,7 @@ async fn get_json(
     let response = request
         .send()
         .await
-        .map_err(|e| ClientError::network(format!("Gagal menghubungi server: {e}")))?;
+        .map_err(|e| network_error("Gagal menghubungi server", e))?;
     parse_response(response).await
 }
 
@@ -192,7 +392,7 @@ async fn post_json(
     let response = request
         .send()
         .await
-        .map_err(|e| ClientError::network(format!("Gagal menghubungi server: {e}")))?;
+        .map_err(|e| network_error("Gagal menghubungi server", e))?;
     parse_response(response).await
 }
 
@@ -202,6 +402,9 @@ pub struct ServerHealthResponse {
     pub app: String,
     pub version: String,
     pub store_name: String,
+    /// Identitas stabil Server (UUID); `None` untuk Server versi lama (v4.0.x).
+    #[serde(default)]
+    pub server_id: Option<String>,
     pub server_time: String,
 }
 
@@ -212,10 +415,10 @@ pub async fn test_connection(base_url: &str) -> Result<ServerHealthResponse, Cli
         .get(format!("{base_url}/api/health"))
         .send()
         .await
-        .map_err(|e| ClientError::network(format!("Gagal menghubungi server: {e}")))?;
+        .map_err(|e| network_error("Gagal menghubungi server", e))?;
     let value = parse_response(response).await?;
     serde_json::from_value(value)
-        .map_err(|e| ClientError::network(format!("Respons health tidak valid: {e}")))
+        .map_err(|e| ClientError::server_unreachable(format!("Respons health tidak valid: {e}")))
 }
 
 /// Simpan IP/port server + mode setelah uji koneksi sukses.
@@ -248,6 +451,12 @@ pub struct PairingQrPayload {
     pub pairing_token: String,
     #[serde(default)]
     pub app: Option<String>,
+    /// Kandidat IP tambahan dari Server (maksimal 4, fisik dulu).
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    /// Identitas stabil Server (UUID) untuk memastikan klien terhubung ke Server benar.
+    #[serde(default)]
+    pub server_id: Option<String>,
 }
 
 pub fn parse_pairing_payload(payload_json: &str) -> Result<PairingQrPayload, String> {
@@ -267,6 +476,176 @@ pub fn parse_pairing_payload(payload_json: &str) -> Result<PairingQrPayload, Str
         return Err("QR bukan milik aplikasi MikroKas".into());
     }
     Ok(payload)
+}
+
+/// Batas maksimum kandidat IP yang diprobe agar pairing tetap cepat.
+pub const MAX_CANDIDATE_IPS: usize = 4;
+
+/// Bersihkan daftar kandidat IP sebelum probing.
+///
+/// Parameters:
+/// - `primary_ip`: IP utama dari QR (selalu dicoba lebih dulu).
+/// - `candidates`: IP tambahan dari QR/Server.
+/// - `max_count`: batas jumlah kandidat (dipaksa maksimal [`MAX_CANDIDATE_IPS`]).
+///
+/// Returns:
+/// - `Vec<String>` unik, tanpa spasi kosong, urut prioritas, maksimal 4 entri.
+pub fn dedupe_candidate_ips(
+    primary_ip: &str,
+    candidates: &[String],
+    max_count: usize,
+) -> Vec<String> {
+    let limit = max_count.min(MAX_CANDIDATE_IPS);
+    let mut result: Vec<String> = Vec::new();
+    if limit == 0 {
+        return result;
+    }
+    let ordered = std::iter::once(primary_ip).chain(candidates.iter().map(String::as_str));
+    for raw in ordered {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || result.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        result.push(trimmed.to_string());
+        if result.len() >= limit {
+            break;
+        }
+    }
+    result
+}
+
+/// Keputusan kecocokan `server_id` untuk satu kandidat health.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerIdDecision {
+    /// Kandidat diterima (cocok, atau Server lama tanpa `server_id`).
+    Accept,
+    /// `server_id` berbeda: lewati kandidat ini.
+    Mismatch,
+    /// Server tidak mengirim `server_id` dan belum diizinkan menerimanya.
+    Unverified,
+}
+
+/// Terapkan aturan 4 kasus `server_id` pada hasil health satu kandidat.
+///
+/// Parameters:
+/// - `expected`: `server_id` dari QR (`None` untuk QR v4.0.x / input manual).
+/// - `actual`: `server_id` dari `/api/health` (`None` untuk Server lama).
+/// - `allow_unverified`: izinkan Server tanpa `server_id` (konfirmasi pengguna).
+///
+/// Returns:
+/// - `Accept` bila cocok atau `expected` kosong.
+/// - `Mismatch` bila keduanya ada tetapi berbeda.
+/// - `Unverified` bila `expected` ada, `actual` kosong, dan belum diizinkan.
+pub fn evaluate_server_id(
+    expected: Option<&str>,
+    actual: Option<&str>,
+    allow_unverified: bool,
+) -> ServerIdDecision {
+    let expected = expected.map(str::trim).filter(|value| !value.is_empty());
+    let actual = actual.map(str::trim).filter(|value| !value.is_empty());
+    match (expected, actual) {
+        (Some(expected), Some(actual)) if expected == actual => ServerIdDecision::Accept,
+        (Some(_), Some(_)) => ServerIdDecision::Mismatch,
+        (Some(_), None) => {
+            if allow_unverified {
+                ServerIdDecision::Accept
+            } else {
+                ServerIdDecision::Unverified
+            }
+        }
+        // QR lama/manual tidak membawa identitas: percayai health response langsung.
+        (None, _) => ServerIdDecision::Accept,
+    }
+}
+
+/// Probe kandidat IP secara paralel lalu pilih Server pertama yang sah.
+///
+/// Parameters:
+/// - `primary_ip`: IP utama dari QR (prioritas pertama).
+/// - `candidates`: IP kandidat tambahan.
+/// - `expected_server_id`: `server_id` yang diharapkan (`None` = legacy/manual).
+/// - `allow_unverified_server`: izinkan Server tanpa `server_id`.
+/// - `port`: port LAN Server.
+///
+/// Returns:
+/// - `Ok((ip, health))` untuk kandidat pertama yang cocok menurut urutan prioritas.
+/// - `Err(ClientError)` berstruktur (`wrong_server`/`unverified_server`/
+///   `network_timeout`/`server_unreachable`) dengan `attempted_ips` terisi.
+///
+/// Side effects:
+/// - Hanya melakukan `GET /api/health`; tidak menulis database.
+pub async fn probe_candidates_and_select(
+    primary_ip: &str,
+    candidates: &[String],
+    expected_server_id: Option<&str>,
+    allow_unverified_server: bool,
+    port: u16,
+) -> Result<(String, ServerHealthResponse), ClientError> {
+    if port == 0 {
+        return Err(ClientError::invalid_payload("Port server tidak valid"));
+    }
+    let ips = dedupe_candidate_ips(primary_ip, candidates, MAX_CANDIDATE_IPS);
+    if ips.is_empty() {
+        return Err(ClientError::invalid_payload("Alamat server tidak valid"));
+    }
+
+    // Probe semua kandidat sekaligus agar total waktu tunggu tetap ~4 detik,
+    // lalu pilih pemenang berdasarkan urutan prioritas (bukan urutan selesai).
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, ip) in ips.iter().cloned().enumerate() {
+        probes.spawn(async move {
+            let base_url = format!("http://{ip}:{port}");
+            let result = test_connection(&base_url).await;
+            (index, ip, result)
+        });
+    }
+
+    let mut results: Vec<Option<(String, Result<ServerHealthResponse, ClientError>)>> =
+        vec![None; ips.len()];
+    while let Some(joined) = probes.join_next().await {
+        if let Ok((index, ip, result)) = joined {
+            results[index] = Some((ip, result));
+        }
+    }
+
+    let mut saw_mismatch = false;
+    let mut saw_unverified = false;
+    let mut saw_timeout = false;
+    for (ip, result) in results.into_iter().flatten() {
+        match result {
+            Ok(health) => {
+                match evaluate_server_id(
+                    expected_server_id,
+                    health.server_id.as_deref(),
+                    allow_unverified_server,
+                ) {
+                    ServerIdDecision::Accept => return Ok((ip, health)),
+                    ServerIdDecision::Mismatch => saw_mismatch = true,
+                    ServerIdDecision::Unverified => saw_unverified = true,
+                }
+            }
+            Err(error) => {
+                if error.code == ClientErrorCode::NetworkTimeout {
+                    saw_timeout = true;
+                }
+            }
+        }
+    }
+
+    let error = if saw_mismatch {
+        ClientError::wrong_server(
+            "Server yang terjangkau bukan Server Kasir yang dituju. Pastikan QR berasal dari Server yang benar.",
+        )
+    } else if saw_unverified {
+        ClientError::unverified_server(
+            "Server tidak mengirim identitas. Periksa kembali alamat Server atau konfirmasi Server tanpa identitas.",
+        )
+    } else if saw_timeout {
+        ClientError::network_timeout("Server tidak merespons dalam batas waktu 4 detik.")
+    } else {
+        ClientError::server_unreachable("Server tidak dapat dihubungi pada semua kandidat IP.")
+    };
+    Err(error.with_attempted_ips(ips))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -434,6 +813,74 @@ pub fn clear_session(conn: &Connection, auth: &AuthState) -> Result<(), String> 
     let mut guard = auth.0.lock().map_err(|e| e.to_string())?;
     *guard = None;
     Ok(())
+}
+
+/// Keputusan validasi sesi cache Client PC terhadap identitas Server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedSessionVerdict {
+    /// Role sama dan user masih aktif di Server.
+    Valid,
+    /// User atau perangkat sudah dinonaktifkan/dicabut di Server.
+    Revoked,
+    /// Role user berubah (demoted/promoted) di Server.
+    RoleChanged,
+}
+
+impl CachedSessionVerdict {
+    /// True bila sesi cache masih boleh dipakai.
+    pub fn is_valid(self) -> bool {
+        matches!(self, Self::Valid)
+    }
+
+    /// Kode error fail-closed yang dikirim ke frontend (`None` bila valid).
+    #[allow(dead_code)] // Dipakai unit test + UI fail-closed (Slice 2).
+    pub fn error_code(self) -> Option<ClientErrorCode> {
+        match self {
+            Self::Valid => None,
+            Self::Revoked => Some(ClientErrorCode::DeviceRejected),
+            Self::RoleChanged => Some(ClientErrorCode::TokenInvalid),
+        }
+    }
+}
+
+/// Bandingkan user cache Client PC dengan identitas terbaru dari Server.
+///
+/// Parameters:
+/// - `cached_role` / `cached_is_active`: isi `cached_user_json`.
+/// - `server_role` / `server_is_active`: identitas hasil autentikasi Server.
+///
+/// Returns:
+/// - `Valid` bila role sama dan kedua sisi aktif.
+/// - `Revoked` bila salah satu sisi nonaktif.
+/// - `RoleChanged` bila role berbeda (demoted/promoted).
+pub fn evaluate_cached_session(
+    cached_role: &str,
+    cached_is_active: bool,
+    server_role: &str,
+    server_is_active: bool,
+) -> CachedSessionVerdict {
+    if !cached_is_active || !server_is_active {
+        return CachedSessionVerdict::Revoked;
+    }
+    if cached_role.trim() != server_role.trim() {
+        return CachedSessionVerdict::RoleChanged;
+    }
+    CachedSessionVerdict::Valid
+}
+
+/// Terapkan keputusan validasi sesi: hapus token + cache user bila tidak valid.
+///
+/// Side effects:
+/// - `clear_session` (NULL kolom sesi di `app_runtime_config` dan `AuthState = None`).
+pub fn enforce_cached_session(
+    conn: &Connection,
+    auth: &AuthState,
+    verdict: CachedSessionVerdict,
+) -> Result<(), String> {
+    if verdict.is_valid() {
+        return Ok(());
+    }
+    clear_session(conn, auth)
 }
 
 #[derive(Debug, Clone, Serialize)]

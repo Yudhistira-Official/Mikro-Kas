@@ -385,9 +385,12 @@ pub fn run() {
             commands::lan_server_cmd::regenerate_server_instance_id,
             // Setup awal (first-run wizard)
             commands::setup_cmd::complete_initial_setup,
+            commands::setup_cmd::mark_onboarding_tutorial_completed,
             // Client LAN: koneksi, pairing, login, katalog, transaksi offline, monitoring, WS
             commands::lan_client_cmd::test_and_save_server_connection,
+            commands::lan_client_cmd::probe_server_health,
             commands::lan_client_cmd::verify_mobile_pairing_qr,
+            commands::lan_client_cmd::verify_mobile_pairing_manual,
             commands::lan_client_cmd::lan_login,
             commands::lan_client_cmd::lan_logout,
             commands::lan_client_cmd::disconnect_lan_server,

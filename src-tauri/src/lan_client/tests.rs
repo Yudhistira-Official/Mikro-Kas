@@ -2,7 +2,10 @@
 
 use super::sync;
 use super::{
-    apply_catalog, estimate_offline_total, ClientError, ClientItemInput, ClientTransactionInput,
+    apply_catalog, dedupe_candidate_ips, enforce_cached_session, estimate_offline_total,
+    evaluate_cached_session, evaluate_server_id, CachedSessionVerdict, ClientError,
+    ClientErrorCode, ClientItemInput, ClientTransactionInput, PairingQrPayload,
+    ServerHealthResponse, ServerIdDecision,
 };
 use crate::commands::user_cmd::{AuthState, User};
 use rusqlite::Connection;
@@ -332,5 +335,272 @@ fn estimate_offline_total_uses_discount_and_adds_fees() {
         estimate_offline_total(&conn, &too_much_discount),
         0,
         "total tidak boleh negatif"
+    );
+}
+
+// --- Slice 2: probing kandidat, ClientError terstruktur, dan revalidasi sesi ---
+
+#[test]
+fn candidate_dedupe_trims_blanks_dedupes_and_caps_at_four() {
+    let candidates = vec![
+        " 192.168.1.11 ".to_string(),
+        "".to_string(),
+        "   ".to_string(),
+        // Duplikat primary harus dibuang.
+        "192.168.1.10".to_string(),
+        "192.168.1.12".to_string(),
+        "192.168.1.13".to_string(),
+        "192.168.1.14".to_string(),
+    ];
+
+    let result = dedupe_candidate_ips("192.168.1.10", &candidates, 4);
+
+    assert_eq!(
+        result,
+        vec![
+            "192.168.1.10".to_string(),
+            "192.168.1.11".to_string(),
+            "192.168.1.12".to_string(),
+            "192.168.1.13".to_string(),
+        ],
+        "primary dulu, unik, maksimal 4"
+    );
+    assert!(
+        dedupe_candidate_ips("   ", &[], 4).is_empty(),
+        "IP kosong tidak boleh menjadi kandidat"
+    );
+    assert_eq!(
+        dedupe_candidate_ips("10.0.0.1", &candidates, 99).len(),
+        4,
+        "batas keras 4 kandidat"
+    );
+}
+
+#[test]
+fn server_id_decision_covers_all_four_cases() {
+    // Kasus 1: cocok -> terima.
+    assert_eq!(
+        evaluate_server_id(Some("srv-a"), Some("srv-a"), false),
+        ServerIdDecision::Accept
+    );
+    // Kasus 2: beda -> lewati kandidat.
+    assert_eq!(
+        evaluate_server_id(Some("srv-a"), Some("srv-b"), true),
+        ServerIdDecision::Mismatch
+    );
+    // Kasus 3: QR punya identitas, Server lama tidak -> butuh izin pengguna.
+    assert_eq!(
+        evaluate_server_id(Some("srv-a"), None, false),
+        ServerIdDecision::Unverified
+    );
+    assert_eq!(
+        evaluate_server_id(Some("srv-a"), None, true),
+        ServerIdDecision::Accept
+    );
+    // Kasus 4: QR lama/manual tanpa identitas -> terima langsung.
+    assert_eq!(
+        evaluate_server_id(None, Some("srv-b"), false),
+        ServerIdDecision::Accept
+    );
+    assert_eq!(
+        evaluate_server_id(None, None, false),
+        ServerIdDecision::Accept
+    );
+}
+
+#[test]
+fn legacy_pairing_payload_and_health_json_still_parse() {
+    let legacy_payload = r#"{"server_ip":"192.168.1.10","port":8080,"pairing_token":"pr_abc"}"#;
+    let payload: PairingQrPayload = serde_json::from_str(legacy_payload).unwrap();
+    assert!(payload.candidates.is_empty(), "QR v4.0.x tanpa candidates");
+    assert!(payload.server_id.is_none(), "QR v4.0.x tanpa server_id");
+
+    let legacy_health = r#"{
+        "status": "ok",
+        "app": "mikrokas",
+        "version": "4.0.2",
+        "store_name": "Toko Lama",
+        "server_time": "2026-01-01T00:00:00Z"
+    }"#;
+    let health: ServerHealthResponse = serde_json::from_str(legacy_health).unwrap();
+    assert!(health.server_id.is_none(), "Server lama tanpa server_id");
+
+    let new_health = r#"{
+        "status": "ok",
+        "app": "mikrokas",
+        "version": "4.1.0",
+        "store_name": "Toko Baru",
+        "server_id": "srv-123",
+        "server_time": "2026-01-01T00:00:00Z"
+    }"#;
+    let health: ServerHealthResponse = serde_json::from_str(new_health).unwrap();
+    assert_eq!(health.server_id.as_deref(), Some("srv-123"));
+}
+
+#[test]
+fn client_error_serializes_all_nine_structured_codes() {
+    let cases = [
+        (ClientErrorCode::ServerUnreachable, "server_unreachable"),
+        (ClientErrorCode::WrongServer, "wrong_server"),
+        (ClientErrorCode::UnverifiedServer, "unverified_server"),
+        (ClientErrorCode::NetworkTimeout, "network_timeout"),
+        (ClientErrorCode::RateLimited, "rate_limited"),
+        (ClientErrorCode::TokenExpired, "token_expired"),
+        (ClientErrorCode::TokenInvalid, "token_invalid"),
+        (ClientErrorCode::DeviceRejected, "device_rejected"),
+        (ClientErrorCode::InvalidPayload, "invalid_payload"),
+    ];
+    for (code, expected) in cases {
+        assert_eq!(code.as_str(), expected);
+        let error = ClientError::new(code, "pesan uji");
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(value["code"], expected);
+        assert_eq!(value["message"], "pesan uji");
+        assert_eq!(value["attempted_ips"], json!([]));
+        assert!(
+            value.get("retry_after_seconds").is_none(),
+            "retry_after_seconds hanya ada untuk 429"
+        );
+        assert!(
+            value.get("status").is_none(),
+            "status internal tidak boleh bocor ke JS"
+        );
+    }
+
+    let wrong = ClientError::wrong_server("bukan server tujuan").with_attempted_ips(vec![
+        "10.0.0.1".to_string(),
+        "10.0.0.2".to_string(),
+    ]);
+    let value = serde_json::to_value(&wrong).unwrap();
+    assert_eq!(value["code"], "wrong_server");
+    assert_eq!(value["attempted_ips"], json!(["10.0.0.1", "10.0.0.2"]));
+
+    let limited = ClientError::rate_limited("terlalu sering", 42);
+    let value = serde_json::to_value(&limited).unwrap();
+    assert_eq!(value["code"], "rate_limited");
+    assert_eq!(value["retry_after_seconds"], 42);
+}
+
+#[test]
+fn http_status_and_message_map_to_structured_codes() {
+    assert_eq!(
+        ClientError::http(429, "Terlalu banyak percobaan").code,
+        ClientErrorCode::RateLimited
+    );
+    assert_eq!(
+        ClientError::http(503, "Setup belum selesai").code,
+        ClientErrorCode::UnverifiedServer
+    );
+    assert_eq!(
+        ClientError::http(401, "Sesi kadaluarsa").code,
+        ClientErrorCode::TokenExpired
+    );
+    assert_eq!(
+        ClientError::http(401, "Token tidak valid").code,
+        ClientErrorCode::TokenInvalid
+    );
+    assert_eq!(
+        ClientError::http(403, "Perangkat sudah dicabut").code,
+        ClientErrorCode::DeviceRejected
+    );
+    assert_eq!(
+        ClientError::http(400, "Payload rusak").code,
+        ClientErrorCode::InvalidPayload
+    );
+    assert_eq!(
+        ClientError::http(500, "Kesalahan internal").code,
+        ClientErrorCode::ServerUnreachable
+    );
+
+    // 429 dengan body Server: retry_after_seconds dipertahankan.
+    let limited = ClientError::http_with_retry(429, "Tunggu", Some(30));
+    assert_eq!(limited.code, ClientErrorCode::RateLimited);
+    assert_eq!(limited.retry_after_seconds, Some(30));
+    assert!(limited.is_client_error());
+}
+
+#[test]
+fn cached_session_verdict_detects_revoke_and_demotion() {
+    assert_eq!(
+        evaluate_cached_session("admin", true, "admin", true),
+        CachedSessionVerdict::Valid
+    );
+    assert_eq!(
+        evaluate_cached_session("admin", true, "kasir", true),
+        CachedSessionVerdict::RoleChanged,
+        "role berubah harus fail closed"
+    );
+    assert_eq!(
+        evaluate_cached_session("admin", false, "admin", true),
+        CachedSessionVerdict::Revoked,
+        "cache nonaktif harus fail closed"
+    );
+    assert_eq!(
+        evaluate_cached_session("kasir", true, "kasir", false),
+        CachedSessionVerdict::Revoked,
+        "user nonaktif di Server harus fail closed"
+    );
+    assert!(CachedSessionVerdict::Valid.error_code().is_none());
+    assert_eq!(
+        CachedSessionVerdict::RoleChanged.error_code(),
+        Some(ClientErrorCode::TokenInvalid)
+    );
+    assert_eq!(
+        CachedSessionVerdict::Revoked.error_code(),
+        Some(ClientErrorCode::DeviceRejected)
+    );
+}
+
+#[test]
+fn enforce_cached_session_clears_revoked_but_keeps_valid_session() {
+    let conn = test_db("session_revalidate");
+    let user = User {
+        id: 7,
+        username: "kasir7".into(),
+        nama_lengkap: Some("Kasir Tujuh".into()),
+        role: "admin".into(),
+        is_active: true,
+        must_change_password: false,
+    };
+    let cached = serde_json::to_string(&user).unwrap();
+    conn.execute(
+        "UPDATE app_runtime_config
+         SET session_token = 'tok-uji', cached_user_json = ?1,
+             session_expires_at = '2999-01-01 00:00:00'
+         WHERE id = 1",
+        rusqlite::params![cached],
+    )
+    .unwrap();
+
+    // Valid: sesi dipertahankan.
+    let auth_valid = AuthState(Mutex::new(Some(user.clone())));
+    enforce_cached_session(&conn, &auth_valid, CachedSessionVerdict::Valid).unwrap();
+    let token: Option<String> = conn
+        .query_row(
+            "SELECT session_token FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(token.as_deref(), Some("tok-uji"));
+    assert!(auth_valid.0.lock().unwrap().is_some());
+
+    // Demoted/revoked: token, cache, dan AuthState harus kosong.
+    let auth_revoked = AuthState(Mutex::new(Some(user)));
+    enforce_cached_session(&conn, &auth_revoked, CachedSessionVerdict::RoleChanged).unwrap();
+    let (token, cached_json, expires): (Option<String>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT session_token, cached_user_json, session_expires_at
+             FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(token.is_none());
+    assert!(cached_json.is_none());
+    assert!(expires.is_none());
+    assert!(
+        auth_revoked.0.lock().unwrap().is_none(),
+        "AuthState harus dibersihkan saat fail closed"
     );
 }

@@ -1,19 +1,157 @@
 //! Command IPC Client LAN (Client PC & Client Mobile Admin).
 
-use crate::commands::user_cmd::AuthState;
+use crate::commands::user_cmd::{AuthState, User};
 use crate::db::DbState;
 use crate::lan_client::sync::{self, OfflineQueueStatus, SyncBatchResult};
 use crate::lan_client::{
-    self, CatalogSyncSummary, ClientTransactionInput, ClientTransactionResult, LanLoginResponse,
-    LowStockItem, MonitoringSummary, MonitoringTransactionDetail, MonitoringTransactionsPage,
-    PairingVerifyResult, RuntimeSnapshot, ServerHealthResponse,
+    self, CachedSessionVerdict, CatalogSyncSummary, ClientError, ClientTransactionInput,
+    ClientTransactionResult, LanLoginResponse, LowStockItem, MonitoringSummary,
+    MonitoringTransactionDetail, MonitoringTransactionsPage, PairingVerifyResult,
+    RuntimeSnapshot, ServerHealthResponse, ServerLoginUser, ServerPairingResponse,
 };
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State};
 
 fn snapshot(state: &DbState) -> Result<RuntimeSnapshot, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     RuntimeSnapshot::read(&conn)
+}
+
+/// Validasi alamat Server dari QR/input manual.
+///
+/// Parameters:
+/// - `server_ip`: alamat mentah dari pengguna/QR.
+///
+/// Returns:
+/// - `Ok(String)` alamat yang sudah di-trim.
+/// - `Err(ClientError)` `invalid_payload` bila kosong atau mengandung skema/path.
+fn validate_server_address(server_ip: &str) -> Result<String, ClientError> {
+    let trimmed = server_ip.trim();
+    if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
+        return Err(ClientError::invalid_payload("Alamat server tidak valid"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Nama perangkat efektif: input pengguna bila ada, selain itu nama perangkat runtime.
+fn resolve_device_name(runtime: &RuntimeSnapshot, device_name: Option<&str>) -> String {
+    device_name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| runtime.device_name.clone())
+}
+
+/// Simpan IP pemenang + kredensial perangkat setelah pairing sukses.
+///
+/// Side effects:
+/// - Menulis `server_ip`, `server_port`, `paired_server_name`, `device_secret`,
+///   dan `mode = 'client_mobile'` ke `app_runtime_config`.
+fn persist_pairing(
+    state: &DbState,
+    server_ip: &str,
+    port: i64,
+    response: &ServerPairingResponse,
+) -> Result<(), ClientError> {
+    let conn = state
+        .0
+        .lock()
+        .map_err(|e| ClientError::invalid_payload(format!("Gagal mengunci database: {e}")))?;
+    lan_client::save_pairing(
+        &conn,
+        server_ip,
+        port,
+        &response.store_name,
+        &response.device_secret,
+    )
+    .map_err(ClientError::invalid_payload)
+}
+
+/// Terima respons pairing: tolak bila Server tidak memasangkan, lalu simpan kredensial.
+fn finish_pairing(
+    state: &DbState,
+    server_ip: &str,
+    port: i64,
+    response: ServerPairingResponse,
+) -> Result<PairingVerifyResult, ClientError> {
+    if !response.paired {
+        return Err(ClientError::device_rejected(
+            "Server menolak pairing perangkat",
+        ));
+    }
+    persist_pairing(state, server_ip, port, &response)?;
+    Ok(PairingVerifyResult {
+        paired: true,
+        store_name: response.store_name,
+        server_version: response.server_version,
+    })
+}
+
+/// Baca user cache Client PC dari `app_runtime_config.cached_user_json`.
+///
+/// Returns:
+/// - `Ok(None)` bila belum pernah login atau JSON cache rusak.
+fn cached_user(state: &DbState) -> Result<Option<User>, ClientError> {
+    let conn = state
+        .0
+        .lock()
+        .map_err(|e| ClientError::invalid_payload(format!("Gagal mengunci database: {e}")))?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT cached_user_json FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| ClientError::invalid_payload(format!("Gagal membaca cache sesi: {e}")))?
+        .flatten();
+    Ok(raw.and_then(|json| serde_json::from_str::<User>(&json).ok()))
+}
+
+/// Fail closed: hapus token + cache user lokal setelah Server menolak sesi.
+fn fail_closed_session(
+    state: &DbState,
+    auth: &AuthState,
+    verdict: CachedSessionVerdict,
+) -> Result<(), ClientError> {
+    let conn = state
+        .0
+        .lock()
+        .map_err(|e| ClientError::invalid_payload(format!("Gagal mengunci database: {e}")))?;
+    lan_client::enforce_cached_session(&conn, auth, verdict).map_err(ClientError::invalid_payload)
+}
+
+/// Ambil identitas user dari payload Server bila dikirim (field aditif `user`).
+fn server_user_from_payload(payload: &Value) -> Option<ServerLoginUser> {
+    payload
+        .get("user")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
+/// Revalidasi role/is_active user cache terhadap identitas Server.
+///
+/// Fail closed bila user dicabut (`is_active == false`) atau role berubah.
+fn revalidate_cached_user(
+    state: &DbState,
+    auth: &AuthState,
+    server_user: &ServerLoginUser,
+) -> Result<(), String> {
+    let Some(cached) = cached_user(state).map_err(|e| e.message)? else {
+        return Ok(());
+    };
+    // Server hanya mengirim identitas untuk user aktif, jadi sisi Server aktif.
+    let verdict = lan_client::evaluate_cached_session(
+        &cached.role,
+        cached.is_active,
+        &server_user.role,
+        true,
+    );
+    if verdict.is_valid() {
+        return Ok(());
+    }
+    fail_closed_session(state, auth, verdict).map_err(|e| e.message)?;
+    Err("Sesi tidak lagi berlaku di Server. Silakan login ulang.".to_string())
 }
 
 fn transaction_result(response: &Value, uuid: String) -> ClientTransactionResult {
@@ -66,45 +204,93 @@ pub async fn test_and_save_server_connection(
 }
 
 #[tauri::command]
+pub async fn probe_server_health(
+    server_ip: String,
+    port: u16,
+) -> Result<ServerHealthResponse, ClientError> {
+    // Probe non-saving: tidak menyentuh database sama sekali.
+    let server_ip = validate_server_address(&server_ip)?;
+    if port == 0 {
+        return Err(ClientError::invalid_payload("Port server tidak valid"));
+    }
+    let base_url = format!("http://{server_ip}:{port}");
+    lan_client::test_connection(&base_url).await
+}
+
+#[tauri::command]
 pub async fn verify_mobile_pairing_qr(
     state: State<'_, DbState>,
     payload_json: String,
     device_name: Option<String>,
-) -> Result<PairingVerifyResult, String> {
-    let payload = lan_client::parse_pairing_payload(&payload_json)?;
-    let runtime = snapshot(&state)?;
-    let device_name = device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or(runtime.device_name);
-    let base_url = format!("http://{}:{}", payload.server_ip, payload.port);
+    allow_unverified_server: Option<bool>,
+) -> Result<PairingVerifyResult, ClientError> {
+    let payload = lan_client::parse_pairing_payload(&payload_json)
+        .map_err(ClientError::invalid_payload)?;
+    let runtime = snapshot(&state).map_err(ClientError::invalid_payload)?;
+    let device_name = resolve_device_name(&runtime, device_name.as_deref());
+    let port = payload.port as u16;
+
+    // Coba semua kandidat IP (maksimal 4) dan pilih Server pertama yang sah.
+    let (server_ip, _health) = lan_client::probe_candidates_and_select(
+        &payload.server_ip,
+        &payload.candidates,
+        payload.server_id.as_deref(),
+        allow_unverified_server.unwrap_or(false),
+        port,
+    )
+    .await?;
+
+    let base_url = format!("http://{server_ip}:{port}");
     let response = lan_client::verify_pairing(
         &base_url,
         &payload.pairing_token,
         &runtime.device_id,
         &device_name,
     )
-    .await
-    .map_err(|e| e.message)?;
-    if !response.paired {
-        return Err("Server menolak pairing perangkat".into());
-    }
+    .await?;
+    finish_pairing(&state, &server_ip, payload.port, response)
+}
 
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
-    lan_client::save_pairing(
-        &conn,
-        payload.server_ip.trim(),
-        payload.port,
-        &response.store_name,
-        &response.device_secret,
-    )?;
-    Ok(PairingVerifyResult {
-        paired: true,
-        store_name: response.store_name,
-        server_version: response.server_version,
-    })
+#[tauri::command]
+pub async fn verify_mobile_pairing_manual(
+    state: State<'_, DbState>,
+    server_ip: String,
+    port: u16,
+    pairing_token: String,
+    device_name: Option<String>,
+    allow_unverified_server: Option<bool>,
+) -> Result<PairingVerifyResult, ClientError> {
+    let server_ip = validate_server_address(&server_ip)?;
+    if port == 0 {
+        return Err(ClientError::invalid_payload("Port server tidak valid"));
+    }
+    let pairing_token = pairing_token.trim();
+    if pairing_token.is_empty() {
+        return Err(ClientError::invalid_payload("Token pairing wajib diisi"));
+    }
+    let runtime = snapshot(&state).map_err(ClientError::invalid_payload)?;
+    let device_name = resolve_device_name(&runtime, device_name.as_deref());
+
+    // Input manual tidak membawa `server_id`; health probe tetap memastikan
+    // alamat benar-benar Server MikroKas sebelum verifikasi token.
+    let (server_ip, _health) = lan_client::probe_candidates_and_select(
+        &server_ip,
+        &[],
+        None,
+        allow_unverified_server.unwrap_or(false),
+        port,
+    )
+    .await?;
+
+    let base_url = format!("http://{server_ip}:{port}");
+    let response = lan_client::verify_pairing(
+        &base_url,
+        pairing_token,
+        &runtime.device_id,
+        &device_name,
+    )
+    .await?;
+    finish_pairing(&state, &server_ip, port as i64, response)
 }
 
 #[tauri::command]
@@ -177,13 +363,28 @@ pub async fn disconnect_lan_server(
 pub async fn sync_catalog_from_server(
     app: AppHandle,
     state: State<'_, DbState>,
+    auth: State<'_, AuthState>,
 ) -> Result<CatalogSyncSummary, String> {
     let runtime = snapshot(&state)?;
     let base_url = runtime.base_url()?;
     let token = runtime.token()?.to_string();
-    let payload = lan_client::fetch_catalog(&base_url, &token)
-        .await
-        .map_err(|e| e.message)?;
+    let payload = match lan_client::fetch_catalog(&base_url, &token).await {
+        Ok(payload) => payload,
+        Err(error) => {
+            // Reconnect pertama yang ditolak Server (401/403) berarti sesi/perangkat
+            // sudah dicabut atau kedaluwarsa: hapus cache sesi agar fail closed.
+            if error.is_auth() {
+                let _ = fail_closed_session(&state, &auth, CachedSessionVerdict::Revoked);
+            }
+            return Err(error.message);
+        }
+    };
+
+    // Revalidasi role/is_active user cache bila Server menyertakan identitasnya.
+    if let Some(server_user) = server_user_from_payload(&payload) {
+        revalidate_cached_user(&state, &auth, &server_user)?;
+    }
+
     let logo_dir = app
         .path()
         .app_data_dir()
