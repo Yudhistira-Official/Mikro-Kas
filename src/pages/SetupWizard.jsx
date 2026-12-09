@@ -1,139 +1,303 @@
 // ============================================================
 // SetupWizard.jsx — Wizard setup awal (first-run) desktop.
-// Spesifikasi: docs/designs/device-role-first-run-setup-design.md §5.7.
-// Command complete_initial_setup dipanggil SEKALI di langkah akhir;
-// batal di tengah = tidak ada penulisan apa pun.
+// Spesifikasi: docs/designs/android-client-first-run-setup-design.md
+// (Slice 3 — Phase 1 minimal bootstrap, server bind recovery, offline
+// client_pc recovery).
+//
+// Prinsip:
+// - `complete_initial_setup` dipanggil SEKALI saat submit; batal = nol tulis.
+// - Uji koneksi memakai `probe_server_health` (NON-saving).
+// - Mode standalone/server: password admin wajib kuat + nama toko opsional.
+// - Mode client_pc: hanya Alamat IP Server Kasir + Port yang diminta.
 // ============================================================
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { invoke } from "../utils/ipc";
 import { InfoNote } from "../components/PageKit";
+import { getRuntimeModesForPlatform } from "../constants/runtimeModes";
+import { useServerConnection } from "../hooks/useServerConnection";
 
-const ROLES = [
-  { id: "standalone", label: "Standalone", icon: "computer", desc: "Kasir mandiri — database lokal di perangkat ini" },
-  { id: "server", label: "Server LAN", icon: "dns", desc: "Database utama — PC kasir lain & HP terhubung via LAN" },
-  { id: "client_pc", label: "Client PC Kasir", icon: "point_of_sale", desc: "Kasir tambahan — terhubung ke MikroKas Server" },
-];
+/** Gaya bersama untuk alert error/warning (kontras AA, token global.css). */
+const ALERT_STYLE = {
+  background: "var(--color-error-container)",
+  color: "var(--color-text-primary)",
+  border: "1px solid var(--color-error)",
+  borderRadius: 10,
+  padding: "10px 12px",
+};
 
-const STEP_TITLES = [
-  "Pilih peran perangkat ini.",
-  "Lengkapi data yang dibutuhkan.",
-  "Periksa ringkasan, lalu mulai pakai.",
-];
+/** Gaya tombol nonaktif yang tetap terlihat jelas. */
+const DISABLED_STYLE = { opacity: 0.45, cursor: "not-allowed" };
 
-export default function SetupWizard({ runtimeConfig, onDone }) {
-  // R4: batal di langkah client_pc menyisakan mode tersimpan — isi awal dari konfigurasi.
-  const initialMode = ROLES.some((r) => r.id === runtimeConfig?.mode) ? runtimeConfig.mode : "standalone";
-  const [step, setStep] = useState(0);
+export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
+  const navigate = useNavigate();
+  const platformOs = runtimeConfig?.platform_os || "desktop";
+  const modes = getRuntimeModesForPlatform(platformOs);
+  const initialMode = modes.some((item) => item.value === runtimeConfig?.mode)
+    ? runtimeConfig.mode
+    : "standalone";
+
+  // Mode hasil konfigurasi tersimpan; `client_pc` dipertahankan agar pengguna
+  // dapat memperbaiki alamat server tanpa kehilangan peran.
   const [mode, setMode] = useState(initialMode);
+  const [modePickerOpen, setModePickerOpen] = useState(false);
+
   const [namaToko, setNamaToko] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [serverPort, setServerPort] = useState(String(runtimeConfig?.server_port || 8080));
-  const [serverIp, setServerIp] = useState(runtimeConfig?.server_ip || "");
-  const [clientPort, setClientPort] = useState(String(runtimeConfig?.server_port || 8080));
-  const [testing, setTesting] = useState(false);
-  const [connectionOk, setConnectionOk] = useState(false);
-  const [connectedName, setConnectedName] = useState("");
+  const [serverPort, setServerPort] = useState(
+    String(runtimeConfig?.server_port || 8080),
+  );
+
+  const {
+    serverIp,
+    setServerIp,
+    serverPort: clientPort,
+    setServerPort: setClientPort,
+    testing,
+    health,
+    error: connectionError,
+    testConnection,
+    clearStatus,
+  } = useServerConnection({
+    initialIp: runtimeConfig?.server_ip || "",
+    initialPort: runtimeConfig?.server_port || 8080,
+  });
+
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [finished, setFinished] = useState(false);
   const [serverAddr, setServerAddr] = useState("");
 
-  const modeLabel = ROLES.find((r) => r.id === mode)?.label || mode;
+  // Pemulihan kegagalan bind Server LAN setelah setup tersimpan.
+  const [bindRecovery, setBindRecovery] = useState(false);
+  const [recoveryPort, setRecoveryPort] = useState(
+    String(runtimeConfig?.server_port || 8080),
+  );
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState("");
+  const [bindError, setBindError] = useState("");
 
-  // Validasi klien = cermin validasi setup_cmd.rs (pesan Rust ditampilkan apa adanya).
+  // Pemulihan offline Client PC (hanya bila perangkat sudah ber-mode client_pc).
+  const isClientRecovery = runtimeConfig?.mode === "client_pc";
+  const [queue, setQueue] = useState(null);
+  const [queueLoading, setQueueLoading] = useState(isClientRecovery);
+  const [queueError, setQueueError] = useState("");
+  const [resetStep, setResetStep] = useState("idle"); // idle | confirm | resetting
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [resetError, setResetError] = useState("");
+
+  const activeMode = modes.find((item) => item.value === mode) || modes[0];
+  const connectedOk = Boolean(health) && !connectionError;
+  const connectedName = health?.store_name || "Server MikroKas";
+
+  const pendingCount = queue
+    ? Number(queue.pending_count || 0) + Number(queue.failed_count || 0)
+    : 0;
+  const queueKnown = !queueLoading && !queueError && queue !== null;
+  const resetting = resetStep === "resetting";
+
+  /**
+   * Muat jumlah transaksi offline (read-only) untuk panel pemulihan Client PC.
+   *
+   * @returns {Promise<void>}
+   */
+  const loadQueue = useCallback(async () => {
+    setQueueLoading(true);
+    setQueueError("");
+    try {
+      const status = await invoke("get_offline_queue_status");
+      setQueue(status || { pending_count: 0, failed_count: 0, items: [] });
+    } catch (err) {
+      setQueue(null);
+      setQueueError(String(err) || "Gagal membaca antrean offline.");
+    } finally {
+      setQueueLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isClientRecovery) loadQueue();
+  }, [isClientRecovery, loadQueue]);
+
+  /**
+   * Validasi formulir standalone/server, cermin `validate_admin_password`
+   * pada `src-tauri/src/commands/setup_cmd.rs`.
+   *
+   * @returns {string} Pesan error pertama, atau string kosong bila valid.
+   */
   const validateStoreForm = () => {
-    const nama = namaToko.trim();
-    if (!nama) return "Nama toko wajib diisi";
-    if (nama.length > 100) return "Nama toko maksimal 100 karakter";
     if (password.length < 6) return "Password admin minimal 6 karakter";
-    if (password.toLowerCase() === "admin") return "Password admin tidak boleh 'admin'";
+    if (password.toLowerCase() === "admin")
+      return "Password admin tidak boleh 'admin'";
     if (password !== confirmPassword) return "Konfirmasi password tidak sama";
     if (mode === "server") {
-      const p = Number(serverPort);
-      if (!Number.isInteger(p) || p < 1024 || p > 65535) return "Port server harus 1024–65535";
+      const port = Number(serverPort);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535)
+        return "Port server harus 1024–65535";
     }
     return "";
   };
 
-  const handleStep2Submit = () => {
-    if (mode === "client_pc") {
-      if (connectionOk) {
-        setErrorMsg("");
-        setStep(2);
-      } else {
-        setErrorMsg("Uji koneksi ke Server dahulu sebelum lanjut");
-      }
-      return;
-    }
-    const err = validateStoreForm();
-    if (err) return setErrorMsg(err);
-    setErrorMsg("");
-    setStep(2);
-  };
-
+  /**
+   * Uji koneksi non-saving ke Server Kasir (mode client_pc).
+   *
+   * @returns {Promise<void>}
+   */
   const handleTestConnection = async () => {
-    const ip = serverIp.trim();
-    const portNum = Number(clientPort);
-    if (!ip) return setErrorMsg("IP Address Server wajib diisi");
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return setErrorMsg("Port tidak valid (1–65535)");
-
-    setTesting(true);
     setErrorMsg("");
-    try {
-      const health = await invoke("test_and_save_server_connection", {
-        serverIp: ip,
-        port: portNum,
-        mode: "client_pc",
-      });
-      setConnectionOk(true);
-      setConnectedName(health?.store_name || "Server MikroKas");
-    } catch (err) {
-      setConnectionOk(false);
-      setErrorMsg(String(err) || "Server tidak terjangkau. Pastikan berada di jaringan Wi-Fi/LAN yang sama.");
-    } finally {
-      setTesting(false);
-    }
+    await testConnection();
   };
 
-  const handleFinish = async () => {
-    setSubmitting(true);
+  /**
+   * Kirim setup Phase 1 sekali jalan (`complete_initial_setup`).
+   *
+   * Untuk `server`, setelah commit sukses status LAN diperiksa; bila listener
+   * gagal menyala, kartu pemulihan bind ditampilkan alih-alih langsung ke
+   * Dashboard.
+   *
+   * @param {React.FormEvent<HTMLFormElement>} event
+   * @returns {Promise<void>}
+   */
+  const handleSubmit = async (event) => {
+    event.preventDefault();
     setErrorMsg("");
+
+    if (mode === "client_pc") {
+      if (!connectedOk) {
+        setErrorMsg("Uji koneksi ke Server Kasir dahulu sebelum melanjutkan.");
+        return;
+      }
+    } else {
+      const validation = validateStoreForm();
+      if (validation) {
+        setErrorMsg(validation);
+        return;
+      }
+    }
+
+    setSubmitting(true);
     try {
-      await invoke("complete_initial_setup", {
-        input: {
-          mode,
-          server_port: mode === "server" ? Number(serverPort) : null,
-          nama_toko: mode === "client_pc" ? null : namaToko.trim(),
-          admin_password: mode === "client_pc" ? null : password,
-        },
-      });
+      const input = { mode };
+      if (mode === "client_pc") {
+        input.server_ip = serverIp.trim();
+        input.server_port = Number(clientPort);
+      } else {
+        input.server_port = mode === "server" ? Number(serverPort) : null;
+        input.nama_toko = namaToko.trim() || null;
+        input.admin_password = password;
+      }
+
+      await invoke("complete_initial_setup", { input });
+
       if (mode === "server") {
-        // Server LAN dinyalakan backend setelah flag diset. Bila port bentrok,
-        // backend hanya mencatat error: tampilkan peringatan, bukan blokir.
-        const st = await invoke("get_lan_server_status").catch(() => null);
-        const ip = st?.primary_ip || st?.local_ips?.[0] || "";
-        setServerAddr(ip ? `${ip}:${st?.port || Number(serverPort)}` : `Port ${Number(serverPort)}`);
-        if (!st?.running) {
-          setErrorMsg(
-            "Setup tersimpan, tetapi Server LAN belum bisa menyala (port mungkin dipakai proses lain). Nyalakan dari Jaringan & Perangkat."
+        const status = await invoke("get_lan_server_status").catch(() => null);
+        const ip = status?.primary_ip || status?.local_ips?.[0] || "";
+        const port = status?.port || Number(serverPort);
+        setServerAddr(ip ? `${ip}:${port}` : `Port ${port}`);
+        if (!status?.running || status?.last_lan_error) {
+          setBindError(
+            status?.last_lan_error ||
+              "Server LAN belum berjalan. Port mungkin dipakai proses lain.",
           );
+          setRecoveryPort(String(serverPort));
+          setBindRecovery(true);
+        } else {
+          setFinished(true);
         }
-        setFinished(true);
       } else {
         onDone?.();
       }
     } catch (err) {
-      // Flag belum diset oleh backend saat gagal — pengguna bisa mencoba lagi.
+      // Flag belum diset backend saat gagal — pengguna dapat mencoba lagi.
       setErrorMsg(String(err) || "Setup gagal. Coba lagi.");
     } finally {
       setSubmitting(false);
     }
   };
 
-  const goBackTo = (target) => {
-    setErrorMsg("");
-    setStep(target);
+  /**
+   * Coba nyalakan Server LAN lagi dari kartu pemulihan bind.
+   *
+   * @returns {Promise<void>}
+   */
+  const handleRetryServer = async () => {
+    const port = Number(recoveryPort);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      setRetryError("Port server harus 1024–65535");
+      return;
+    }
+    setRetrying(true);
+    setRetryError("");
+    try {
+      await invoke("set_runtime_mode", { mode: "server", serverPort: port });
+      const status = await invoke("start_lan_server", { port });
+      if (status?.running && !status?.last_lan_error) {
+        const ip = status?.primary_ip || status?.local_ips?.[0] || "";
+        setServerAddr(ip ? `${ip}:${status?.port || port}` : `Port ${port}`);
+        setBindRecovery(false);
+        setFinished(true);
+      } else {
+        setBindError(
+          status?.last_lan_error ||
+            "Server LAN masih belum bisa menyala. Periksa port dan firewall.",
+        );
+      }
+    } catch (err) {
+      setRetryError(String(err) || "Gagal menyalakan Server LAN.");
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  /**
+   * Selesaikan wizard lalu buka halaman Jaringan & Perangkat.
+   *
+   * @returns {void}
+   */
+  const handleOpenNetwork = () => {
+    if (typeof onComplete === "function") {
+      onComplete("/jaringan");
+      return;
+    }
+    onDone?.();
+    navigate("/jaringan");
+  };
+
+  /**
+   * Mulai alur reset konfigurasi perangkat Client PC.
+   *
+   * @returns {void}
+   */
+  const startReset = () => {
+    if (!queueKnown) return;
+    setResetError("");
+    setAcknowledged(false);
+    setResetStep("confirm");
+  };
+
+  /**
+   * Konfirmasi reset konfigurasi perangkat Client PC.
+   *
+   * `forceDiscardPending` hanya `true` bila pengguna sudah mencentang
+   * pernyataan saat ada transaksi offline belum tersinkron.
+   *
+   * @returns {Promise<void>}
+   */
+  const confirmReset = async () => {
+    if (pendingCount > 0 && !acknowledged) return;
+    setResetError("");
+    setResetStep("resetting");
+    try {
+      await invoke("reset_client_pc_device_config", {
+        forceDiscardPending: pendingCount > 0,
+      });
+      window.dispatchEvent(new Event("runtime-config-changed"));
+      onDone?.();
+    } catch (err) {
+      setResetError(String(err) || "Reset konfigurasi perangkat gagal.");
+      setResetStep("confirm");
+    }
   };
 
   return (
@@ -142,233 +306,587 @@ export default function SetupWizard({ runtimeConfig, onDone }) {
         <div className="lan-card__header">
           <div>
             <p className="sales-page__eyebrow">PENGATURAN AWAL</p>
-            <h1 className="text-headline-md" style={{ margin: 0 }}>Selamat Datang di MikroKas</h1>
-            <p className="text-body-sm" style={{ color: "var(--color-text-secondary)", marginTop: 4 }}>
-              Langkah {step + 1} dari 3 — {STEP_TITLES[step]}
+            <h1 className="text-headline-md" style={{ margin: 0 }}>
+              Selamat Datang di MikroKas
+            </h1>
+            <p
+              className="text-body-sm"
+              style={{ color: "var(--color-text-secondary)", marginTop: 4 }}
+            >
+              Lengkapi data singkat berikut, lalu mulai pakai.
             </p>
-          </div>
-          <div className="setup-wizard-progress" aria-hidden="true">
-            {[0, 1, 2].map((i) => (
-              <span
-                key={i}
-                className={`setup-wizard-progress-dot${i === step ? " is-active" : i < step ? " is-done" : ""}`}
-              />
-            ))}
           </div>
         </div>
 
         {errorMsg && (
-          <div className="lan-alert lan-alert--error" role="alert">
+          <div role="alert" style={ALERT_STYLE}>
             {errorMsg}
           </div>
         )}
 
-        {step === 0 && (
-          <div className="setup-wizard-form" role="radiogroup" aria-label="Peran perangkat">
-            <div className="lan-mode-grid">
-              {ROLES.map((r) => (
+        {/* Pemilih peran kolaps: default ringkas untuk pemilik satu PC. */}
+        <section aria-labelledby="setup-mode-title">
+          <div
+            style={{
+              display: "flex",
+              gap: 12,
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              padding: "12px 14px",
+              background: "var(--color-surface-container)",
+              border: "1px solid var(--color-surface-border)",
+              borderRadius: 12,
+            }}
+          >
+            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+              <span
+                className="material-symbols-outlined"
+                aria-hidden="true"
+                style={{ color: "var(--color-primary-container)" }}
+              >
+                {activeMode?.icon || "computer"}
+              </span>
+              <div>
+                <p
+                  id="setup-mode-title"
+                  style={{ margin: 0, fontWeight: 700 }}
+                >
+                  {activeMode?.label || "Standalone"}
+                </p>
+                <p
+                  className="text-body-sm"
+                  style={{
+                    margin: 0,
+                    color: "var(--color-on-surface-variant)",
+                  }}
+                >
+                  {activeMode?.shortDesc || ""}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setModePickerOpen((open) => !open)}
+              aria-expanded={modePickerOpen}
+              aria-controls="setup-mode-panel"
+              style={{ minHeight: 44 }}
+            >
+              <span className="material-symbols-outlined">swap_horiz</span>
+              {modePickerOpen ? "Tutup Pilihan Peran" : "Ubah Peran Perangkat"}
+            </button>
+          </div>
+
+          <div
+            id="setup-mode-panel"
+            hidden={!modePickerOpen}
+            style={{ marginTop: 10 }}
+          >
+            <div
+              className="lan-mode-grid"
+              role="radiogroup"
+              aria-label="Peran perangkat"
+            >
+              {modes.map((item) => (
                 <button
-                  key={r.id}
+                  key={item.value}
                   type="button"
                   role="radio"
-                  aria-checked={mode === r.id}
-                  className={`lan-mode-option${mode === r.id ? " is-selected" : ""}`}
-                  onClick={() => setMode(r.id)}
+                  aria-checked={mode === item.value}
+                  className={`lan-mode-option${
+                    mode === item.value ? " is-selected" : ""
+                  }`}
+                  onClick={() => {
+                    setMode(item.value);
+                    setModePickerOpen(false);
+                    setErrorMsg("");
+                  }}
                 >
-                  <span className="material-symbols-outlined">{r.icon}</span>
-                  <strong>{r.label}</strong>
-                  <span>{r.desc}</span>
+                  <span className="material-symbols-outlined">{item.icon}</span>
+                  <strong>{item.label}</strong>
+                  <span>{item.shortDesc}</span>
                 </button>
               ))}
             </div>
-            <div className="setup-wizard-actions">
-              <span />
-              <button type="button" className="btn-primary" onClick={() => goBackTo(1)}>
-                Lanjut
-                <span className="material-symbols-outlined">arrow_forward</span>
-              </button>
-            </div>
           </div>
-        )}
+        </section>
 
-        {step === 1 && mode !== "client_pc" && (
-          <form
-            className="setup-wizard-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleStep2Submit();
-            }}
-          >
-            <label className="input-label">
-              Nama Toko
-              <input
-                className="input-field"
-                value={namaToko}
-                onChange={(e) => setNamaToko(e.target.value)}
-                maxLength={100}
-                placeholder="Contoh: Toko Berkah Jaya"
-                autoFocus
-                required
-              />
-            </label>
-            <label className="input-label">
-              Password Admin
-              <input
-                className="input-field"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="new-password"
-                placeholder="Minimal 6 karakter"
-                required
-              />
-            </label>
-            <label className="input-label">
-              Konfirmasi Password
-              <input
-                className="input-field"
-                type="password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                autoComplete="new-password"
-                placeholder="Ulangi password admin"
-                required
-              />
-            </label>
-            {mode === "server" && (
-              <label className="input-label" style={{ maxWidth: 160 }}>
-                Port Server
-                <input
-                  className="input-field"
-                  type="number"
-                  value={serverPort}
-                  onChange={(e) => setServerPort(e.target.value)}
-                  min={1024}
-                  max={65535}
-                  required
-                />
-              </label>
+        {!finished && !bindRecovery && (
+          <form className="setup-wizard-form" onSubmit={handleSubmit}>
+            {mode === "client_pc" ? (
+              <>
+                <label className="input-label" htmlFor="setup-server-ip">
+                  Alamat IP Server Kasir
+                  <input
+                    id="setup-server-ip"
+                    className="input-field"
+                    value={serverIp}
+                    onChange={(event) => {
+                      setServerIp(event.target.value);
+                      clearStatus();
+                    }}
+                    placeholder="Contoh: 192.168.1.50"
+                    autoComplete="off"
+                    inputMode="numeric"
+                  />
+                </label>
+                <label
+                  className="input-label"
+                  htmlFor="setup-server-port"
+                  style={{ maxWidth: 180 }}
+                >
+                  Port
+                  <input
+                    id="setup-server-port"
+                    className="input-field"
+                    type="number"
+                    value={clientPort}
+                    onChange={(event) => {
+                      setClientPort(event.target.value);
+                      clearStatus();
+                    }}
+                    min={1024}
+                    max={65535}
+                  />
+                </label>
+
+                {connectedOk && (
+                  <p
+                    role="status"
+                    className="text-body-sm"
+                    style={{
+                      margin: 0,
+                      padding: "8px 10px",
+                      borderRadius: 10,
+                      background: "var(--color-primary-fixed)",
+                      color: "var(--color-text-primary)",
+                      border: "1px solid var(--color-primary-fixed-dim)",
+                    }}
+                  >
+                    Terhubung ke <strong>{connectedName}</strong>.
+                  </p>
+                )}
+                {connectionError && (
+                  <div role="alert" style={ALERT_STYLE}>
+                    <strong style={{ display: "block", marginBottom: 2 }}>
+                      {connectionError.title}
+                    </strong>
+                    <span>{connectionError.summary}</span>
+                    {Array.isArray(connectionError.steps) &&
+                      connectionError.steps.length > 0 && (
+                        <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
+                          {connectionError.steps.map((step, index) => (
+                            <li key={index}>{step}</li>
+                          ))}
+                        </ul>
+                      )}
+                  </div>
+                )}
+
+                <div className="setup-wizard-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleTestConnection}
+                    disabled={testing || submitting}
+                    style={{
+                      minHeight: 44,
+                      ...(testing || submitting ? DISABLED_STYLE : {}),
+                    }}
+                  >
+                    <span className="material-symbols-outlined">
+                      wifi_tethering
+                    </span>
+                    {testing ? "Menguji Koneksi…" : "Uji Koneksi"}
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn-primary"
+                    disabled={testing || submitting}
+                    style={{
+                      minHeight: 44,
+                      ...(testing || submitting ? DISABLED_STYLE : {}),
+                    }}
+                  >
+                    {submitting ? "Menyimpan…" : "Mulai Pakai"}
+                  </button>
+                </div>
+                {!connectedOk && (
+                  <p
+                    className="text-body-sm"
+                    style={{
+                      margin: 0,
+                      color: "var(--color-on-surface-variant)",
+                    }}
+                  >
+                    Uji koneksi dulu agar tombol Mulai Pakai dapat dipakai.
+                  </p>
+                )}
+
+                <InfoNote>
+                  Alamat IP dan Port tertera di layar PC Server Kasir (mode
+                  Server LAN). Identitas toko dan akun login diambil otomatis
+                  dari Server.
+                </InfoNote>
+
+                {isClientRecovery && (
+                  <section
+                    aria-labelledby="client-recovery-title"
+                    style={{
+                      borderTop: "1px solid var(--color-surface-border)",
+                      paddingTop: 14,
+                      display: "grid",
+                      gap: 10,
+                    }}
+                  >
+                    <h2
+                      id="client-recovery-title"
+                      style={{
+                        margin: 0,
+                        fontSize: 14,
+                        fontWeight: 700,
+                        color: "var(--color-text-primary)",
+                      }}
+                    >
+                      Server tidak terjangkau
+                    </h2>
+                    <p
+                      className="text-body-sm"
+                      style={{
+                        margin: 0,
+                        color: "var(--color-on-surface-variant)",
+                      }}
+                    >
+                      Periksa Alamat IP Server Kasir dan Port. Transaksi offline
+                      tetap aman sampai Anda mereset perangkat.
+                    </p>
+                    <div className="lan-kv-row">
+                      <span>Transaksi offline belum tersinkron</span>
+                      <strong>{queueLoading ? "Memuat…" : pendingCount}</strong>
+                    </div>
+                    {queueError && (
+                      <p role="alert" className="text-body-sm" style={ALERT_STYLE}>
+                        {queueError}
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={loadQueue}
+                      disabled={queueLoading || submitting || resetting}
+                      style={{
+                        minHeight: 44,
+                        justifySelf: "start",
+                        ...(queueLoading || submitting || resetting
+                          ? DISABLED_STYLE
+                          : {}),
+                      }}
+                    >
+                      <span className="material-symbols-outlined">refresh</span>
+                      Muat Ulang Antrean
+                    </button>
+
+                    {resetError && (
+                      <div role="alert" style={ALERT_STYLE}>
+                        {resetError}
+                      </div>
+                    )}
+
+                    {resetStep === "idle" && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={startReset}
+                        disabled={!queueKnown || submitting}
+                        style={{
+                          minHeight: 44,
+                          justifySelf: "start",
+                          ...(!queueKnown || submitting ? DISABLED_STYLE : {}),
+                        }}
+                      >
+                        <span className="material-symbols-outlined">
+                          restart_alt
+                        </span>
+                        Reset Konfigurasi Perangkat
+                      </button>
+                    )}
+
+                    {resetStep !== "idle" && (
+                      <div style={{ display: "grid", gap: 10 }}>
+                        {pendingCount > 0 ? (
+                          <div role="alert" style={ALERT_STYLE}>
+                            <strong>
+                              Peringatan: {pendingCount} transaksi offline yang
+                              belum tersinkron akan dihapus permanen.
+                            </strong>
+                            <label
+                              style={{
+                                display: "flex",
+                                gap: 8,
+                                alignItems: "flex-start",
+                                marginTop: 8,
+                                minHeight: 44,
+                                cursor: resetting ? "not-allowed" : "pointer",
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={acknowledged}
+                                onChange={(event) =>
+                                  setAcknowledged(event.target.checked)
+                                }
+                                disabled={resetting}
+                                style={{
+                                  marginTop: 3,
+                                  width: 18,
+                                  height: 18,
+                                }}
+                              />
+                              <span>
+                                Saya mengerti {pendingCount} transaksi offline
+                                yang belum tersinkron akan dihapus permanen.
+                              </span>
+                            </label>
+                          </div>
+                        ) : (
+                          <p className="text-body-sm" style={{ margin: 0 }}>
+                            Tidak ada transaksi offline yang menunggu. Lanjutkan
+                            reset konfigurasi perangkat?
+                          </p>
+                        )}
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => {
+                              setResetStep("idle");
+                              setAcknowledged(false);
+                            }}
+                            disabled={resetting}
+                            style={{
+                              minHeight: 44,
+                              ...(resetting ? DISABLED_STYLE : {}),
+                            }}
+                          >
+                            Batal
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            onClick={confirmReset}
+                            disabled={
+                              resetting || (pendingCount > 0 && !acknowledged)
+                            }
+                            style={{
+                              minHeight: 44,
+                              ...(resetting ||
+                              (pendingCount > 0 && !acknowledged)
+                                ? DISABLED_STYLE
+                                : {}),
+                            }}
+                          >
+                            <span className="material-symbols-outlined">
+                              delete_forever
+                            </span>
+                            {resetting ? "Mereset…" : "Ya, Reset Perangkat"}
+                          </button>
+                        </div>
+                        {pendingCount > 0 && !acknowledged && (
+                          <p
+                            className="text-body-sm"
+                            style={{
+                              margin: 0,
+                              color: "var(--color-on-surface-variant)",
+                            }}
+                          >
+                            Centang pernyataan di atas untuk mengaktifkan tombol
+                            reset.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
+            ) : (
+              <>
+                <label className="input-label" htmlFor="setup-nama-toko">
+                  Nama Toko (opsional)
+                  <input
+                    id="setup-nama-toko"
+                    className="input-field"
+                    value={namaToko}
+                    onChange={(event) => setNamaToko(event.target.value)}
+                    maxLength={100}
+                    placeholder="Toko Saya"
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="input-label" htmlFor="setup-password">
+                  Password Admin
+                  <input
+                    id="setup-password"
+                    className="input-field"
+                    type="password"
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    autoComplete="new-password"
+                    placeholder="Minimal 6 karakter"
+                  />
+                </label>
+                <label
+                  className="input-label"
+                  htmlFor="setup-confirm-password"
+                >
+                  Konfirmasi Password
+                  <input
+                    id="setup-confirm-password"
+                    className="input-field"
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(event) => setConfirmPassword(event.target.value)}
+                    autoComplete="new-password"
+                    placeholder="Ulangi password admin"
+                  />
+                </label>
+                {mode === "server" && (
+                  <label
+                    className="input-label"
+                    htmlFor="setup-local-port"
+                    style={{ maxWidth: 180 }}
+                  >
+                    Port Server
+                    <input
+                      id="setup-local-port"
+                      className="input-field"
+                      type="number"
+                      value={serverPort}
+                      onChange={(event) => setServerPort(event.target.value)}
+                      min={1024}
+                      max={65535}
+                    />
+                  </label>
+                )}
+                <InfoNote>
+                  Username admin tetap <strong>admin</strong>; password baru
+                  dipakai untuk login pertama. Nama toko kosong otomatis menjadi{" "}
+                  <strong>Toko Saya</strong>.
+                </InfoNote>
+                <div className="setup-wizard-actions">
+                  <span />
+                  <button
+                    type="submit"
+                    className="btn-primary"
+                    disabled={submitting}
+                    style={{
+                      minHeight: 44,
+                      ...(submitting ? DISABLED_STYLE : {}),
+                    }}
+                  >
+                    {submitting ? "Menyimpan…" : "Mulai Pakai"}
+                  </button>
+                </div>
+              </>
             )}
-            <InfoNote>
-              Username admin tetap <strong>admin</strong>; password baru dipakai untuk login pertama.
-            </InfoNote>
-            <div className="setup-wizard-actions">
-              <button type="button" className="btn-secondary" onClick={() => goBackTo(0)}>Kembali</button>
-              <button type="submit" className="btn-primary">Lanjut</button>
-            </div>
           </form>
         )}
 
-        {step === 1 && mode === "client_pc" && (
-          <form
-            className="setup-wizard-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleStep2Submit();
-            }}
+        {/* Kartu pemulihan bind Server LAN setelah setup tersimpan. */}
+        {bindRecovery && (
+          <section
+            aria-labelledby="bind-recovery-title"
+            style={{ display: "grid", gap: 12 }}
           >
-            <label className="input-label">
-              IP Address Server
-              <input
-                className="input-field"
-                value={serverIp}
-                onChange={(e) => {
-                  setServerIp(e.target.value);
-                  setConnectionOk(false);
-                }}
-                placeholder="Contoh: 192.168.1.50"
-                autoFocus
-                required
-              />
-            </label>
-            <label className="input-label" style={{ maxWidth: 160 }}>
+            <div role="alert" style={ALERT_STYLE}>
+              <strong
+                id="bind-recovery-title"
+                style={{ display: "block", marginBottom: 2 }}
+              >
+                Server LAN belum menyala
+              </strong>
+              <span>{bindError}</span>
+            </div>
+            <label
+              className="input-label"
+              htmlFor="bind-recovery-port"
+              style={{ maxWidth: 180 }}
+            >
               Port
               <input
+                id="bind-recovery-port"
                 className="input-field"
                 type="number"
-                value={clientPort}
-                onChange={(e) => {
-                  setClientPort(e.target.value);
-                  setConnectionOk(false);
-                }}
-                min={1}
+                value={recoveryPort}
+                onChange={(event) => setRecoveryPort(event.target.value)}
+                min={1024}
                 max={65535}
-                required
               />
             </label>
-            {connectionOk && (
-              <p className="text-body-sm" role="status" style={{ color: "var(--color-success, #047857)", margin: 0 }}>
-                Terhubung ke {connectedName}. Koneksi tersimpan.
-              </p>
+            {retryError && (
+              <div role="alert" style={ALERT_STYLE}>
+                {retryError}
+              </div>
             )}
-            <InfoNote>
-              Alamat IP dan Port tertera di layar MikroKas Server (mode Server LAN). Identitas toko & akun login
-              diambil otomatis dari Server.
-            </InfoNote>
             <div className="setup-wizard-actions">
-              <button type="button" className="btn-secondary" onClick={() => goBackTo(0)}>Kembali</button>
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={handleTestConnection}
-                disabled={testing}
+                onClick={handleOpenNetwork}
+                disabled={retrying}
+                style={{
+                  minHeight: 44,
+                  ...(retrying ? DISABLED_STYLE : {}),
+                }}
               >
-                <span className="material-symbols-outlined">wifi_tethering</span>
-                {testing ? "Menguji Koneksi..." : "Uji Koneksi"}
+                <span className="material-symbols-outlined">settings_ethernet</span>
+                Buka Jaringan &amp; Perangkat
               </button>
-              <button type="submit" className="btn-primary">Lanjut</button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleRetryServer}
+                disabled={retrying}
+                style={{
+                  minHeight: 44,
+                  ...(retrying ? DISABLED_STYLE : {}),
+                }}
+              >
+                <span className="material-symbols-outlined">power_settings_new</span>
+                {retrying ? "Menyalakan…" : "Coba Nyalakan Lagi"}
+              </button>
             </div>
-          </form>
+          </section>
         )}
 
-        {step === 2 && !finished && (
+        {/* Layar selesai untuk mode server yang berhasil menyala. */}
+        {finished && !bindRecovery && (
           <div className="setup-wizard-form">
-            <div className="setup-wizard-summary">
-              <div className="lan-kv-row"><span>Peran Perangkat</span><strong>{modeLabel}</strong></div>
-              {mode === "client_pc" ? (
-                <div className="lan-kv-row">
-                  <span>Server</span>
-                  <strong>{serverIp.trim()}:{Number(clientPort)}</strong>
-                </div>
-              ) : (
-                <div className="lan-kv-row"><span>Nama Toko</span><strong>{namaToko.trim()}</strong></div>
-              )}
-              {mode === "server" && (
-                <div className="lan-kv-row"><span>Port Server</span><strong>{Number(serverPort)}</strong></div>
-              )}
-            </div>
-            <InfoNote>
-              Tekan Mulai Pakai untuk menyimpan pengaturan. {mode === "server" && "Server LAN akan dinyalakan otomatis."}
-            </InfoNote>
-            <div className="setup-wizard-actions">
-              <button type="button" className="btn-secondary" onClick={() => goBackTo(1)} disabled={submitting}>
-                Kembali
-              </button>
-              <button type="button" className="btn-primary" onClick={handleFinish} disabled={submitting}>
-                {submitting ? "Menyimpan..." : errorMsg ? "Coba Lagi" : "Mulai Pakai"}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {step === 2 && finished && (
-          <div className="setup-wizard-form">
-            <p className="text-body-md" role="status" style={{ margin: 0, color: "var(--color-success, #047857)" }}>
+            <p
+              className="text-body-md"
+              role="status"
+              style={{ margin: 0, color: "var(--color-text-primary)" }}
+            >
               Setup awal selesai.
             </p>
-            {mode === "server" && (
-              <div className="setup-wizard-summary">
-                <div className="lan-kv-row"><span>Alamat Server</span><strong>{serverAddr}</strong></div>
+            <div className="setup-wizard-summary">
+              <div className="lan-kv-row">
+                <span>Alamat Server</span>
+                <strong>{serverAddr || `Port ${Number(serverPort)}`}</strong>
               </div>
-            )}
+            </div>
             <InfoNote>
-              {mode === "server"
-                ? "Login dengan username admin dan password baru, lalu buka Jaringan & Perangkat untuk membuat QR Pairing bagi HP."
-                : "Login menggunakan username admin dan password yang baru dibuat."}
+              Login dengan username admin dan password baru, lalu buka Jaringan
+              &amp; Perangkat untuk membuat QR Pairing bagi HP.
             </InfoNote>
             <div className="setup-wizard-actions">
               <span />
-              <button type="button" className="btn-primary" onClick={() => onDone?.()}>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => onDone?.()}
+                style={{ minHeight: 44 }}
+              >
                 Login sebagai Admin
                 <span className="material-symbols-outlined">arrow_forward</span>
               </button>

@@ -1,6 +1,40 @@
-import { useState } from "react";
+// ============================================================
+// ServerConfigModal.jsx — Modal konfigurasi Server Kasir (Client PC).
+//
+// Slice 3:
+// - Uji koneksi memakai `probe_server_health` (NON-saving, nol tulis DB).
+// - Panel pemulihan offline "Server tidak terjangkau": menampilkan jumlah
+//   transaksi offline (PENDING_SYNC + SYNCING + FAILED) read-only.
+// - "Reset Konfigurasi Perangkat" ter-guard memanggil
+//   `reset_client_pc_device_config`; antrean belum tersinkron hanya dihapus
+//   setelah pengguna mencentang pernyataan eksplisit.
+// ============================================================
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "../../utils/ipc";
 import { useToast } from "../../hooks/useToast";
+import { useServerConnection } from "../../hooks/useServerConnection";
+
+/** Elemen yang dapat menerima fokus untuk focus trap modal. */
+const FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "[href]",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+/** Gaya bersama untuk alert error/warning (kontras AA, token global.css). */
+const ALERT_STYLE = {
+  background: "var(--color-error-container)",
+  color: "var(--color-text-primary)",
+  border: "1px solid var(--color-error)",
+  borderRadius: 10,
+  padding: "10px 12px",
+};
+
+/** Gaya tombol nonaktif yang tetap terlihat jelas. */
+const DISABLED_STYLE = { opacity: 0.45, cursor: "not-allowed" };
 
 export default function ServerConfigModal({
   initialIp = "",
@@ -11,116 +45,588 @@ export default function ServerConfigModal({
   onClose,
   onConnected,
   onResetStandalone,
+  // Alias opsional agar pemanggil baru dapat memakai nama yang lebih jelas.
+  onSaved,
+  onReset,
 }) {
   const { addToast } = useToast();
-  const [serverIp, setServerIp] = useState(initialIp || "");
-  const [port, setPort] = useState(String(initialPort || 8080));
-  const [testing, setTesting] = useState(false);
-  const [errorMsg, setErrorMsg] = useState("");
+  const {
+    serverIp,
+    setServerIp,
+    serverPort,
+    setServerPort,
+    testing,
+    health,
+    error,
+    testConnection,
+    clearStatus,
+  } = useServerConnection({ initialIp, initialPort });
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
-    const ip = serverIp.trim();
-    const portNum = Number(port);
-    if (!ip) return setErrorMsg("IP Address Server wajib diisi");
-    if (!portNum || portNum < 1 || portNum > 65535) return setErrorMsg("Port tidak valid (1–65535)");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
 
-    setTesting(true);
-    setErrorMsg("");
+  // Status antrean offline (read-only).
+  const [queue, setQueue] = useState(null);
+  const [queueLoading, setQueueLoading] = useState(true);
+  const [queueError, setQueueError] = useState("");
+
+  // Alur reset konfigurasi perangkat.
+  const [resetStep, setResetStep] = useState("idle"); // idle | confirm | resetting
+  const [acknowledged, setAcknowledged] = useState(false);
+  const [resetError, setResetError] = useState("");
+
+  const modalRef = useRef(null);
+  const firstFieldRef = useRef(null);
+  const lastFocusedRef = useRef(null);
+
+  const resetting = resetStep === "resetting";
+  const busy = testing || saving || resetting;
+
+  const pendingCount = queue
+    ? Number(queue.pending_count || 0) + Number(queue.failed_count || 0)
+    : 0;
+  // Reset hanya boleh dimulai setelah jumlah antrean diketahui pasti.
+  const queueKnown = !queueLoading && !queueError && queue !== null;
+
+  /**
+   * Muat status antrean offline (read-only) dari Rust.
+   *
+   * Side effects: memperbarui `queue`, `queueLoading`, dan `queueError`.
+   *
+   * @returns {Promise<void>}
+   */
+  const loadQueue = useCallback(async () => {
+    setQueueLoading(true);
+    setQueueError("");
     try {
-      const health = await invoke("test_and_save_server_connection", {
-        serverIp: ip,
-        port: portNum,
+      const status = await invoke("get_offline_queue_status");
+      setQueue(status || { pending_count: 0, failed_count: 0, items: [] });
+    } catch (err) {
+      setQueue(null);
+      setQueueError(String(err) || "Gagal membaca antrean offline.");
+    } finally {
+      setQueueLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadQueue();
+  }, [loadQueue]);
+
+  // Simpan fokus terakhir, pindahkan fokus ke field pertama, pulihkan saat unmount.
+  useEffect(() => {
+    lastFocusedRef.current = document.activeElement;
+    const timer = window.setTimeout(() => {
+      firstFieldRef.current?.focus();
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      const previous = lastFocusedRef.current;
+      if (previous instanceof HTMLElement && typeof previous.focus === "function") {
+        previous.focus();
+      }
+    };
+  }, []);
+
+  /**
+   * Tutup modal dengan menghormati status `busy`.
+   *
+   * @returns {void}
+   */
+  const requestClose = () => {
+    if (!allowClose || busy) return;
+    onClose?.();
+  };
+
+  /**
+   * Tangani Escape (tutup) dan Tab (focus trap) di dalam modal.
+   *
+   * @param {React.KeyboardEvent<HTMLDivElement>} event
+   * @returns {void}
+   */
+  const handleKeyDown = (event) => {
+    if (event.key === "Escape") {
+      if (!allowClose || busy) return;
+      event.stopPropagation();
+      requestClose();
+      return;
+    }
+    if (event.key !== "Tab") return;
+
+    const root = modalRef.current;
+    if (!root) return;
+    const nodes = Array.from(root.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+      (node) => node.getClientRects().length > 0,
+    );
+    if (nodes.length === 0) return;
+
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  /**
+   * Uji koneksi non-saving ke Server Kasir.
+   *
+   * Side effects: memperbarui status hook `useServerConnection`; tidak menulis DB.
+   *
+   * @returns {Promise<void>}
+   */
+  const handleTest = async () => {
+    setSaveError("");
+    await testConnection();
+  };
+
+  /**
+   * Simpan alamat Server Kasir setelah probe sukses.
+   *
+   * Alur: `probe_server_health` (non-saving) lalu `test_and_save_server_connection`
+   * yang menulis `server_ip`, `server_port`, `mode`, dan `paired_server_name` hanya
+   * setelah koneksi benar-benar berhasil. `set_runtime_mode` tidak dipakai karena
+   * command itu tidak menulis `server_ip` (hanya mode/port).
+   *
+   * @returns {Promise<void>}
+   */
+  const handleSave = async () => {
+    setSaveError("");
+    const result = await testConnection();
+    if (!result.ok) return;
+
+    setSaving(true);
+    try {
+      await invoke("test_and_save_server_connection", {
+        serverIp: result.serverIp,
+        port: result.port,
         mode: targetMode,
       });
-      addToast(`Terhubung ke ${health.store_name || "Server MikroKas"}`, "success");
       window.dispatchEvent(new Event("runtime-config-changed"));
-      onConnected?.(health);
+      const name = result.health?.store_name || "Server MikroKas";
+      addToast(`Terhubung ke ${name}`, "success");
+      onSaved?.(result.health);
+      onConnected?.(result.health);
     } catch (err) {
-      setErrorMsg(String(err) || "Server tidak terjangkau. Pastikan berada di jaringan Wi-Fi/LAN yang sama.");
+      setSaveError(String(err) || "Gagal menyimpan alamat Server Kasir.");
     } finally {
-      setTesting(false);
+      setSaving(false);
     }
   };
 
-  const handleStandalone = async () => {
-    setTesting(true);
+  /**
+   * Mulai alur reset konfigurasi perangkat dengan konfirmasi inline.
+   *
+   * @returns {void}
+   */
+  const startReset = () => {
+    if (!queueKnown) return;
+    setResetError("");
+    setAcknowledged(false);
+    setResetStep("confirm");
+  };
+
+  /**
+   * Konfirmasi reset konfigurasi perangkat Client PC.
+   *
+   * `forceDiscardPending` hanya `true` bila pengguna sudah mencentang pernyataan
+   * saat ada transaksi offline belum tersinkron.
+   *
+   * @returns {Promise<void>}
+   */
+  const confirmReset = async () => {
+    if (pendingCount > 0 && !acknowledged) return;
+    setResetError("");
+    setResetStep("resetting");
     try {
-      await invoke("set_runtime_mode", { mode: "standalone", serverPort: null });
+      await invoke("reset_client_pc_device_config", {
+        forceDiscardPending: pendingCount > 0,
+      });
       window.dispatchEvent(new Event("runtime-config-changed"));
-      addToast("Kembali ke mode Standalone lokal", "info");
+      addToast("Konfigurasi perangkat berhasil direset", "success");
+      onReset?.();
       onResetStandalone?.();
     } catch (err) {
-      setErrorMsg(String(err));
-    } finally {
-      setTesting(false);
+      setResetError(String(err) || "Reset konfigurasi perangkat gagal.");
+      setResetStep("confirm");
     }
   };
 
+  const title = isUpdateMode ? "Perbarui Alamat Server" : "Konfigurasi Server LAN";
+
   return (
-    <div className="modal-overlay" onClick={allowClose ? onClose : undefined}>
-      <div className="modal-content lan-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+    <div
+      className="modal-overlay"
+      onClick={allowClose && !busy ? requestClose : undefined}
+      onKeyDown={handleKeyDown}
+    >
+      <div
+        ref={modalRef}
+        className="modal-content lan-modal"
+        onClick={(event) => event.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="server-config-title"
+      >
         <div className="sales-modal__header">
           <div>
-            <h2 className="text-headline-sm">
-              {isUpdateMode ? "Perbarui IP Server" : "Konfigurasi Server LAN"}
+            <h2 id="server-config-title" className="text-headline-sm">
+              {title}
             </h2>
-            <p className="text-body-sm" style={{ color: "var(--color-text-secondary)", marginTop: 2 }}>
+            <p
+              className="text-body-sm"
+              style={{ color: "var(--color-text-secondary)", marginTop: 2 }}
+            >
               {isUpdateMode
-                ? "Masukkan alamat IP baru MikroKas Server jika IP router/server berubah."
-                : "Masukkan alamat IP dan Port yang tertera di layar MikroKas Server."}
+                ? "Masukkan alamat IP baru Server Kasir bila alamat router atau server berubah."
+                : "Masukkan Alamat IP Server Kasir dan Port yang tertera di layar PC Server Kasir."}
             </p>
           </div>
           {allowClose && (
-            <button type="button" className="btn-secondary" onClick={onClose} aria-label="Tutup">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={requestClose}
+              aria-label="Tutup"
+              disabled={busy}
+              style={{ minHeight: 44, ...(busy ? DISABLED_STYLE : {}) }}
+            >
               <span className="material-symbols-outlined">close</span>
             </button>
           )}
         </div>
 
-        <form onSubmit={handleSubmit} className="lan-modal-form">
-          {errorMsg && (
-            <div className="lan-alert lan-alert--error" role="alert">
-              {errorMsg}
+        <div
+          style={{
+            overflowY: "auto",
+            maxHeight: "calc(90vh - 120px)",
+            paddingRight: 6,
+            display: "grid",
+            gap: 14,
+          }}
+        >
+          {/* Panel pemulihan offline */}
+          <section
+            aria-labelledby="offline-panel-title"
+            style={{
+              background: "var(--color-surface-container)",
+              border: "1px solid var(--color-surface-border)",
+              borderRadius: 12,
+              padding: "12px 14px",
+            }}
+          >
+            <h3
+              id="offline-panel-title"
+              style={{
+                margin: 0,
+                fontSize: 14,
+                fontWeight: 700,
+                color: "var(--color-text-primary)",
+              }}
+            >
+              Server tidak terjangkau
+            </h3>
+            <p
+              className="text-body-sm"
+              style={{
+                margin: "4px 0 0",
+                color: "var(--color-on-surface-variant)",
+              }}
+            >
+              Periksa Alamat IP Server Kasir dan Port. Transaksi offline tetap
+              aman sampai Anda mereset perangkat.
+            </p>
+            <div className="lan-kv-row" style={{ marginTop: 8 }}>
+              <span>Transaksi offline belum tersinkron</span>
+              <strong>{queueLoading ? "Memuat…" : pendingCount}</strong>
+            </div>
+            {queueError && (
+              <p
+                role="alert"
+                className="text-body-sm"
+                style={{ ...ALERT_STYLE, margin: "8px 0 0" }}
+              >
+                {queueError}
+              </p>
+            )}
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={loadQueue}
+              disabled={queueLoading || busy}
+              style={{
+                minHeight: 44,
+                marginTop: 8,
+                ...(queueLoading || busy ? DISABLED_STYLE : {}),
+              }}
+            >
+              <span className="material-symbols-outlined">refresh</span>
+              Muat Ulang Antrean
+            </button>
+          </section>
+
+          {error && (
+            <div role="alert" style={ALERT_STYLE}>
+              <strong style={{ display: "block", marginBottom: 2 }}>
+                {error.title}
+              </strong>
+              <span>{error.summary}</span>
+              {Array.isArray(error.steps) && error.steps.length > 0 && (
+                <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
+                  {error.steps.map((step, index) => (
+                    <li key={index}>{step}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {saveError && (
+            <div role="alert" style={ALERT_STYLE}>
+              {saveError}
             </div>
           )}
 
           <div className="responsive-form-grid">
-            <label className="input-label">
-              IP Address Server
+            <label className="input-label" htmlFor="server-config-ip">
+              Alamat IP Server Kasir
               <input
+                id="server-config-ip"
+                ref={firstFieldRef}
                 className="input-field"
                 value={serverIp}
-                onChange={(e) => setServerIp(e.target.value)}
+                onChange={(event) => {
+                  setServerIp(event.target.value);
+                  clearStatus();
+                }}
                 placeholder="Contoh: 192.168.1.50"
-                autoFocus
-                required
+                autoComplete="off"
+                inputMode="numeric"
               />
             </label>
-            <label className="input-label">
+            <label className="input-label" htmlFor="server-config-port">
               Port
               <input
+                id="server-config-port"
                 className="input-field"
                 type="number"
-                value={port}
-                onChange={(e) => setPort(e.target.value)}
-                min={1}
+                value={serverPort}
+                onChange={(event) => {
+                  setServerPort(event.target.value);
+                  clearStatus();
+                }}
+                min={1024}
                 max={65535}
-                required
               />
             </label>
           </div>
 
+          {health && !error && (
+            <p
+              role="status"
+              className="text-body-sm"
+              style={{
+                margin: 0,
+                padding: "8px 10px",
+                borderRadius: 10,
+                background: "var(--color-primary-fixed)",
+                color: "var(--color-text-primary)",
+                border: "1px solid var(--color-primary-fixed-dim)",
+              }}
+            >
+              Terhubung ke{" "}
+              <strong>{health.store_name || "Server MikroKas"}</strong>.
+            </p>
+          )}
+
           <div className="lan-modal-actions">
-            <button type="submit" className="btn-primary" disabled={testing}>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleTest}
+              disabled={busy}
+              style={{ minHeight: 44, ...(busy ? DISABLED_STYLE : {}) }}
+            >
               <span className="material-symbols-outlined">wifi_tethering</span>
-              {testing ? "Menguji Koneksi..." : "Uji Koneksi & Simpan"}
+              {testing ? "Menguji Koneksi…" : "Uji Koneksi"}
             </button>
-            <button type="button" className="btn-secondary" onClick={handleStandalone} disabled={testing}>
-              Kembali ke Mode Standalone
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={handleSave}
+              disabled={busy}
+              style={{ minHeight: 44, ...(busy ? DISABLED_STYLE : {}) }}
+            >
+              <span className="material-symbols-outlined">save</span>
+              {saving ? "Menyimpan…" : "Simpan Alamat Server"}
             </button>
           </div>
-        </form>
+          {busy && (
+            <p
+              className="text-body-sm"
+              style={{ margin: 0, color: "var(--color-on-surface-variant)" }}
+            >
+              Tunggu proses selesai sebelum mengubah pengaturan.
+            </p>
+          )}
+
+          {/* Reset konfigurasi perangkat (ter-guard) */}
+          <section
+            aria-labelledby="reset-panel-title"
+            style={{
+              borderTop: "1px solid var(--color-surface-border)",
+              paddingTop: 14,
+            }}
+          >
+            <h3
+              id="reset-panel-title"
+              style={{
+                margin: 0,
+                fontSize: 14,
+                fontWeight: 700,
+                color: "var(--color-text-primary)",
+              }}
+            >
+              Reset Konfigurasi Perangkat
+            </h3>
+            <p
+              className="text-body-sm"
+              style={{
+                margin: "4px 0 8px",
+                color: "var(--color-on-surface-variant)",
+              }}
+            >
+              Hapus konfigurasi Client PC dan kembalikan perangkat ke kondisi
+              setup awal.
+            </p>
+
+            {resetError && (
+              <div role="alert" style={{ ...ALERT_STYLE, marginBottom: 8 }}>
+                {resetError}
+              </div>
+            )}
+
+            {resetStep === "idle" && (
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={startReset}
+                disabled={busy || !queueKnown}
+                style={{
+                  minHeight: 44,
+                  ...(busy || !queueKnown ? DISABLED_STYLE : {}),
+                }}
+              >
+                <span className="material-symbols-outlined">restart_alt</span>
+                Reset Konfigurasi Perangkat
+              </button>
+            )}
+
+            {resetStep !== "idle" && (
+              <div style={{ display: "grid", gap: 10 }}>
+                {pendingCount > 0 ? (
+                  <div role="alert" style={ALERT_STYLE}>
+                    <strong>
+                      Peringatan: {pendingCount} transaksi offline yang belum
+                      tersinkron akan dihapus permanen.
+                    </strong>
+                    <label
+                      style={{
+                        display: "flex",
+                        gap: 8,
+                        alignItems: "flex-start",
+                        marginTop: 8,
+                        minHeight: 44,
+                        cursor: resetting ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={acknowledged}
+                        onChange={(event) =>
+                          setAcknowledged(event.target.checked)
+                        }
+                        disabled={resetting}
+                        style={{ marginTop: 3, width: 18, height: 18 }}
+                      />
+                      <span>
+                        Saya mengerti {pendingCount} transaksi offline yang belum
+                        tersinkron akan dihapus permanen.
+                      </span>
+                    </label>
+                  </div>
+                ) : (
+                  <p className="text-body-sm" style={{ margin: 0 }}>
+                    Tidak ada transaksi offline yang menunggu. Lanjutkan reset
+                    konfigurasi perangkat?
+                  </p>
+                )}
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      setResetStep("idle");
+                      setAcknowledged(false);
+                    }}
+                    disabled={resetting}
+                    style={{
+                      minHeight: 44,
+                      ...(resetting ? DISABLED_STYLE : {}),
+                    }}
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={confirmReset}
+                    disabled={
+                      resetting || (pendingCount > 0 && !acknowledged)
+                    }
+                    style={{
+                      minHeight: 44,
+                      ...(resetting || (pendingCount > 0 && !acknowledged)
+                        ? DISABLED_STYLE
+                        : {}),
+                    }}
+                  >
+                    <span className="material-symbols-outlined">delete_forever</span>
+                    {resetting ? "Mereset…" : "Ya, Reset Perangkat"}
+                  </button>
+                </div>
+
+                {pendingCount > 0 && !acknowledged && (
+                  <p
+                    className="text-body-sm"
+                    style={{
+                      margin: 0,
+                      color: "var(--color-on-surface-variant)",
+                    }}
+                  >
+                    Centang pernyataan di atas untuk mengaktifkan tombol reset.
+                  </p>
+                )}
+                {!queueKnown && (
+                  <p
+                    className="text-body-sm"
+                    style={{
+                      margin: 0,
+                      color: "var(--color-on-surface-variant)",
+                    }}
+                  >
+                    Muat ulang antrean offline terlebih dahulu agar jumlah
+                    transaksi diketahui.
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
       </div>
     </div>
   );
