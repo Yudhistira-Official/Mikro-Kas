@@ -33,7 +33,13 @@ const drawerRoutes = [
   { path: "/update", label: "Update Aplikasi", icon: "system_update" },
 ];
 
-export default function MobileLayout({ currentUser, onLogout, loggingOut, runtimeMode = "standalone" }) {
+export default function MobileLayout({
+  currentUser,
+  onLogout,
+  loggingOut,
+  runtimeMode = "standalone",
+  platformOs = null,
+}) {
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -41,7 +47,8 @@ export default function MobileLayout({ currentUser, onLogout, loggingOut, runtim
   const touchStart = useRef(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
-  const isClientMobile = runtimeMode === "client_mobile";
+  // Android selalu memakai shell client-mobile: bottom nav 4 tab, tanpa drawer.
+  const isClientMobile = platformOs === "android" || runtimeMode === "client_mobile";
   const navItems = isClientMobile ? clientMobileNavItems : standardNavItems;
   const currentIndex = isClientMobile
     ? navItems.findIndex((item) => item.tab === activeTab)
@@ -101,27 +108,34 @@ export default function MobileLayout({ currentUser, onLogout, loggingOut, runtim
 
       <main
         className="mobile-main"
-        onTouchStart={onTouchStart}
-        onTouchEnd={onTouchEnd}
+        onTouchStart={isClientMobile ? undefined : onTouchStart}
+        onTouchEnd={isClientMobile ? undefined : onTouchEnd}
       >
         <Outlet />
       </main>
 
-      <nav className="bottom-nav mobile-bottom-nav" aria-label="Navigasi utama">
-        {navItems.map((item) => (
-          <NavLink
-            key={item.path}
-            to={item.path}
-            end={item.path === "/"}
-            className={({ isActive }) =>
-              `nav-item${isClientMobile ? (item.tab === activeTab ? " active" : "") : (isActive ? " active" : "")}`
-            }
-            onClick={() => setDrawerOpen(false)}
-          >
-            <span className="material-symbols-outlined">{item.icon}</span>
-            <span className="nav-label">{item.label}</span>
-          </NavLink>
-        ))}
+      <nav
+        className={`bottom-nav mobile-bottom-nav${isClientMobile ? " mobile-bottom-nav--client" : ""}`}
+        aria-label="Navigasi utama"
+      >
+        {navItems.map((item) => {
+          const itemActive = isClientMobile
+            ? item.tab === activeTab
+            : location.pathname === item.path;
+          return (
+            <NavLink
+              key={item.path}
+              to={item.path}
+              end={item.path === "/"}
+              className={`nav-item${itemActive ? " active" : ""}`}
+              aria-current={itemActive ? "page" : undefined}
+              onClick={() => setDrawerOpen(false)}
+            >
+              <span className="material-symbols-outlined">{item.icon}</span>
+              <span className="nav-label">{item.label}</span>
+            </NavLink>
+          );
+        })}
         {!isClientMobile && (
           <button
             type="button"
