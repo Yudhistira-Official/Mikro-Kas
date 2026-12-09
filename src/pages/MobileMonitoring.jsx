@@ -226,6 +226,8 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
     : "Koneksi langsung terputus — memperbarui otomatis tiap 15 detik.";
   const modeKoneksi = wsConnected ? "WebSocket (langsung)" : "Polling 15 detik";
   const alamatServer = `${runtimeConfig?.server_ip || "-"}:${runtimeConfig?.server_port || 8080}`;
+  const isHttpsEndpoint = /^https:\/\//i.test(runtimeConfig?.active_endpoint_url || "");
+  const connectionBadge = isHttpsEndpoint ? "Online HTTPS" : "LAN";
 
   // --- A11y bottom-sheet detail: focus awal, Tab trap, Escape, dan restore fokus ---
   const sheetRef = useRef(null);
@@ -342,6 +344,9 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
           <span className="monitoring-status-dot" aria-hidden="true" />
           {statusLabel}
         </span>
+        <span className={`monitoring-connection-badge lan-badge ${isHttpsEndpoint ? "lan-badge--success" : "lan-badge--info"}`}>
+          {connectionBadge}
+        </span>
         <div className="monitoring-topbar__actions">
           {(activeTab === "ringkasan" || activeTab === "riwayat") && (
             <input
@@ -398,23 +403,44 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
       ) : (
         <>
           {activeTab === "ringkasan" && (
-            <section className="monitoring-section" aria-label="Ringkasan penjualan">
+            <section className="monitoring-section monitoring-section--ringkasan" aria-label="Ringkasan penjualan">
               <div className="monitoring-hero">
                 <span className="monitoring-hero__label">Omzet Hari Ini</span>
                 <strong className="monitoring-hero__value">{rupiah(totalPenjualan)}</strong>
-                <div className="monitoring-hero__stats">
-                  <div className="monitoring-hero__stat">
-                    <span className="monitoring-hero__stat-label">Jumlah Transaksi</span>
-                    <strong className="monitoring-hero__stat-value">{jumlahTransaksi} Struk</strong>
-                  </div>
-                  <div className="monitoring-hero__stat">
-                    <span className="monitoring-hero__stat-label">Rata-rata</span>
-                    <strong className="monitoring-hero__stat-value">{rupiah(rataRata)}/struk</strong>
-                  </div>
+              </div>
+
+              {/* Empat metrik padat dalam grid 2×2; angka memakai tabular-nums. */}
+              <div className="monitoring-kpi-grid">
+                <div className="monitoring-kpi">
+                  <span>Transaksi</span>
+                  <strong>{jumlahTransaksi}</strong>
+                </div>
+                <div className="monitoring-kpi">
+                  <span>Rata-rata / Struk</span>
+                  <strong>{rupiah(rataRata)}</strong>
+                </div>
+                <div className="monitoring-kpi">
+                  <span>Metode Bayar</span>
+                  <strong>{metodeBayar.length}</strong>
+                </div>
+                <div className="monitoring-kpi">
+                  <span>Stok Habis</span>
+                  <strong>{summary?.out_of_stock_count || 0}</strong>
                 </div>
               </div>
 
-              <div className="monitoring-card">
+              {/* Ringkasan metode bayar satu baris pada HP; rincian tetap ada di layar lebar. */}
+              {metodeBayar.length > 0 && (
+                <div className="monitoring-method-strip">
+                  {metodeBayar.slice(0, 3).map((m) => (
+                    <span key={m.metode}>
+                      {String(m.metode).toUpperCase()} {rupiah(m.total)}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="monitoring-card monitoring-method-card">
                 <h2 className="monitoring-card__title">Metode Pembayaran</h2>
                 {metodeBayar.length === 0 ? (
                   <p className="monitoring-muted">Belum ada pembayaran tercatat hari ini.</p>
@@ -458,121 +484,130 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
           )}
 
           {activeTab === "riwayat" && (
-            <section className="monitoring-section" aria-label="Riwayat transaksi">
+            <section className="monitoring-section monitoring-section--list" aria-label="Riwayat transaksi">
               {uniqueKasirs.length > 0 && (
-                <select
-                  className="input-field monitoring-kasir-filter"
-                  value={kasirFilter}
-                  onChange={(e) => setKasirFilter(e.target.value)}
-                  aria-label="Filter kasir"
-                >
-                  <option value="semua">Semua Kasir</option>
-                  {uniqueKasirs.map((k) => (
-                    <option key={k} value={k}>{k}</option>
-                  ))}
-                </select>
+                <div className="monitoring-list-header">
+                  <select
+                    className="input-field monitoring-kasir-filter"
+                    value={kasirFilter}
+                    onChange={(e) => setKasirFilter(e.target.value)}
+                    aria-label="Filter kasir"
+                  >
+                    <option value="semua">Semua Kasir</option>
+                    {uniqueKasirs.map((k) => (
+                      <option key={k} value={k}>{k}</option>
+                    ))}
+                  </select>
+                </div>
               )}
 
-              {filteredTransactions.length === 0 ? (
-                <div className="monitoring-empty" role="status">
-                  <span className="material-symbols-outlined" aria-hidden="true">receipt_long</span>
-                  <h2 className="monitoring-empty__title">Belum ada transaksi pada tanggal ini</h2>
-                  <p className="monitoring-empty__text">
-                    {formatTanggalPanjang(tanggal)}
-                    {kasirFilter !== "semua" ? ` • Kasir: ${kasirFilter}` : ""}
-                  </p>
-                  <button type="button" className="btn-secondary monitoring-empty__cta" onClick={loadData}>
-                    <span className="material-symbols-outlined" aria-hidden="true">refresh</span>
-                    Perbarui
-                  </button>
-                </div>
-              ) : (
-                filteredTransactions.map((tx) => (
-                  <button
-                    key={tx.id}
-                    type="button"
-                    className="monitoring-tx-card"
-                    onClick={() => openDetail(tx.id)}
-                  >
-                    <div className="monitoring-kv-row">
-                      <strong className="monitoring-tx-card__no">#{tx.no_nota}</strong>
-                      <strong className="monitoring-tx-card__total">{rupiah(tx.total)}</strong>
-                    </div>
-                    <div className="monitoring-tx-meta">
-                      <span>{tx.kasir_nama || "Kasir"} • {String(tx.metode_bayar || "").toUpperCase()}</span>
-                      {tx.stock_warning ? (
-                        <span className="lan-badge lan-badge--warning">Stok Minus</span>
-                      ) : null}
-                    </div>
-                  </button>
-                ))
-              )}
+              <div className="monitoring-list-scroll">
+                {filteredTransactions.length === 0 ? (
+                  <div className="monitoring-empty" role="status">
+                    <span className="material-symbols-outlined" aria-hidden="true">receipt_long</span>
+                    <h2 className="monitoring-empty__title">Belum ada transaksi pada tanggal ini</h2>
+                    <p className="monitoring-empty__text">
+                      {formatTanggalPanjang(tanggal)}
+                      {kasirFilter !== "semua" ? ` • Kasir: ${kasirFilter}` : ""}
+                    </p>
+                    <button type="button" className="btn-secondary monitoring-empty__cta" onClick={loadData}>
+                      <span className="material-symbols-outlined" aria-hidden="true">refresh</span>
+                      Perbarui
+                    </button>
+                  </div>
+                ) : (
+                  filteredTransactions.map((tx) => (
+                    <button
+                      key={tx.id}
+                      type="button"
+                      className="monitoring-tx-card"
+                      onClick={() => openDetail(tx.id)}
+                    >
+                      <div className="monitoring-kv-row">
+                        <strong className="monitoring-tx-card__no">#{tx.no_nota}</strong>
+                        <strong className="monitoring-tx-card__total">{rupiah(tx.total)}</strong>
+                      </div>
+                      <div className="monitoring-tx-meta">
+                        <span>{tx.kasir_nama || "Kasir"} • {String(tx.metode_bayar || "").toUpperCase()}</span>
+                        {tx.stock_warning ? (
+                          <span className="lan-badge lan-badge--warning">Stok Minus</span>
+                        ) : null}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
             </section>
           )}
 
           {activeTab === "stok" && (
-            <section className="monitoring-section" aria-label="Stok menipis">
-              <h2 className="monitoring-section__title">Stok Menipis</h2>
-              <div className="monitoring-filter-row" role="group" aria-label="Filter status stok">
-                {["semua", "menipis", "habis"].map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    className={stockFilter === f ? "btn-primary" : "btn-secondary"}
-                    onClick={() => setStockFilter(f)}
-                    aria-pressed={stockFilter === f}
-                  >
-                    {f}
-                  </button>
-                ))}
+            <section className="monitoring-section monitoring-section--list" aria-label="Stok menipis">
+              <div className="monitoring-list-header">
+                <h2 className="monitoring-section__title">Stok Menipis</h2>
+                <div className="monitoring-filter-row" role="group" aria-label="Filter status stok">
+                  {["semua", "menipis", "habis"].map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      className={stockFilter === f ? "btn-primary" : "btn-secondary"}
+                      onClick={() => setStockFilter(f)}
+                      aria-pressed={stockFilter === f}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              {lowStock.length === 0 ? (
-                <div className="monitoring-empty" role="status">
-                  <span className="material-symbols-outlined" aria-hidden="true">inventory_2</span>
-                  <h2 className="monitoring-empty__title">Semua stok aman</h2>
-                  <p className="monitoring-empty__text">
-                    Tidak ada produk yang menipis atau habis saat ini.
-                  </p>
-                </div>
-              ) : filteredStock.length === 0 ? (
-                <div className="monitoring-empty" role="status">
-                  <span className="material-symbols-outlined" aria-hidden="true">filter_alt_off</span>
-                  <h2 className="monitoring-empty__title">Tidak ada produk pada filter ini</h2>
-                  <p className="monitoring-empty__text">
-                    Tidak ada produk yang cocok dengan filter status saat ini.
-                  </p>
-                  <button
-                    type="button"
-                    className="btn-secondary monitoring-empty__cta"
-                    onClick={() => setStockFilter("semua")}
-                  >
-                    Hapus filter
-                  </button>
-                </div>
-              ) : (
-                filteredStock.map((item) => (
-                  <div key={item.id} className="monitoring-card">
-                    <div className="monitoring-kv-row">
-                      <strong className="monitoring-kv-row__label">{item.nama}</strong>
-                      <span
-                        className={`lan-badge ${item.stok <= 0 ? "lan-badge--danger" : "lan-badge--warning"}`}
-                      >
-                        {item.stok <= 0 ? "Habis" : `Sisa ${item.stok}`}
+              <div className="monitoring-list-scroll">
+                {lowStock.length === 0 ? (
+                  <div className="monitoring-empty" role="status">
+                    <span className="material-symbols-outlined" aria-hidden="true">inventory_2</span>
+                    <h2 className="monitoring-empty__title">Semua stok aman</h2>
+                    <p className="monitoring-empty__text">
+                      Tidak ada produk yang menipis atau habis saat ini.
+                    </p>
+                  </div>
+                ) : filteredStock.length === 0 ? (
+                  <div className="monitoring-empty" role="status">
+                    <span className="material-symbols-outlined" aria-hidden="true">filter_alt_off</span>
+                    <h2 className="monitoring-empty__title">Tidak ada produk pada filter ini</h2>
+                    <p className="monitoring-empty__text">
+                      Tidak ada produk yang cocok dengan filter status saat ini.
+                    </p>
+                    <button
+                      type="button"
+                      className="btn-secondary monitoring-empty__cta"
+                      onClick={() => setStockFilter("semua")}
+                    >
+                      Hapus filter
+                    </button>
+                  </div>
+                ) : (
+                  filteredStock.map((item) => (
+                    <div key={item.id} className="monitoring-card">
+                      <div className="monitoring-kv-row">
+                        <strong className="monitoring-kv-row__label">{item.nama}</strong>
+                        <span
+                          className={`lan-badge ${item.stok <= 0 ? "lan-badge--danger" : "lan-badge--warning"}`}
+                        >
+                          {item.stok <= 0 ? "Habis" : `Sisa ${item.stok}`}
+                        </span>
+                      </div>
+                      <span className="monitoring-muted">
+                        SKU: {item.sku || "-"} • Min: {item.stok_minimum}
                       </span>
                     </div>
-                    <span className="monitoring-muted">
-                      SKU: {item.sku || "-"} • Min: {item.stok_minimum}
-                    </span>
-                  </div>
-                ))
-              )}
+                  ))
+                )}
+              </div>
             </section>
           )}
 
           {activeTab === "server" && (
-            <section className="monitoring-section" aria-label="Koneksi server">
-              <div className="monitoring-card">
+            <section className="monitoring-section monitoring-section--list" aria-label="Koneksi server">
+              <div className="monitoring-list-scroll">
+                <div className="monitoring-card">
                 <h2 className="monitoring-card__title">Koneksi Server</h2>
                 <div className="monitoring-kv-row">
                   <span className="monitoring-kv-row__label">Server Kasir</span>
@@ -619,6 +654,7 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
                     </button>
                   )}
                 </div>
+              </div>
               </div>
             </section>
           )}

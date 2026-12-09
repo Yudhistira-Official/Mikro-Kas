@@ -1,6 +1,7 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Outlet, Link, NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import LogoMark from "../components/LogoMark";
+import { invoke } from "../utils/ipc";
 import { canAccessPath } from "../utils/permissions";
 
 const standardNavItems = [
@@ -50,6 +51,28 @@ export default function MobileLayout({
   const activeTab = VALID_TABS.includes(rawTab) ? rawTab : "ringkasan";
   const touchStart = useRef(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [connection, setConnection] = useState({ storeName: "", endpoint: "" });
+
+  // Konfigurasi runtime dibaca sekali untuk identitas toko dan indikator sambungan.
+  // Kegagalan IPC diabaikan: shell tetap memakai label "LAN" sebagai fallback.
+  useEffect(() => {
+    let active = true;
+    invoke("get_runtime_config")
+      .then((config) => {
+        if (!active) return;
+        setConnection({
+          storeName: config?.paired_server_name || "",
+          endpoint: config?.active_endpoint_url || "",
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isHttpsEndpoint = /^https:\/\//i.test(connection.endpoint || "");
+  const connectionLabel = isHttpsEndpoint ? "Online HTTPS" : "LAN";
 
   // Android selalu memakai shell client-mobile: bottom nav 4 tab, tanpa drawer.
   const isClientMobile = platformOs === "android" || runtimeMode === "client_mobile";
@@ -83,11 +106,18 @@ export default function MobileLayout({
   const showProductSearch = !isClientMobile && canAccessPath(currentUser?.role, "/produk");
 
   return (
-    <>
+    <div className="mobile-shell">
       <header className="top-header mobile-top-header">
         <Link to={logoTarget} style={{ textDecoration: "none", display: "flex", alignItems: "center", gap: "8px" }}>
           <LogoMark size={38} variant="wordmark" />
         </Link>
+        {/* Identitas ringkas menggantikan wordmark pada viewport handphone. */}
+        <div className="mobile-shell__identity mobile-shell__store-wrap">
+          <strong className="mobile-shell__store">{connection.storeName || "MikroKas"}</strong>
+          <span className={`mobile-shell__connection lan-badge ${isHttpsEndpoint ? "lan-badge--success" : "lan-badge--info"}`}>
+            {connectionLabel}
+          </span>
+        </div>
         <div className="mobile-top-header__right">
           {currentUser && (
             <span className="mobile-top-header__user" title={currentUser.nama_lengkap || currentUser.username}>
@@ -107,6 +137,17 @@ export default function MobileLayout({
               disabled={loggingOut}
             >
               {loggingOut ? "Keluar…" : "Keluar"}
+            </button>
+          )}
+          {onLogout && (
+            <button
+              type="button"
+              className="mobile-shell__logout"
+              aria-label="Keluar dari aplikasi"
+              onClick={onLogout}
+              disabled={loggingOut}
+            >
+              <span className="material-symbols-outlined" aria-hidden="true">logout</span>
             </button>
           )}
         </div>
@@ -211,6 +252,6 @@ export default function MobileLayout({
           </div>
         </div>
       )}
-    </>
+    </div>
   );
 }

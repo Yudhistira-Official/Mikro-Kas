@@ -17,6 +17,7 @@
  * Semua warna memakai token global `:root`; tidak ada warna heksadesimal.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
+import jsQR from "jsqr";
 import { invoke } from "../utils/ipc";
 import { useToast } from "../hooks/useToast";
 import useServerConnection from "../hooks/useServerConnection";
@@ -91,6 +92,111 @@ function formatWithLiveRetry(err, seconds, remainingQrSeconds) {
       retry_after_seconds: seconds,
     },
     remainingQrSeconds,
+  );
+}
+
+/** Elemen yang dapat menerima fokus saat bottom-sheet terbuka. */
+const SHEET_FOCUSABLE = [
+  "button:not([disabled])",
+  "[href]",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+/**
+ * Bottom sheet aksibel untuk panduan dan langkah pemulihan pairing.
+ *
+ * @param {{
+ *   title: string,
+ *   onClose: () => void,
+ *   children: React.ReactNode,
+ * }} props
+ * - `title`: judul sheet yang dipakai sebagai label dialog.
+ * - `onClose`: dipanggil saat Tutup, Escape, atau backdrop ditekan.
+ * - `children`: konten sheet yang dapat di-scroll.
+ * @returns {JSX.Element} Sheet modal dengan focus trap.
+ *
+ * Side effects: memindahkan fokus ke tombol Tutup, menjebak Tab, menangani
+ * Escape, dan mengembalikan fokus ke elemen sebelumnya saat ditutup.
+ */
+function PairingSheet({ title, onClose, children }) {
+  const sheetRef = useRef(null);
+  const closeRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+
+  // Simpan callback terbaru tanpa mengulang efek focus trap saat induk render ulang.
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    const previous = document.activeElement;
+    const timer = window.setTimeout(() => closeRef.current?.focus(), 0);
+
+    /** Tangani Escape dan jebak fokus di dalam sheet. */
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const root = sheetRef.current;
+      if (!root) return;
+      const nodes = Array.from(root.querySelectorAll(SHEET_FOCUSABLE)).filter(
+        (node) => node.getClientRects().length > 0,
+      );
+      if (nodes.length === 0) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("keydown", handleKeyDown, true);
+      if (previous instanceof HTMLElement && typeof previous.focus === "function") {
+        previous.focus();
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      className="pairing-sheet-backdrop"
+      onClick={(event) => event.target === event.currentTarget && onClose()}
+    >
+      <div
+        ref={sheetRef}
+        className="pairing-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="pairing-sheet__header">
+          <h2>{title}</h2>
+          <button
+            ref={closeRef}
+            type="button"
+            className="mobile-pairing-page__sheet-close"
+            aria-label="Tutup"
+            onClick={onClose}
+          >
+            <span className="material-symbols-outlined" aria-hidden="true">close</span>
+          </button>
+        </div>
+        <div className="pairing-sheet__body">{children}</div>
+      </div>
+    </div>
   );
 }
 
@@ -254,6 +360,15 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
   const [setupError, setSetupError] = useState("");
   const [showGuide, setShowGuide] = useState(false);
   const [showUnverifiedModal, setShowUnverifiedModal] = useState(false);
+  const [activeTab, setActiveTab] = useState("qr");
+  const [scannerKey, setScannerKey] = useState(0);
+  const [stepsSheet, setStepsSheet] = useState(null);
+  const [urlProbe, setUrlProbe] = useState({ testing: false, health: null, error: null });
+  const fileInputRef = useRef(null);
+
+  // URL penuh memakai port 0; IP/host memakai port terpisah.
+  const isFullUrl = /^https?:\/\//i.test(serverIp.trim());
+  const effectivePort = isFullUrl ? 0 : serverPort;
 
   // Penghitung percobaan: hasil IPC yang datang terlambat diabaikan.
   const attemptRef = useRef(0);
@@ -272,6 +387,12 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
     if (!expiresAt) return null;
     return Math.max(0, Math.floor((expiresAt - Date.now()) / 1000));
   }, []);
+
+  /** Bersihkan status probe IP dan status probe URL penuh sekaligus. */
+  const clearAllStatus = useCallback(() => {
+    clearStatus();
+    setUrlProbe({ testing: false, health: null, error: null });
+  }, [clearStatus]);
 
   // Hitung detik verifikasi berjalan.
   useEffect(() => {
@@ -374,7 +495,7 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
       setFormattedError(null);
       setCooldownSeconds(0);
       lastErrorRef.current = null;
-      clearStatus();
+      clearAllStatus();
 
       const deviceName = runtimeConfig?.device_name || "Android";
       const allowUnverifiedServer = attempt.allowUnverifiedServer === true;
@@ -417,7 +538,7 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
       if (attemptRef.current !== attemptId) return;
       await completeSetup(attemptId, result);
     },
-    [clearStatus, completeSetup, getRemainingQrSeconds, runtimeConfig],
+    [clearAllStatus, completeSetup, getRemainingQrSeconds, runtimeConfig],
   );
 
   /**
@@ -521,6 +642,69 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
   );
 
   /**
+   * Dekode Kode QR dari berkas gambar yang dipilih pengguna.
+   *
+   * Token Pairing hanya masuk state React lewat `handleDetected`; tidak ada
+   * pencatatan payload atau isi berkas ke log.
+   *
+   * @param {React.ChangeEvent<HTMLInputElement>} event - Event input berkas.
+   * @returns {Promise<void>}
+   *
+   * Side effects: mengisi state bila Kode QR terbaca, atau menampilkan kartu
+   * diagnosis bila gambar tidak memuat Kode QR.
+   */
+  const handleQrImageSelected = useCallback(
+    async (event) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file || verifying) return;
+      try {
+        const bitmap = await createImageBitmap(file);
+        const canvas = document.createElement("canvas");
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        context.drawImage(bitmap, 0, 0);
+        bitmap.close?.();
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+        const decoded = jsQR(pixels.data, pixels.width, pixels.height);
+        if (!decoded?.data) {
+          setFormattedError(
+            formatPairingError({
+              code: "invalid_payload",
+              message: "Gambar tidak memuat Kode QR yang valid",
+              attempted_ips: [],
+              retry_after_seconds: null,
+            }),
+          );
+          return;
+        }
+        handleDetected(decoded.data);
+      } catch {
+        setFormattedError(
+          formatPairingError({
+            code: "invalid_payload",
+            message: "Gambar tidak dapat dibaca",
+            attempted_ips: [],
+            retry_after_seconds: null,
+          }),
+        );
+      }
+    },
+    [handleDetected, verifying],
+  );
+
+  /**
+   * Ulangi pemindaian dengan kamera yang benar-benar dimulai ulang.
+   *
+   * @returns {void}
+   */
+  const handleRepeatScan = useCallback(() => {
+    handleScanAgain();
+    setScannerKey((value) => value + 1);
+  }, [handleScanAgain]);
+
+  /**
    * Hubungkan lewat formulir manual.
    *
    * @returns {void}
@@ -532,7 +716,7 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
     if (!ip || !token) {
       const formatted = formatPairingError({
         code: "invalid_payload",
-        message: "Alamat IP Server Kasir dan Token Pairing wajib diisi",
+        message: "Alamat Server Kasir dan Token Pairing wajib diisi",
         attempted_ips: [],
         retry_after_seconds: null,
       });
@@ -542,20 +726,35 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
     runVerification({
       mode: "manual",
       serverIp: ip,
-      port: serverPort,
+      port: effectivePort,
       pairingToken: token,
     });
-  }, [cooldownSeconds, pairingToken, runVerification, serverIp, serverPort, verifying]);
+  }, [cooldownSeconds, effectivePort, pairingToken, runVerification, serverIp, verifying]);
 
   /**
    * Uji sambungan tanpa menyimpan konfigurasi.
    *
+   * URL penuh (http/https) dikirim dengan `port: 0` sesuai kontrak IPC R1.
+   * Alamat IP/host memakai hook bersama dengan port terpisah.
+   *
    * @returns {Promise<void>}
    */
   const handleTestConnection = useCallback(async () => {
-    clearStatus();
-    await testConnection(serverIp.trim(), serverPort);
-  }, [clearStatus, serverIp, serverPort, testConnection]);
+    clearAllStatus();
+    const ip = serverIp.trim();
+    if (!ip) return;
+    if (isFullUrl) {
+      setUrlProbe({ testing: true, health: null, error: null });
+      try {
+        const result = await invoke("probe_server_health", { serverIp: ip, port: 0 });
+        setUrlProbe({ testing: false, health: result, error: null });
+      } catch (err) {
+        setUrlProbe({ testing: false, health: null, error: formatPairingError(err) });
+      }
+      return;
+    }
+    await testConnection(ip, serverPort);
+  }, [clearAllStatus, isFullUrl, serverIp, serverPort, testConnection]);
 
   /** Tutup dialog Server versi lama tanpa menghubungkan. */
   const handleCancelUnverified = useCallback(() => {
@@ -570,19 +769,12 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
     runVerification({ ...attempt, allowUnverifiedServer: true });
   }, [runVerification]);
 
-  if (showGuide) {
-    return (
-      <div className="mobile-pairing-page">
-        <div className="lan-card mobile-pairing-card">
-          <AndroidOnboardingTutorial
-            isReviewMode
-            onClose={() => setShowGuide(false)}
-          />
-        </div>
-      </div>
-    );
-  }
+  // Ringkasan hasil probe memakai sumber yang sesuai dengan bentuk alamat.
+  const activeHealth = isFullUrl ? urlProbe.health : health;
+  const activeProbeError = isFullUrl ? urlProbe.error : probeError;
+  const activeTesting = isFullUrl ? urlProbe.testing : testing;
 
+  // Status kamera memberi tahu scanner bila verifikasi/pairing gagal.
   const scannerStatus = verifying
     ? "verifying"
     : formattedError
@@ -590,293 +782,300 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
       : null;
 
   const manualDisabled =
-    verifying || cooldownSeconds > 0 || !serverIp.trim() || !pairingToken.trim();
+    verifying || cooldownSeconds > 0 || activeTesting || !serverIp.trim() || !pairingToken.trim();
+
+  const hintText = verifying
+    ? `Menghubungkan ke Server Kasir… (${elapsedSeconds} detik)`
+    : activeTab === "qr"
+      ? "Arahkan kamera ke Kode QR di layar Server Kasir"
+      : "Isi alamat Server Kasir dan Token Pairing";
+
+  /**
+   * Pindah tab dengan tombol panah sesuai pola ARIA tabs.
+   *
+   * @param {React.KeyboardEvent<HTMLButtonElement>} event - Event keyboard.
+   * @returns {void}
+   */
+  const handleTabKeyDown = (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const next = activeTab === "qr" ? "manual" : "qr";
+    setActiveTab(next);
+    window.requestAnimationFrame(() => {
+      document.getElementById(next === "qr" ? "pairing-tab-qr" : "pairing-tab-manual")?.focus();
+    });
+  };
+
+  /**
+   * Buka sheet langkah pemulihan untuk error berbentuk kartu diagnosis.
+   *
+   * @returns {void}
+   */
+  const openDiagnosisSteps = () => {
+    if (!formattedError) return;
+    setStepsSheet({
+      title: formattedError.title,
+      steps: formattedError.steps,
+      notice: formattedError.notice,
+      attemptedIps: formattedError.attemptedIps,
+    });
+  };
 
   return (
     <div className="mobile-pairing-page">
-      <div className="lan-card mobile-pairing-card">
-        <div className="lan-card__header">
-          <div>
-            <h1 className="text-headline-md" id="mobile-pairing-heading">
-              Hubungkan HP ke Server Kasir
-            </h1>
-            <p style={{ ...MUTED_TEXT, marginTop: 4 }}>
-              Pindai Kode QR di layar PC Server Kasir, atau isi data manual.
-            </p>
-          </div>
-        </div>
-
-        {/* Status verifikasi hidup + tombol Batal. */}
-        {verifying && (
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-              padding: 12,
-              borderRadius: 8,
-              background: "var(--color-surface-container)",
-              color: "var(--color-text-primary)",
-            }}
-          >
-            <p
-              role="status"
-              aria-live="polite"
-              style={{ margin: 0, fontSize: 15, lineHeight: "22px", fontWeight: 600 }}
-            >
-              Menghubungkan ke Server Kasir… ({elapsedSeconds} detik)
-            </p>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              <button
-                type="button"
-                className="btn-secondary"
-                style={BUTTON_STYLE}
-                onClick={handleCancel}
-              >
-                Batal
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Kegagalan penyiapan setelah pairing tersimpan. */}
-        {setupError && (
-          <div role="alert" style={ERROR_CARD_STYLE}>
-            <strong style={{ fontSize: 15 }}>Penyiapan Aplikasi Gagal</strong>
-            <p style={{ margin: 0, fontSize: 14, lineHeight: "20px" }}>
-              {setupError}
-            </p>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              <button
-                type="button"
-                className="btn-primary"
-                style={{ ...BUTTON_STYLE, ...disabledAffordance(verifying) }}
-                onClick={retryCompleteSetup}
-                disabled={verifying}
-              >
-                Coba Selesaikan Penyiapan
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Kartu diagnosis pairing. */}
-        {formattedError && (
-          <div role="alert" style={ERROR_CARD_STYLE}>
-            <h2 style={{ margin: 0, fontSize: 16, lineHeight: "24px", fontWeight: 700 }}>
-              {formattedError.title}
-            </h2>
-            <p style={{ margin: 0, fontSize: 14, lineHeight: "20px" }}>
-              {formattedError.summary}
-            </p>
-            <ol
-              style={{
-                margin: 0,
-                paddingLeft: 20,
-                fontSize: 14,
-                lineHeight: "20px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-              }}
-            >
-              {formattedError.steps.map((step) => (
-                <li key={step}>{step}</li>
-              ))}
-            </ol>
-            {formattedError.attemptedIps.length > 0 && (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                {formattedError.attemptedIps.map((ip) => (
-                  <code
-                    key={ip}
-                    style={{
-                      background: "var(--color-surface-container)",
-                      color: "var(--color-on-surface-variant)",
-                      borderRadius: 4,
-                      padding: "2px 6px",
-                      fontFamily: "monospace",
-                      fontSize: 13,
-                      overflowWrap: "anywhere",
-                    }}
-                  >
-                    {ip}
-                  </code>
-                ))}
-              </div>
-            )}
-            {formattedError.notice && (
-              <p
-                style={{
-                  margin: 0,
-                  padding: 8,
-                  borderRadius: 6,
-                  background: "var(--color-surface-container)",
-                  color: "var(--color-on-surface-variant)",
-                  fontSize: 14,
-                  lineHeight: "20px",
-                }}
-              >
-                {formattedError.notice}
-              </p>
-            )}
-          </div>
-        )}
-
-        {/* Alasan tombol nonaktif selama cooldown 429. */}
-        {cooldownSeconds > 0 && (
-          <p
-            role="status"
-            aria-live="polite"
-            style={{
-              margin: 0,
-              padding: 10,
-              borderRadius: 8,
-              background: "var(--color-surface-container)",
-              color: "var(--color-on-surface-variant)",
-              fontSize: 14,
-              lineHeight: "20px",
-            }}
-          >
-            Tunggu {cooldownSeconds} detik sebelum mencoba lagi
-          </p>
-        )}        <QrPairingScanner
-          onDetected={handleDetected}
-          disabled={verifying || Boolean(setupError)}
-          externalStatus={scannerStatus}
-          onScanAgain={handleScanAgain}
-        />
-
-        {/* Formulir manual terstruktur (menggantikan textarea JSON). */}
-        <section
-          aria-labelledby="manual-pairing-heading"
-          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+      <header className="pairing-header">
+        <h1 id="mobile-pairing-heading">Hubungkan Server</h1>
+        <button
+          type="button"
+          className="pairing-help-btn"
+          aria-label="Buka panduan pairing"
+          onClick={() => setShowGuide(true)}
         >
-          <h2
-            id="manual-pairing-heading"
-            style={{ margin: 0, fontSize: 16, lineHeight: "24px", fontWeight: 700 }}
-          >
-            Isi Data Manual
-          </h2>
+          <span className="material-symbols-outlined" aria-hidden="true">help_outline</span>
+        </button>
+      </header>
 
-          <div>
-            <label className="input-label" htmlFor="pairing-server-ip">
-              Alamat IP Server Kasir
-            </label>
-            <input
-              id="pairing-server-ip"
-              className="input-field"
-              style={INPUT_STYLE}
-              type="text"
-              inputMode="decimal"
-              autoComplete="off"
-              value={serverIp}
-              onChange={(event) => setServerIp(event.target.value)}
-              placeholder="192.168.1.50"
-            />
+      <div className="pairing-segmented" role="tablist" aria-label="Metode pairing">
+        <button
+          type="button"
+          role="tab"
+          id="pairing-tab-qr"
+          aria-selected={activeTab === "qr"}
+          aria-controls="pairing-panel-qr"
+          tabIndex={activeTab === "qr" ? 0 : -1}
+          onClick={() => setActiveTab("qr")}
+          onKeyDown={handleTabKeyDown}
+        >
+          Pindai QR
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="pairing-tab-manual"
+          aria-selected={activeTab === "manual"}
+          aria-controls="pairing-panel-manual"
+          tabIndex={activeTab === "manual" ? 0 : -1}
+          onClick={() => setActiveTab("manual")}
+          onKeyDown={handleTabKeyDown}
+        >
+          Manual / URL
+        </button>
+      </div>
+
+      <div className="pairing-body">
+        {verifying && (
+          <div className="pairing-status-banner" role="status" aria-live="polite">
+            <strong>Menghubungkan</strong>
+            <p>{elapsedSeconds} detik — tunggu respons Server Kasir.</p>
+            <button type="button" className="btn-secondary" onClick={handleCancel}>Batal</button>
           </div>
+        )}
 
-          <div>
-            <label className="input-label" htmlFor="pairing-server-port">
-              Port
-            </label>
-            <input
-              id="pairing-server-port"
-              className="input-field"
-              style={INPUT_STYLE}
-              type="text"
-              inputMode="numeric"
-              autoComplete="off"
-              value={serverPort}
-              onChange={(event) => setServerPort(event.target.value)}
-              placeholder="8080"
-            />
-          </div>
-
-          <div>
-            <label className="input-label" htmlFor="pairing-token">
-              Token Pairing
-            </label>
-            <input
-              id="pairing-token"
-              className="input-field"
-              style={INPUT_STYLE}
-              type="password"
-              autoComplete="off"
-              value={pairingToken}
-              onChange={(event) => setPairingToken(event.target.value)}
-              placeholder="Token dari layar PC"
-            />
-          </div>
-
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {setupError && (
+          <div className="pairing-error-banner" role="alert">
+            <strong>Penyiapan Gagal</strong>
+            <p>{setupError}</p>
             <button
               type="button"
               className="btn-secondary"
-              style={{
-                ...BUTTON_STYLE,
-                ...disabledAffordance(testing || verifying),
-              }}
-              onClick={handleTestConnection}
-              disabled={testing || verifying}
+              onClick={retryCompleteSetup}
+              disabled={verifying}
             >
-              {testing ? "Menguji..." : "Uji Koneksi"}
+              Coba Lagi
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setStepsSheet({ title: "Penyiapan Aplikasi", steps: [setupError] })}
+            >
+              Lihat Langkah
+            </button>
+          </div>
+        )}
+
+        {formattedError && (
+          <div className="pairing-error-banner" role="alert">
+            <strong>{formattedError.title}</strong>
+            <p>{formattedError.summary}</p>
+            <button type="button" className="btn-secondary" onClick={openDiagnosisSteps}>
+              Lihat Langkah
+            </button>
+          </div>
+        )}
+
+        {activeProbeError && (
+          <div className="pairing-error-banner" role="alert">
+            <strong>{activeProbeError.title}</strong>
+            <p>{activeProbeError.summary}</p>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() =>
+                setStepsSheet({
+                  title: activeProbeError.title,
+                  steps: activeProbeError.steps,
+                  notice: activeProbeError.notice,
+                  attemptedIps: activeProbeError.attemptedIps,
+                })
+              }
+            >
+              Lihat Langkah
+            </button>
+          </div>
+        )}
+
+        {cooldownSeconds > 0 && (
+          <p className="pairing-banner-note" role="status" aria-live="polite">
+            Tunggu {cooldownSeconds} detik sebelum mencoba lagi.
+          </p>
+        )}
+
+        {activeTab === "qr" ? (
+          <div id="pairing-panel-qr" role="tabpanel" aria-labelledby="pairing-tab-qr" className="pairing-qr-pane">
+            <QrPairingScanner
+              key={scannerKey}
+              onDetected={handleDetected}
+              disabled={verifying || Boolean(setupError)}
+              externalStatus={scannerStatus}
+              onScanAgain={handleScanAgain}
+            />
+            <p className="pairing-hint">{hintText}</p>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              className="pairing-file-input"
+              hidden
+              onChange={handleQrImageSelected}
+            />
+          </div>
+        ) : (
+          <form
+            id="pairing-panel-manual"
+            role="tabpanel"
+            aria-labelledby="pairing-tab-manual"
+            className="pairing-manual-pane"
+            onSubmit={(event) => {
+              event.preventDefault();
+              handleManualConnect();
+            }}
+          >
+            <div className="pairing-field-row pairing-field-row--address">
+              <div>
+                <label className="input-label" htmlFor="pairing-server-ip">
+                  Alamat Server (IP atau URL HTTPS)
+                </label>
+                <input
+                  id="pairing-server-ip"
+                  className="input-field"
+                  type="text"
+                  inputMode={isFullUrl ? "url" : "decimal"}
+                  autoComplete="off"
+                  value={serverIp}
+                  onChange={(event) => {
+                    setServerIp(event.target.value);
+                    clearAllStatus();
+                  }}
+                  placeholder="192.168.1.10 atau https://toko.trycloudflare.com"
+                />
+              </div>
+              {!isFullUrl && (
+                <div>
+                  <label className="input-label" htmlFor="pairing-server-port">Port</label>
+                  <input
+                    id="pairing-server-port"
+                    className="input-field"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    value={serverPort}
+                    onChange={(event) => {
+                      setServerPort(event.target.value);
+                      clearAllStatus();
+                    }}
+                    placeholder="8080"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="input-label" htmlFor="pairing-token">Token Pairing</label>
+              <input
+                id="pairing-token"
+                className="input-field"
+                type="password"
+                autoComplete="off"
+                value={pairingToken}
+                onChange={(event) => setPairingToken(event.target.value)}
+                placeholder="Token dari layar PC"
+              />
+            </div>
+
+            {activeHealth && (
+              <p className="pairing-banner-note" role="status">
+                Server ditemukan: {activeHealth.store_name || "Server MikroKas"}.
+              </p>
+            )}
+            <p className="pairing-hint">{hintText}</p>
+          </form>
+        )}
+      </div>
+
+      <footer className="pairing-actions">
+        {activeTab === "qr" ? (
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={verifying}
+            >
+              Pilih Gambar QR
+            </button>
+            <button type="button" className="btn-primary" onClick={handleRepeatScan} disabled={verifying}>
+              Ulangi
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleTestConnection}
+              disabled={activeTesting || verifying || !serverIp.trim()}
+            >
+              {activeTesting ? "Menguji…" : "Tes Koneksi"}
             </button>
             <button
               type="button"
               className="btn-primary"
-              style={{ ...BUTTON_STYLE, ...disabledAffordance(manualDisabled) }}
               onClick={handleManualConnect}
               disabled={manualDisabled}
             >
-              Hubungkan
+              Sambungkan
             </button>
-          </div>
+          </>
+        )}
+      </footer>
 
-          {cooldownSeconds > 0 && (
-            <p style={{ ...MUTED_TEXT, margin: 0 }}>
-              Tombol Hubungkan aktif kembali setelah hitungan mundur selesai.
-            </p>
-          )}
+      {showGuide && (
+        <PairingSheet title="Panduan Pairing" onClose={() => setShowGuide(false)}>
+          <AndroidOnboardingTutorial isReviewMode onClose={() => setShowGuide(false)} />
+        </PairingSheet>
+      )}
 
-          {/* Hasil uji koneksi tanpa penyimpanan. */}
-          {health && (
-            <div
-              role="status"
-              style={{
-                background: "var(--color-primary-fixed)",
-                color: "var(--color-text-primary)",
-                border: "1px solid var(--color-primary-container)",
-                borderRadius: 8,
-                padding: 12,
-                fontSize: 14,
-                lineHeight: "20px",
-              }}
-            >
-              Server ditemukan: {health.store_name || "Server MikroKas"}. Uji
-              koneksi berhasil.
-            </div>
+      {stepsSheet && (
+        <PairingSheet title={stepsSheet.title} onClose={() => setStepsSheet(null)}>
+          {stepsSheet.notice && <p>{stepsSheet.notice}</p>}
+          <ol>
+            {stepsSheet.steps.map((step) => <li key={step}>{step}</li>)}
+          </ol>
+          {(stepsSheet.attemptedIps || []).length > 0 && (
+            <p>Alamat yang dicoba: {stepsSheet.attemptedIps.join(", ")}.</p>
           )}
-          {probeError && (
-            <div role="alert" style={ERROR_CARD_STYLE}>
-              <strong style={{ fontSize: 15 }}>{probeError.title}</strong>
-              <p style={{ margin: 0, fontSize: 14, lineHeight: "20px" }}>
-                {probeError.summary}
-              </p>
-            </div>
-          )}
-        </section>
-
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-          <button
-            type="button"
-            className="btn-secondary"
-            style={{ ...BUTTON_STYLE, width: "100%" }}
-            onClick={() => setShowGuide(true)}
-          >
-            Lihat Panduan
-          </button>
-        </div>
-      </div>
+        </PairingSheet>
+      )}
 
       {showUnverifiedModal && (
         <UnverifiedServerModal

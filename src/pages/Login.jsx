@@ -26,12 +26,33 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
   const [forgotLoading, setForgotLoading] = useState(false);
   const [forgotError, setForgotError] = useState("");
   const [temporaryPassword, setTemporaryPassword] = useState("");
+  const [lanEndpoint, setLanEndpoint] = useState("");
 
   useEffect(() => {
     invoke("get_toko")
       .then((data) => setToko(data || null))
       .catch(() => setToko(null));
   }, []);
+
+  // Endpoint aktif dipakai pada pill sambungan mobile. Props lebih diutamakan;
+  // bila belum tersedia, konfigurasi runtime dibaca sekali dari Rust.
+  useEffect(() => {
+    if (!isLanMode) return undefined;
+    const fromProps = runtimeConfig?.active_endpoint_url || runtimeConfig?.activeEndpointUrl;
+    if (fromProps) {
+      setLanEndpoint(fromProps);
+      return undefined;
+    }
+    let active = true;
+    invoke("get_runtime_config")
+      .then((config) => {
+        if (active) setLanEndpoint(config?.active_endpoint_url || "");
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isLanMode, runtimeConfig?.active_endpoint_url, runtimeConfig?.activeEndpointUrl]);
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -128,6 +149,27 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
   const logoSrc = toko?.logo_path ? convertFileSrc(toko.logo_path) : null;
   const storeName = (toko?.nama_toko || "").trim();
 
+  // Pill sambungan mobile: HTTPS ditandai "Online (HTTPS)", LAN memakai host/IP.
+  const isHttpsEndpoint = /^https:\/\//i.test(lanEndpoint || "");
+  const connectionLabel = isHttpsEndpoint ? "Online (HTTPS)" : "LAN";
+  let endpointHost = "";
+  try {
+    if (lanEndpoint) endpointHost = new URL(lanEndpoint).host;
+  } catch {
+    endpointHost = "";
+  }
+  const connectionHost =
+    runtimeConfig?.paired_server_name ||
+    endpointHost ||
+    runtimeConfig?.server_ip ||
+    "Server MikroKas";
+
+  /** Buka alur ganti server yang sesuai dengan mode runtime aktif. */
+  const handleSwitchServer = () => {
+    if (runtimeConfig?.mode === "client_mobile") onOpenMobilePairing?.();
+    else onOpenServerConfig?.();
+  };
+
   // ── Conditional render: CekHarga full-page or Login screen ──
   if (showCekHarga) {
     return <CekHarga onBack={() => setShowCekHarga(false)} />;
@@ -157,6 +199,14 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
                   : "Login Kasir (Client PC LAN)"
                 : "Login"}
             </p>
+            {isLanMode && (
+              <div className="login-mobile-connection login-mobile-only">
+                <span className={`lan-badge ${isHttpsEndpoint ? "lan-badge--success" : "lan-badge--info"}`}>
+                  {connectionLabel}
+                </span>
+                <span>{connectionHost}</span>
+              </div>
+            )}
           </div>
 
           {isLanMode && (
@@ -245,6 +295,11 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
               <button type="button" className="login-forgot" onClick={() => setShowForgot(true)}>
                 Lupa Password?
               </button>
+              {isLanMode && (
+                <button type="button" className="login-mobile-switch login-mobile-only" onClick={handleSwitchServer}>
+                  Ganti Server
+                </button>
+              )}
               <span className="login-hint">
                 <span className="material-symbols-outlined">keyboard_return</span>
                 Enter untuk masuk

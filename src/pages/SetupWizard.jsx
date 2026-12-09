@@ -29,6 +29,110 @@ const ALERT_STYLE = {
 /** Gaya tombol nonaktif yang tetap terlihat jelas. */
 const DISABLED_STYLE = { opacity: 0.45, cursor: "not-allowed" };
 
+/** Elemen yang dapat menerima fokus di dalam sheet informasi setup. */
+const SETUP_SHEET_FOCUSABLE = [
+  "button:not([disabled])",
+  "[href]",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+/**
+ * Sheet informasi setup dengan focus trap aksibel.
+ *
+ * @param {{
+ *   onClose: () => void,
+ *   children: React.ReactNode,
+ * }} props
+ * - `onClose`: dipanggil saat Tutup, Escape, atau backdrop ditekan.
+ * - `children`: konten informasi yang dapat di-scroll.
+ * @returns {JSX.Element} Sheet modal dengan focus trap.
+ *
+ * Side effects: memindahkan fokus ke tombol Tutup, menjebak Tab, menangani
+ * Escape, dan mengembalikan fokus ke elemen sebelumnya saat sheet ditutup.
+ */
+function SetupInfoSheet({ onClose, children }) {
+  const sheetRef = useRef(null);
+  const closeRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+
+  // Simpan callback terbaru tanpa mengulang efek focus trap saat induk render ulang.
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    const previousFocus = document.activeElement;
+    const timer = window.setTimeout(() => closeRef.current?.focus(), 0);
+
+    /** Tutup sheet pada Escape dan jebak fokus Tab di dalam sheet. */
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const root = sheetRef.current;
+      if (!root) return;
+      const nodes = Array.from(root.querySelectorAll(SETUP_SHEET_FOCUSABLE)).filter(
+        (node) => node.getClientRects().length > 0,
+      );
+      if (nodes.length === 0) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("keydown", handleKeyDown, true);
+      if (previousFocus instanceof HTMLElement && typeof previousFocus.focus === "function") {
+        previousFocus.focus();
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      className="pairing-sheet-backdrop"
+      onClick={(event) => event.target === event.currentTarget && onCloseRef.current()}
+    >
+      <div
+        ref={sheetRef}
+        className="pairing-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Informasi setup"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="pairing-sheet__header">
+          <h2>Informasi Setup</h2>
+          <button
+            ref={closeRef}
+            type="button"
+            className="pairing-help-btn"
+            aria-label="Tutup informasi"
+            onClick={() => onCloseRef.current()}
+          >
+            <span className="material-symbols-outlined" aria-hidden="true">close</span>
+          </button>
+        </div>
+        <div className="pairing-sheet__body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
   const navigate = useNavigate();
   const platformOs = runtimeConfig?.platform_os || "desktop";
@@ -66,6 +170,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [showSetupInfo, setShowSetupInfo] = useState(false);
   const [finished, setFinished] = useState(false);
   const [serverAddr, setServerAddr] = useState("");
 
@@ -369,6 +474,13 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
           </div>
         </div>
 
+        {/* Progres ringkas hanya tampil pada viewport handphone. */}
+        <div className="setup-wizard-progress setup-wizard-progress--mobile" aria-hidden="true">
+          <span className={`setup-wizard-progress-dot${finished || bindRecovery ? " is-done" : ""}`} />
+          <span className={`setup-wizard-progress-dot${finished || bindRecovery ? " is-done" : modePickerOpen ? " is-active" : ""}`} />
+          <span className={`setup-wizard-progress-dot${finished || bindRecovery ? " is-active" : ""}`} />
+        </div>
+
         {errorMsg && (
           <div role="alert" style={ALERT_STYLE}>
             {errorMsg}
@@ -424,7 +536,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
               onClick={() => setModePickerOpen((open) => !open)}
               aria-expanded={modePickerOpen}
               aria-controls="setup-mode-panel"
-              style={{ minHeight: 44 }}
+              style={{ minHeight: "var(--r4-action-height, 44px)" }}
             >
               <span className="material-symbols-outlined">swap_horiz</span>
               {modePickerOpen ? "Tutup Pilihan Peran" : "Ubah Peran Perangkat"}
@@ -480,7 +592,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
         )}
 
         {!finished && !bindRecovery && (
-          <form className="setup-wizard-form" onSubmit={handleSubmit}>
+          <form className={`setup-wizard-form${isClientRecovery ? " setup-wizard-form--scroll" : ""}`} onSubmit={handleSubmit}>
             {mode === "client_pc" ? (
               <>
                 <label className="input-label" htmlFor="setup-server-ip">
@@ -558,7 +670,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                     onClick={handleTestConnection}
                     disabled={testing || submitting}
                     style={{
-                      minHeight: 44,
+                      minHeight: "var(--r4-action-height, 44px)",
                       ...(testing || submitting ? DISABLED_STYLE : {}),
                     }}
                   >
@@ -572,7 +684,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                     className="btn-primary"
                     disabled={testing || submitting || !connectedOk}
                     style={{
-                      minHeight: 44,
+                      minHeight: "var(--r4-action-height, 44px)",
                       ...(testing || submitting || !connectedOk
                         ? DISABLED_STYLE
                         : {}),
@@ -645,7 +757,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                       onClick={loadQueue}
                       disabled={queueLoading || submitting || resetting}
                       style={{
-                        minHeight: 44,
+                        minHeight: "var(--r4-action-height, 44px)",
                         justifySelf: "start",
                         ...(queueLoading || submitting || resetting
                           ? DISABLED_STYLE
@@ -670,7 +782,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                         onClick={startReset}
                         disabled={!queueKnown || submitting}
                         style={{
-                          minHeight: 44,
+                          minHeight: "var(--r4-action-height, 44px)",
                           justifySelf: "start",
                           ...(!queueKnown || submitting ? DISABLED_STYLE : {}),
                         }}
@@ -712,7 +824,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                                 gap: 8,
                                 alignItems: "flex-start",
                                 marginTop: 8,
-                                minHeight: 44,
+                                minHeight: "var(--r4-action-height, 44px)",
                                 cursor: resetting ? "not-allowed" : "pointer",
                               }}
                             >
@@ -751,7 +863,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                             }}
                             disabled={resetting}
                             style={{
-                              minHeight: 44,
+                              minHeight: "var(--r4-action-height, 44px)",
                               ...(resetting ? DISABLED_STYLE : {}),
                             }}
                           >
@@ -765,7 +877,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                               resetting || (pendingCount > 0 && !acknowledged)
                             }
                             style={{
-                              minHeight: 44,
+                              minHeight: "var(--r4-action-height, 44px)",
                               ...(resetting ||
                               (pendingCount > 0 && !acknowledged)
                                 ? DISABLED_STYLE
@@ -860,13 +972,20 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                   <strong>Toko Saya</strong>.
                 </InfoNote>
                 <div className="setup-wizard-actions">
-                  <span />
+                  <button
+                    type="button"
+                    className="setup-wizard-info-trigger"
+                    aria-label="Lihat informasi setup"
+                    onClick={() => setShowSetupInfo(true)}
+                  >
+                    <span className="material-symbols-outlined">info</span>
+                  </button>
                   <button
                     type="submit"
                     className="btn-primary"
                     disabled={submitting}
                     style={{
-                      minHeight: 44,
+                      minHeight: "var(--r4-action-height, 44px)",
                       ...(submitting ? DISABLED_STYLE : {}),
                     }}
                   >
@@ -921,7 +1040,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 onClick={handleOpenNetwork}
                 disabled={retrying}
                 style={{
-                  minHeight: 44,
+                  minHeight: "var(--r4-action-height, 44px)",
                   ...(retrying ? DISABLED_STYLE : {}),
                 }}
               >
@@ -934,7 +1053,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 onClick={handleRetryServer}
                 disabled={retrying}
                 style={{
-                  minHeight: 44,
+                  minHeight: "var(--r4-action-height, 44px)",
                   ...(retrying ? DISABLED_STYLE : {}),
                 }}
               >
@@ -971,13 +1090,22 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 type="button"
                 className="btn-primary"
                 onClick={() => onDone?.()}
-                style={{ minHeight: 44 }}
+                style={{ minHeight: "var(--r4-action-height, 44px)" }}
               >
                 Login sebagai Admin
                 <span className="material-symbols-outlined">arrow_forward</span>
               </button>
             </div>
           </div>
+        )}
+
+        {showSetupInfo && (
+          <SetupInfoSheet onClose={() => setShowSetupInfo(false)}>
+            <p>
+              Username admin tetap <strong>admin</strong>; password baru dipakai untuk
+              login pertama. Nama toko kosong otomatis menjadi <strong>Toko Saya</strong>.
+            </p>
+          </SetupInfoSheet>
         )}
       </div>
     </div>
