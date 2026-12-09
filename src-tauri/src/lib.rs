@@ -26,7 +26,7 @@ pub fn run() {
     // Err berarti provider sudah terpasang — abaikan.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(pdf_plugin::init())
         .plugin(tauri_plugin_dialog::init())
@@ -69,6 +69,9 @@ pub fn run() {
             {
                 app.manage(lan_server::LanServerState::new(app.handle().clone()));
                 app.manage(lan_server::LanServerHandle::default());
+                // TunnelHandle::drop ikut mematikan cloudflared saat state dilepas;
+                // RunEvent::Exit di bawah memastikan hal itu terjadi sebelum proses keluar.
+                app.manage(lan_server::tunnel::TunnelHandle::default());
                 if runtime_mode == "server" {
                     // Baca mode/port/flag setup dalam satu query di bawah mutex DB, lalu
                     // pastikan identitas server terisi SEBELUM lock dilepas.
@@ -383,6 +386,11 @@ pub fn run() {
             commands::lan_server_cmd::list_paired_devices,
             commands::lan_server_cmd::revoke_paired_device,
             commands::lan_server_cmd::regenerate_server_instance_id,
+            // Cloudflare Tunnel / akses remote
+            commands::lan_server_cmd::ensure_cloudflared_binary,
+            commands::lan_server_cmd::start_remote_tunnel,
+            commands::lan_server_cmd::stop_remote_tunnel,
+            commands::lan_server_cmd::save_remote_access_config,
             // Setup awal (first-run wizard)
             commands::setup_cmd::complete_initial_setup,
             commands::setup_cmd::mark_onboarding_tutorial_completed,
@@ -414,8 +422,19 @@ pub fn run() {
             commands::update_cmd::restart_app,
             commands::update_cmd::get_lan_version_info,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MikroKas");
+        .build(tauri::generate_context!())
+        .expect("error while building MikroKas");
+
+    // Pastikan cloudflared tidak hidup setelah aplikasi keluar. `TunnelHandle::drop`
+    // juga mematikan child sebagai cadangan bila event loop berhenti di jalur lain.
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            #[cfg(not(target_os = "android"))]
+            lan_server::tunnel::stop_tunnel(app_handle);
+            #[cfg(target_os = "android")]
+            let _ = app_handle;
+        }
+    });
 }
 
 /// Cek update otomatis: tunda 45 detik pertama, lalu ulang tiap 6 jam.

@@ -6,7 +6,7 @@ use super::{
     rank_interfaces, select_candidate_ips, validate_server_start_preconditions,
     InboundAttemptTracker, LastLanError,
 };
-use crate::lan_types::NetworkInterface;
+use crate::lan_types::{NetworkInterface, TunnelStatusView};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use rusqlite::{params, Connection};
@@ -895,4 +895,148 @@ fn catalog_user_payload_exposes_live_identity_and_null_when_deleted() {
         .unwrap();
     let payload = super::routes::catalog_user_payload(&conn, user_id).unwrap();
     assert!(payload.is_null(), "user dihapus harus menghasilkan null");
+}
+
+// --- Task R2: Cloudflare Tunnel & multi-endpoint QR ---
+
+#[test]
+fn extract_trycloudflare_url_parses_stderr_table_and_ignores_noise() {
+    let line = "|  https://toko-kasir-abc.trycloudflare.com  |";
+    assert_eq!(
+        super::tunnel::extract_trycloudflare_url(line),
+        Some("https://toko-kasir-abc.trycloudflare.com".to_string())
+    );
+    assert_eq!(
+        super::tunnel::extract_trycloudflare_url("https://foo.trycloudflare.com,"),
+        Some("https://foo.trycloudflare.com".to_string()),
+        "tanda baca di ujung dibuang"
+    );
+    for invalid in [
+        "https://kasir.toko.id",
+        "https://.trycloudflare.com",
+        "https://bad_domain.trycloudflare.com",
+        "https://foo.trycloudflare.com.evil.id",
+    ] {
+        assert_eq!(
+            super::tunnel::extract_trycloudflare_url(invalid),
+            None,
+            "{invalid} harus diabaikan"
+        );
+    }
+}
+
+#[test]
+fn validate_remote_url_accepts_origins_and_rejects_unsafe_forms() {
+    assert_eq!(
+        super::tunnel::validate_remote_url("https://kasir.example.com/"),
+        Ok("https://kasir.example.com".to_string())
+    );
+    assert_eq!(
+        super::tunnel::validate_remote_url("http://10.0.0.5:8080/"),
+        Ok("http://10.0.0.5:8080".to_string())
+    );
+    for bad in [
+        "https://kasir.example.com/path",
+        "https://kasir.example.com?x=1",
+        "https://kasir.example.com#frag",
+        "javascript:alert(1)",
+        "ftp://kasir.example.com",
+        " https://kasir.example.com",
+        "https://ka sir.example.com",
+        "https://",
+        "",
+    ] {
+        assert!(super::tunnel::validate_remote_url(bad).is_err(), "{bad} harus ditolak");
+    }
+}
+
+#[test]
+fn build_qr_endpoints_puts_lan_first_appends_remote_and_dedupes() {
+    let ips = vec![
+        "192.168.1.10".to_string(),
+        "192.168.1.11".to_string(),
+        "192.168.1.12".to_string(),
+        "192.168.1.13".to_string(),
+        "192.168.1.10".to_string(),
+    ];
+    let endpoints = crate::commands::lan_server_cmd::build_qr_endpoints(
+        &ips,
+        8080,
+        Some("https://toko.trycloudflare.com/"),
+    );
+    assert_eq!(
+        endpoints,
+        vec![
+            "http://192.168.1.10:8080".to_string(),
+            "http://192.168.1.11:8080".to_string(),
+            "http://192.168.1.12:8080".to_string(),
+            "https://toko.trycloudflare.com".to_string(),
+        ],
+        "maksimal 3 LAN dulu, lalu remote tanpa trailing slash"
+    );
+    assert!(endpoints.len() <= crate::lan_client::MAX_ENDPOINT_CANDIDATES);
+
+    let duplicate = crate::commands::lan_server_cmd::build_qr_endpoints(
+        &["192.168.1.10".to_string()],
+        8080,
+        Some("http://192.168.1.10:8080"),
+    );
+    assert_eq!(duplicate, vec!["http://192.168.1.10:8080".to_string()]);
+}
+
+#[test]
+fn save_remote_access_config_db_preserves_and_clears_token_without_leaking_it() {
+    let conn = test_db("remotecfg");
+    let token = "token-rahasia-r2-xyz";
+    let save = |mode: &str, url: Option<&str>, secret: Option<&str>, clear: bool| {
+        crate::commands::lan_server_cmd::save_remote_access_config_db(
+            &conn, mode, url, secret, clear,
+        )
+    };
+    let stored_token = || -> Option<String> {
+        conn.query_row(
+            "SELECT tunnel_token FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    save("named", Some("https://kasir.example.com"), Some(token), false).unwrap();
+    assert_eq!(stored_token().as_deref(), Some(token));
+
+    // Token diabaikan (None) harus dipertahankan; URL trailing slash dinormalisasi.
+    save("named", Some("https://kasir.example.com/"), None, false).unwrap();
+    assert_eq!(stored_token().as_deref(), Some(token));
+    let (mode, remote_url): (String, Option<String>) = conn
+        .query_row(
+            "SELECT tunnel_mode, remote_url FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(mode, "named");
+    assert_eq!(remote_url.as_deref(), Some("https://kasir.example.com"));
+
+    // Permintaan hapus eksplisit mengosongkan token.
+    save("off", None, None, true).unwrap();
+    assert_eq!(stored_token(), None);
+
+    assert!(save("bogus", None, None, false).is_err());
+    assert!(save("custom", Some("javascript:alert(1)"), None, false).is_err());
+
+    // DTO tidak punya field token, walau flag has_tunnel_token = true.
+    let view = TunnelStatusView {
+        installed: false,
+        binary_path: None,
+        status: "stopped".to_string(),
+        mode: "named".to_string(),
+        public_url: None,
+        remote_url,
+        has_tunnel_token: true,
+        last_error: None,
+    };
+    let json = serde_json::to_string(&view).unwrap();
+    assert!(!json.contains(token), "token mentah tidak boleh bocor ke JSON");
+    assert!(json.contains("\"has_tunnel_token\":true"));
 }
