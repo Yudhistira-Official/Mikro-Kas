@@ -1,3 +1,4 @@
+use crate::commands::lan_server_cmd::reject_client_write;
 use crate::db::DbState;
 use rand::Rng;
 use rusqlite::params;
@@ -543,6 +544,111 @@ mod tests {
             .unwrap();
         assert_eq!(user.username, "kasir1");
     }
+
+    /// Tambahkan tabel `app_runtime_config` minimal agar guard mode Client dapat diuji.
+    fn add_runtime_config(conn: &Connection, mode: &str) {
+        conn.execute_batch(
+            "CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mode TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_runtime_config (id, mode) VALUES (1, ?1)",
+            [mode],
+        )
+        .unwrap();
+    }
+
+    /// Request pembuatan user biasa (role kasir) untuk menguji jalur tulis.
+    fn req_kasir(username: &str) -> CreateUserRequest {
+        CreateUserRequest {
+            username: username.into(),
+            password: "rahasia123".into(),
+            nama_lengkap: Some("Kasir Uji".into()),
+            role: "kasir".into(),
+            questions: None,
+        }
+    }
+
+    #[test]
+    fn user_writes_reject_client_modes() {
+        for mode in ["client_pc", "client_mobile"] {
+            let conn = setup_test_db();
+            add_runtime_config(&conn, mode);
+
+            assert_eq!(
+                create_user_internal(&conn, req_kasir("kasir_client")).unwrap_err(),
+                "Perubahan ini hanya dapat dilakukan di Server Kasir.",
+                "create_user mode {mode}"
+            );
+            // Penolakan tidak boleh menyisakan baris user baru.
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "mode {mode} tidak boleh menulis baris user");
+
+            let hash = bcrypt::hash("rahasia123", 4).unwrap();
+            conn.execute(
+                "INSERT INTO users (username, password_hash, nama_lengkap, role, is_active)
+                 VALUES ('kasir1', ?1, 'Kasir', 'kasir', 1)",
+                rusqlite::params![hash],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+
+            let err = update_user_internal(
+                &conn,
+                UpdateUserRequest {
+                    id,
+                    nama_lengkap: Some("Nama Baru".into()),
+                    role: "kasir".into(),
+                    password: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err, "Perubahan ini hanya dapat dilakukan di Server Kasir.",
+                "update_user mode {mode}"
+            );
+
+            // Nama lama harus tetap utuh setelah penolakan.
+            let nama: String = conn
+                .query_row("SELECT nama_lengkap FROM users WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(nama, "Kasir", "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn user_writes_allowed_for_server_roles() {
+        for mode in ["standalone", "server"] {
+            let conn = setup_test_db();
+            add_runtime_config(&conn, mode);
+
+            let user = create_user_internal(&conn, req_kasir("kasir_server")).unwrap();
+            update_user_internal(
+                &conn,
+                UpdateUserRequest {
+                    id: user.id,
+                    nama_lengkap: Some("Nama Baru".into()),
+                    role: "kasir".into(),
+                    password: None,
+                },
+            )
+            .unwrap();
+
+            let nama: String = conn
+                .query_row("SELECT nama_lengkap FROM users WHERE id = ?1", [user.id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(nama, "Nama Baru", "mode {mode}");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -645,10 +751,12 @@ pub fn require_admin(auth: &State<AuthState>) -> Result<(), String> {
 
 /// Register new user with bcrypt password hash (internal logic)
 /// For admin users, at least 1 security question is required.
+/// Menolak penulisan di perangkat Client: data user hanya dikelola Server Kasir.
 pub fn create_user_internal(
     conn: &rusqlite::Connection,
     req: CreateUserRequest,
 ) -> Result<User, String> {
+    reject_client_write(conn)?;
     if req.username.len() < 3 {
         return Err("Username min 3 karakter".into());
     }
@@ -719,10 +827,12 @@ pub fn create_user(
 }
 
 /// Edit user account (admin only, internal logic)
+/// Menolak penulisan di perangkat Client: data user hanya dikelola Server Kasir.
 pub fn update_user_internal(
     conn: &rusqlite::Connection,
     req: UpdateUserRequest,
 ) -> Result<(), String> {
+    reject_client_write(conn)?;
     if !matches!(req.role.as_str(), "admin" | "supervisor" | "inventori" | "kasir") {
         return Err("Role tidak valid".into());
     }

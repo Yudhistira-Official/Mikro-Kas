@@ -1,3 +1,4 @@
+use crate::commands::lan_server_cmd::reject_client_write;
 use crate::db::DbState;
 /// PPN (Pajak Pertambahan Nilai) settings and calculation
 /// Modes: non (0%), exclude (added on top), include (extracted from price)
@@ -42,13 +43,32 @@ pub fn update_pajak_setting(
     ppn_mode: String,
     ppn_persen: f64,
 ) -> Result<(), String> {
-    if !["non", "exclude", "include"].contains(&ppn_mode.as_str()) {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    update_pajak_setting_internal(&conn, &ppn_mode, ppn_persen)
+}
+
+/// Validasi lalu simpan setelan PPN (jalur tulis yang sama dipakai command).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite.
+/// - `ppn_mode`: `"non"`, `"exclude"`, atau `"include"`.
+/// - `ppn_persen`: tarif PPN 0-100.
+///
+/// Returns:
+/// - `Ok(())` bila tersimpan.
+/// - `Err(String)` bila perangkat Client, mode/persen tidak valid, atau penulisan gagal.
+fn update_pajak_setting_internal(
+    conn: &rusqlite::Connection,
+    ppn_mode: &str,
+    ppn_persen: f64,
+) -> Result<(), String> {
+    reject_client_write(conn)?;
+    if !["non", "exclude", "include"].contains(&ppn_mode) {
         return Err("Mode PPN tidak valid (non/exclude/include)".into());
     }
     if ppn_persen < 0.0 || ppn_persen > 100.0 {
         return Err("PPN persen harus 0-100".into());
     }
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
     conn.execute(
         "UPDATE pajak_setting SET ppn_mode = ?1, ppn_persen = ?2, updated_at = datetime('now') WHERE id = 1",
         params![ppn_mode, ppn_persen],
@@ -93,4 +113,84 @@ pub fn hitung_ppn(state: State<DbState>, subtotal_taxable: f64) -> Result<PpnRes
         taxable_amount: subtotal_taxable,
         grand_total,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_pajak_setting_internal;
+    use rusqlite::Connection;
+
+    /// Pesan baku penolakan tulis dari perangkat Client (lihat `lan_server_cmd`).
+    const CLIENT_WRITE_ERR: &str = "Perubahan ini hanya dapat dilakukan di Server Kasir.";
+
+    /// DB uji minimal: `pajak_setting` + `app_runtime_config` untuk menguji guard mode.
+    fn setup_test_db(mode: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pajak_setting (
+                id INTEGER PRIMARY KEY DEFAULT 1,
+                ppn_mode TEXT NOT NULL DEFAULT 'non',
+                ppn_persen REAL NOT NULL DEFAULT 11.0,
+                updated_at TEXT DEFAULT (datetime('now'))
+            );
+            INSERT INTO pajak_setting (id, ppn_mode, ppn_persen) VALUES (1, 'non', 11.0);
+            CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mode TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO app_runtime_config (id, mode) VALUES (1, ?1)",
+            [mode],
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Baca (ppn_mode, ppn_persen) baris id = 1.
+    fn read_setting(conn: &Connection) -> (String, f64) {
+        conn.query_row(
+            "SELECT ppn_mode, ppn_persen FROM pajak_setting WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn update_pajak_setting_rejects_client_modes() {
+        for mode in ["client_pc", "client_mobile"] {
+            let conn = setup_test_db(mode);
+            assert_eq!(
+                update_pajak_setting_internal(&conn, "include", 12.0).unwrap_err(),
+                CLIENT_WRITE_ERR,
+                "mode {mode}"
+            );
+            // Penolakan tidak boleh mengubah baris yang ada.
+            assert_eq!(read_setting(&conn), ("non".to_string(), 11.0), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn update_pajak_setting_allowed_for_server_roles() {
+        for mode in ["standalone", "server"] {
+            let conn = setup_test_db(mode);
+            update_pajak_setting_internal(&conn, "include", 12.0).unwrap();
+            assert_eq!(read_setting(&conn), ("include".to_string(), 12.0), "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn update_pajak_setting_still_validates_input() {
+        let conn = setup_test_db("standalone");
+        assert_eq!(
+            update_pajak_setting_internal(&conn, "salah", 11.0).unwrap_err(),
+            "Mode PPN tidak valid (non/exclude/include)"
+        );
+        assert_eq!(
+            update_pajak_setting_internal(&conn, "non", 101.0).unwrap_err(),
+            "PPN persen harus 0-100"
+        );
+    }
 }
