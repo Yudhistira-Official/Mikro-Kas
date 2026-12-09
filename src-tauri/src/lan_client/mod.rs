@@ -520,7 +520,50 @@ pub async fn test_connection(base_url: &str) -> Result<ServerHealthResponse, Cli
         .map_err(|e| ClientError::server_unreachable(format!("Respons health tidak valid: {e}")))
 }
 
-/// Simpan IP/port server + mode setelah uji koneksi sukses.
+/// Simpan koneksi aktif beserta endpoint penuhnya (valid untuk HTTP/HTTPS).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+/// - `base_url`: origin tervalidasi (`http://`/`https://`).
+/// - `mode`: `client_pc`/`client_mobile`.
+/// - `store_name`: nama toko Server untuk UI legacy.
+///
+/// Returns:
+/// - `Ok(())` bila UPDATE berhasil.
+/// - `Err(String)` bila mode/URL tidak valid atau query gagal.
+///
+/// Side effects:
+/// - Menulis `active_endpoint_url`, `server_endpoints_json`, `server_ip`,
+///   `server_port`, `paired_server_name`, `mode`, `updated_at`.
+pub fn save_connection_with_endpoint(
+    conn: &Connection,
+    base_url: &str,
+    mode: &str,
+    store_name: &str,
+) -> Result<(), String> {
+    if !matches!(mode, "client_pc" | "client_mobile") {
+        return Err(format!("Mode client tidak valid: {mode}"));
+    }
+    let winner = normalize_endpoint_url(base_url, None)
+        .map_err(|error| error.message)?;
+    let (host, port) = endpoint_host_port(&winner)?;
+    let endpoints_json = serde_json::to_string(&[winner.clone()]).map_err(|e| e.to_string())?;
+
+    ensure_endpoint_columns(conn);
+    crate::db::ensure_runtime_config(conn);
+    conn.execute(
+        "UPDATE app_runtime_config
+         SET server_ip = ?1, server_port = ?2, mode = ?3, paired_server_name = ?4,
+             active_endpoint_url = ?5, server_endpoints_json = ?6,
+             updated_at = datetime('now')
+         WHERE id = 1",
+        params![host, port, mode, store_name, winner, endpoints_json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Simpan IP/port server + mode setelah uji koneksi sukses (API legacy).
 pub fn save_connection(
     conn: &Connection,
     server_ip: &str,

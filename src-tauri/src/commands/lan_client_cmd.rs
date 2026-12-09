@@ -23,6 +23,7 @@ fn snapshot(state: &DbState) -> Result<RuntimeSnapshot, String> {
 /// Cari endpoint alternatif yang sehat setelah endpoint aktif gagal jaringan.
 ///
 /// Parameters:
+/// - `app`: AppHandle untuk restart listener WS bila sedang aktif; `None` pada test.
 /// - `state`: DB state untuk menyimpan pemenang failover.
 /// - `runtime`: snapshot berisi daftar endpoint yang diketahui.
 /// - `failed_url`: endpoint yang baru saja gagal (dikecualikan).
@@ -33,7 +34,9 @@ fn snapshot(state: &DbState) -> Result<RuntimeSnapshot, String> {
 ///
 /// Side effects:
 /// - Menulis `active_endpoint_url`, `server_ip`, `server_port` bila failover sukses.
+/// - Me-restart listener WS yang sedang berjalan agar langsung memakai URL baru.
 async fn failover_endpoint(
+    app: Option<&AppHandle>,
     state: &DbState,
     runtime: &RuntimeSnapshot,
     failed_url: &str,
@@ -49,24 +52,43 @@ async fn failover_endpoint(
     let (winner, _) = lan_client::probe_endpoints_and_select(&alternates, None, true)
         .await
         .ok()?;
-    let conn = state.0.lock().ok()?;
-    if let Err(error) = lan_client::update_active_endpoint(&conn, &winner) {
-        eprintln!("LAN_CLIENT: gagal menyimpan failover endpoint: {error}");
-        return None;
+    {
+        let conn = state.0.lock().ok()?;
+        if let Err(error) = lan_client::update_active_endpoint(&conn, &winner) {
+            eprintln!("LAN_CLIENT: gagal menyimpan failover endpoint: {error}");
+            return None;
+        }
+    }
+    if let Some(app) = app {
+        if let (Ok(ws_url), Ok(token)) =
+            (lan_client::http_to_ws_url(&winner), runtime.token())
+        {
+            lan_client::ws_client::restart_if_running(app, ws_url, token.to_string());
+        }
     }
     Some(winner)
+}
+
+/// True hanya untuk kegagalan transport/timeout; status HTTP apa pun tidak retry.
+///
+/// Parameters:
+/// - `error`: error klien LAN dari percobaan pertama.
+fn is_retryable_transport_error(error: &ClientError) -> bool {
+    error.status.is_none()
 }
 
 /// Jalankan permintaan sekali, lalu retry satu kali ke endpoint alternatif hanya
 /// untuk kegagalan transport (`status == None`).
 ///
 /// Parameters:
+/// - `app`: AppHandle untuk restart WS saat failover; `None` pada test murni.
 /// - `request`: closure yang menerima URL owning dan menghasilkan future permintaan.
 ///
 /// Returns:
 /// - Hasil permintaan pertama bila sukses; hasil retry bila sukses; error terakhir.
 /// - Error HTTP (401/403/429/5xx) TIDAK pernah memicu failover.
 async fn with_failover<T, F, Fut>(
+    app: Option<&AppHandle>,
     state: &DbState,
     runtime: &RuntimeSnapshot,
     base_url: &str,
@@ -78,8 +100,8 @@ where
 {
     match request(base_url.to_string()).await {
         Ok(value) => Ok(value),
-        Err(error) if error.status.is_none() => {
-            if let Some(winner) = failover_endpoint(state, runtime, base_url).await {
+        Err(error) if is_retryable_transport_error(&error) => {
+            if let Some(winner) = failover_endpoint(app, state, runtime, base_url).await {
                 request(winner).await
             } else {
                 Err(error)
@@ -305,7 +327,6 @@ pub async fn test_and_save_server_connection(
     mode: String,
 ) -> Result<ServerHealthResponse, String> {
     let base_url = validate_server_address(&server_ip, port).map_err(|error| error.message)?;
-    let (host, effective_port) = lan_client::endpoint_host_port(&base_url)?;
     if !matches!(mode.as_str(), "client_pc" | "client_mobile") {
         return Err(format!("Mode client tidak valid: {mode}"));
     }
@@ -313,7 +334,7 @@ pub async fn test_and_save_server_connection(
         .await
         .map_err(|e| e.message)?;
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    lan_client::save_connection(&conn, &host, effective_port, &mode, &health.store_name)?;
+    lan_client::save_connection_with_endpoint(&conn, &base_url, &mode, &health.store_name)?;
     Ok(health)
 }
 
@@ -404,6 +425,7 @@ pub async fn verify_mobile_pairing_manual(
 
 #[tauri::command]
 pub async fn lan_login(
+    app: AppHandle,
     state: State<'_, DbState>,
     auth: State<'_, AuthState>,
     username: String,
@@ -413,7 +435,7 @@ pub async fn lan_login(
     let username = username.trim().to_string();
     let response = {
         let runtime = runtime.clone();
-        with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+        with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
             let runtime = runtime.clone();
             let username = username.clone();
             let password = password.clone();
@@ -490,7 +512,7 @@ pub async fn sync_catalog_from_server(
 ) -> Result<CatalogSyncSummary, String> {
     let runtime = snapshot(&state)?;
     let token = runtime.token()?.to_string();
-    let payload = with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+    let payload = with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
         let token = token.clone();
         async move { lan_client::fetch_catalog(&base_url, &token).await }
     })
@@ -529,6 +551,7 @@ pub async fn sync_catalog_from_server(
 
 #[tauri::command]
 pub async fn submit_client_transaction(
+    app: AppHandle,
     state: State<'_, DbState>,
     input: ClientTransactionInput,
 ) -> Result<ClientTransactionResult, String> {
@@ -537,7 +560,7 @@ pub async fn submit_client_transaction(
     let token = runtime.token()?.to_string();
 
     // Transport error mencoba failover dulu sebelum transaksi dimasukkan antrean offline.
-    let response = with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+    let response = with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
         let token = token.clone();
         let payload = payload.clone();
         async move { lan_client::post_transaction(&base_url, &token, &payload).await }
@@ -589,12 +612,13 @@ pub async fn trigger_offline_sync(state: State<'_, DbState>) -> Result<SyncBatch
 
 #[tauri::command]
 pub async fn fetch_monitoring_summary(
+    app: AppHandle,
     state: State<'_, DbState>,
     tanggal: Option<String>,
 ) -> Result<MonitoringSummary, String> {
     let runtime = snapshot(&state)?;
     let token = runtime.token()?.to_string();
-    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
         let token = token.clone();
         let tanggal = tanggal.clone();
         async move { lan_client::fetch_monitoring_summary(&base_url, &token, tanggal.as_deref()).await }
@@ -605,13 +629,14 @@ pub async fn fetch_monitoring_summary(
 
 #[tauri::command]
 pub async fn fetch_monitoring_transactions(
+    app: AppHandle,
     state: State<'_, DbState>,
     tanggal: Option<String>,
     kasir_id: Option<i64>,
 ) -> Result<MonitoringTransactionsPage, String> {
     let runtime = snapshot(&state)?;
     let token = runtime.token()?.to_string();
-    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
         let token = token.clone();
         let tanggal = tanggal.clone();
         async move {
@@ -625,12 +650,13 @@ pub async fn fetch_monitoring_transactions(
 
 #[tauri::command]
 pub async fn fetch_monitoring_transaction_detail(
+    app: AppHandle,
     state: State<'_, DbState>,
     transaksi_id: i64,
 ) -> Result<MonitoringTransactionDetail, String> {
     let runtime = snapshot(&state)?;
     let token = runtime.token()?.to_string();
-    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
         let token = token.clone();
         async move { lan_client::fetch_monitoring_detail(&base_url, &token, transaksi_id).await }
     })
@@ -640,11 +666,12 @@ pub async fn fetch_monitoring_transaction_detail(
 
 #[tauri::command]
 pub async fn fetch_monitoring_low_stock(
+    app: AppHandle,
     state: State<'_, DbState>,
 ) -> Result<Vec<LowStockItem>, String> {
     let runtime = snapshot(&state)?;
     let token = runtime.token()?.to_string();
-    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
         let token = token.clone();
         async move { lan_client::fetch_low_stock(&base_url, &token).await }
     })
@@ -667,4 +694,28 @@ pub fn connect_monitoring_ws(
 pub fn disconnect_monitoring_ws(app: AppHandle) -> Result<(), String> {
     lan_client::ws_client::stop(&app);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_retryable_transport_error;
+    use crate::lan_client::{ClientError, ClientErrorCode};
+
+    /// Hanya `status == None` yang boleh memicu failover; semua status HTTP tidak.
+    #[test]
+    fn failover_gating_only_allows_transport_errors() {
+        let transport = ClientError::network("jaringan putus");
+        assert_eq!(transport.status, None);
+        assert_eq!(transport.code, ClientErrorCode::ServerUnreachable);
+        assert!(is_retryable_transport_error(&transport));
+
+        for status in [400, 401, 403, 429, 500] {
+            let http_error = ClientError::http(status, "kesalahan HTTP");
+            assert_eq!(http_error.status, Some(status));
+            assert!(
+                !is_retryable_transport_error(&http_error),
+                "status {status} tidak boleh failover"
+            );
+        }
+    }
 }

@@ -5,9 +5,10 @@ use super::{
     apply_catalog, dedupe_candidate_endpoints, dedupe_candidate_ips, enforce_cached_session,
     estimate_offline_total, evaluate_cached_session, evaluate_server_id, http_to_ws_url,
     is_local_lan_endpoint, normalize_endpoint_url, probe_endpoints_and_select,
-    save_pairing_with_endpoints, update_active_endpoint, CachedSessionVerdict, ClientError,
-    ClientErrorCode, ClientItemInput, ClientTransactionInput, PairingQrPayload, RuntimeSnapshot,
-    ServerHealthResponse, ServerIdDecision, MAX_ENDPOINT_CANDIDATES,
+    save_connection_with_endpoint, save_pairing_with_endpoints, update_active_endpoint,
+    CachedSessionVerdict, ClientError, ClientErrorCode, ClientItemInput, ClientTransactionInput,
+    PairingQrPayload, RuntimeSnapshot, ServerHealthResponse, ServerIdDecision,
+    MAX_ENDPOINT_CANDIDATES,
 };
 use crate::commands::user_cmd::{AuthState, User};
 use rusqlite::Connection;
@@ -899,6 +900,31 @@ async fn probe_endpoints_falls_back_to_remote_after_lan_hangs() {
     );
     lan_task.abort();
     remote_task.abort();
+}
+
+#[test]
+fn save_connection_with_endpoint_preserves_https_scheme() {
+    let conn = test_db("connection_https");
+    save_connection_with_endpoint(
+        &conn,
+        "https://kasir.toko.id:8443",
+        "client_pc",
+        "Toko Uji",
+    )
+    .unwrap();
+    let snapshot = RuntimeSnapshot::read(&conn).unwrap();
+    assert_eq!(snapshot.base_url().unwrap(), "https://kasir.toko.id:8443");
+    assert_eq!(
+        snapshot.ws_url().unwrap(),
+        "wss://kasir.toko.id:8443/ws/events"
+    );
+    assert_eq!(snapshot.server_ip.as_deref(), Some("kasir.toko.id"));
+    assert_eq!(snapshot.server_port, 8443);
+    assert_eq!(
+        snapshot.active_endpoint_url.as_deref(),
+        Some("https://kasir.toko.id:8443")
+    );
+    assert_eq!(snapshot.all_endpoints()[0], "https://kasir.toko.id:8443");
 }
 
 #[test]

@@ -8,6 +8,7 @@
 //! `lan-ws-status`.
 
 use futures_util::StreamExt;
+use crate::lan_client::RuntimeSnapshot;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,6 +52,18 @@ impl MonitoringWsHandle {
         }
         flag
     }
+
+    /// Hapus flag stop bila masih menunjuk ke thread yang sedang berakhir.
+    fn clear(&self, flag: &Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.stop.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, flag))
+            {
+                *guard = None;
+            }
+        }
+    }
 }
 
 pub fn start(app: &AppHandle, url: String, token: String) -> Result<(), String> {
@@ -65,6 +78,8 @@ pub fn start(app: &AppHandle, url: String, token: String) -> Result<(), String> 
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
+                    // Flag stop dipasang sebelum thread dibuat; bersihkan bila thread gagal start.
+                    app.state::<MonitoringWsHandle>().clear(&stop);
                     let _ = app.emit(
                         "lan-ws-status",
                         json!({ "status": "error", "message": error.to_string() }),
@@ -84,10 +99,68 @@ pub fn stop(app: &AppHandle) {
     }
 }
 
+/// True bila listener monitoring WS sedang berjalan.
+///
+/// Parameters:
+/// - `app`: AppHandle Tauri yang mengelola [`MonitoringWsHandle`].
+///
+/// Returns:
+/// - `true` bila flag stop terpasang dan belum diminta berhenti.
+pub fn is_running(app: &AppHandle) -> bool {
+    app.try_state::<MonitoringWsHandle>()
+        .and_then(|handle| handle.stop.lock().ok().map(|guard| {
+            guard
+                .as_ref()
+                .is_some_and(|flag| !flag.load(Ordering::SeqCst))
+        }))
+        .unwrap_or(false)
+}
+
+/// Restart listener WS hanya bila sedang berjalan (dipakai setelah failover).
+///
+/// Parameters:
+/// - `url`: URL WS terbaru hasil `RuntimeSnapshot::ws_url()`.
+/// - `token`: token sesi aktif.
+///
+/// Side effects:
+/// - Menghentikan listener lama dan memulai thread baru bila sedang aktif.
+/// - Tidak melakukan apa pun bila WS tidak aktif.
+pub fn restart_if_running(app: &AppHandle, url: String, token: String) {
+    if !is_running(app) {
+        return;
+    }
+    if let Err(error) = start(app, url, token) {
+        eprintln!("LAN_CLIENT: gagal restart WS setelah failover: {error}");
+    }
+}
+
+/// Ambil URL WS terbaru dari DB; jatuh ke URL awal bila DB tidak terbaca.
+///
+/// Parameters:
+/// - `fallback`: URL WS yang dipakai saat `connect_monitoring_ws` dipanggil.
+///
+/// Returns:
+/// - URL dari `active_endpoint_url` terbaru bila tersedia, selain itu `fallback`.
+fn current_ws_url(app: &AppHandle, fallback: &str) -> String {
+    if let Some(state) = app.try_state::<crate::db::DbState>() {
+        if let Ok(conn) = state.0.lock() {
+            if let Ok(runtime) = RuntimeSnapshot::read(&conn) {
+                if let Ok(url) = runtime.ws_url() {
+                    return url;
+                }
+            }
+        }
+    }
+    fallback.to_string()
+}
+
 async fn run_loop(app: AppHandle, url: String, token: String, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         let _ = app.emit("lan-ws-status", json!({ "status": "connecting" }));
-        match connect(&url, &token).await {
+        // Baca ulang endpoint aktif setiap reconnect: failover mengubah DB tanpa
+        // memanggil ulang `connect_monitoring_ws` dari frontend.
+        let target_url = current_ws_url(&app, &url);
+        match connect(&target_url, &token).await {
             Ok(stream) => {
                 let _ = app.emit("lan-ws-status", json!({ "status": "connected" }));
                 if let Err(message) = pump(&app, stream, stop.clone()).await {
@@ -99,6 +172,9 @@ async fn run_loop(app: AppHandle, url: String, token: String, stop: Arc<AtomicBo
             }
             Err(ConnectError::Unauthorized(message)) => {
                 // Sesi/perangkat dicabut Server: berhenti total, jangan reconnect tiap 5 detik.
+                if let Some(handle) = app.try_state::<MonitoringWsHandle>() {
+                    handle.clear(&stop);
+                }
                 let _ = app.emit(
                     "lan-ws-status",
                     json!({ "status": "unauthorized", "message": message }),
