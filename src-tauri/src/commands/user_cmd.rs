@@ -10,7 +10,10 @@ use tauri::State;
 
 pub struct AuthState(pub Mutex<Option<User>>);
 
-fn bootstrap_password_requires_change(username: &str, password: &str) -> bool {
+/// True bila admin masih memakai password default pabrik (`admin`/`admin`).
+///
+/// Dipakai bersama oleh login lokal dan login LAN agar keduanya menolak kredensial default.
+pub(crate) fn bootstrap_password_requires_change(username: &str, password: &str) -> bool {
     username == "admin" && password == "admin"
 }
 
@@ -496,6 +499,50 @@ mod tests {
         let stored_kasir = get_security_questions_internal(&conn, kasir_id).unwrap();
         assert!(stored_kasir.is_empty());
     }
+
+    #[test]
+    fn login_refused_when_runtime_mode_is_client_pc() {
+        let conn = setup_test_db();
+        // Client PC memakai sesi cache dari Server; password lokal harus ditolak.
+        conn.execute_batch(
+            "CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mode TEXT NOT NULL DEFAULT 'standalone'
+            );
+            INSERT INTO app_runtime_config (id, mode) VALUES (1, 'client_pc');",
+        )
+        .unwrap();
+        let hash = bcrypt::hash("rahasia123", 4).unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, nama_lengkap, role, is_active)
+             VALUES ('admin', ?1, 'Admin', 'admin', 1)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+        let auth = AuthState(Mutex::new(None));
+
+        let err = login_user_internal(&conn, &auth, "admin".to_string(), "rahasia123".to_string())
+            .unwrap_err();
+        assert!(err.contains("Client PC"), "pesan harus mengarahkan ke Server: {err}");
+        assert!(auth.0.lock().unwrap().is_none(), "sesi lokal tidak boleh terbentuk");
+    }
+
+    #[test]
+    fn login_still_works_when_runtime_config_table_is_absent() {
+        // DB lama/test tanpa tabel app_runtime_config tidak boleh ikut terblokir.
+        let conn = setup_test_db();
+        let hash = bcrypt::hash("rahasia123", 4).unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, nama_lengkap, role, is_active)
+             VALUES ('kasir1', ?1, 'Kasir', 'kasir', 1)",
+            rusqlite::params![hash],
+        )
+        .unwrap();
+        let auth = AuthState(Mutex::new(None));
+        let user = login_user_internal(&conn, &auth, "kasir1".to_string(), "rahasia123".to_string())
+            .unwrap();
+        assert_eq!(user.username, "kasir1");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -757,12 +804,37 @@ pub fn login_user(
     login_user_internal(&conn, &auth, username, password)
 }
 
+/// Cek mode runtime `client_pc` secara defensif.
+///
+/// Returns:
+/// - `true` hanya bila tabel `app_runtime_config` ada dan mode-nya `client_pc`.
+///
+/// DB lama/test tanpa tabel runtime config dianggap bukan Client PC (mode lokal tetap jalan).
+fn runtime_mode_is_client_pc(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT mode FROM app_runtime_config WHERE id = 1",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .map(|mode| mode == "client_pc")
+    .unwrap_or(false)
+}
+
 pub fn login_user_internal(
     conn: &rusqlite::Connection,
     auth: &AuthState,
     username: String,
     password: String,
 ) -> Result<User, String> {
+    // Client PC mengautentikasi lewat Server (atau sesi cache); password lokal ditolak
+    // agar kredensial tidak divergen dari Server.
+    if runtime_mode_is_client_pc(conn) {
+        return Err(
+            "Mode Client PC: login password lokal dinonaktifkan. Autentikasi lewat Server atau gunakan sesi tersimpan."
+                .to_string(),
+        );
+    }
+
     let mut stmt = conn.prepare(
         "SELECT id, username, password_hash, nama_lengkap, role, is_active FROM users WHERE username = ?1"
     ).map_err(|e| e.to_string())?;

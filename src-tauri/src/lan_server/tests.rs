@@ -2,8 +2,16 @@
 
 use super::auth::{self, LoginRequest, PairingVerifyRequest};
 use super::events::WsClientRegistry;
+use super::{
+    rank_interfaces, select_candidate_ips, validate_server_start_preconditions,
+    InboundAttemptTracker, LastLanError,
+};
+use crate::lan_types::NetworkInterface;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use rusqlite::{params, Connection};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::net::IpAddr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn test_db(label: &str) -> Connection {
     let stamp = SystemTime::now()
@@ -22,7 +30,45 @@ fn test_db(label: &str) -> Connection {
         [],
     )
     .expect("seed toko");
+    // Mayoritas test memodelkan Server yang sudah melewati wizard; test gerbang setup
+    // awal menurunkan flag ini kembali ke 0 secara eksplisit.
+    conn.execute(
+        "UPDATE app_runtime_config SET setup_completed = 1 WHERE id = 1",
+        [],
+    )
+    .expect("seed setup_completed");
     conn
+}
+
+/// Set mode + status wizard pada baris runtime config tunggal.
+fn set_runtime(conn: &Connection, mode: &str, setup_completed: i64) {
+    conn.execute(
+        "UPDATE app_runtime_config SET mode = ?1, setup_completed = ?2 WHERE id = 1",
+        params![mode, setup_completed],
+    )
+    .expect("update app_runtime_config");
+}
+
+/// Ganti akun `admin` dengan hash password tertentu (dan status aktifnya).
+fn set_admin(conn: &Connection, password: &str, is_active: i64) {
+    conn.execute("DELETE FROM users WHERE username = 'admin'", [])
+        .expect("hapus admin lama");
+    let hash = bcrypt::hash(password, 4).expect("bcrypt admin");
+    conn.execute(
+        "INSERT INTO users (username, password_hash, nama_lengkap, role, is_active)
+         VALUES ('admin', ?1, 'Admin', 'admin', ?2)",
+        params![hash, is_active],
+    )
+    .expect("seed admin");
+}
+
+/// Peringkatkan fixture adapter lewat jalur pure tanpa menyentuh OS.
+fn interfaces(entries: &[(&str, &str)]) -> Vec<NetworkInterface> {
+    let raw: Vec<(String, IpAddr)> = entries
+        .iter()
+        .map(|(name, ip)| (name.to_string(), ip.parse().expect("IP fixture valid")))
+        .collect();
+    rank_interfaces(raw, None)
 }
 
 fn seed_user(conn: &Connection, username: &str, password: &str, role: &str) -> i64 {
@@ -488,4 +534,336 @@ fn catalog_since_filters_products_and_rejects_invalid_format() {
 
     let error = super::routes::parse_since(Some("bukan-tanggal")).unwrap_err();
     assert_eq!(error.status, 400, "format since invalid wajib 400");
+}
+
+// --- Slice 1: peringkat antarmuka, packing kandidat, tracker inbound, preconditions ---
+
+#[test]
+fn rank_interfaces_promotes_default_route_physical_and_orders_virtual_last() {
+    let raw: Vec<(String, IpAddr)> = vec![
+        ("MuMuVMM".to_string(), "192.168.56.1".parse().unwrap()),
+        ("vEthernet (WSL)".to_string(), "172.20.0.1".parse().unwrap()),
+        ("Hyper-V".to_string(), "172.17.0.1".parse().unwrap()),
+        ("WireGuard".to_string(), "10.8.0.2".parse().unwrap()),
+        ("Ethernet".to_string(), "192.168.1.10".parse().unwrap()),
+        ("Wi-Fi".to_string(), "192.168.1.20".parse().unwrap()),
+        ("Loopback".to_string(), "127.0.0.1".parse().unwrap()),
+        ("LinkLocal".to_string(), "169.254.10.10".parse().unwrap()),
+        ("IPv6".to_string(), "fe80::1".parse().unwrap()),
+    ];
+    let ranked = rank_interfaces(raw, Some("192.168.1.20".parse().unwrap()));
+
+    // Klasifikasi hanya mengurutkan: semua adapter IPv4 valid tetap disertakan.
+    assert_eq!(ranked.len(), 6, "loopback/link-local/IPv6 dibuang, virtual tetap ikut");
+    assert_eq!(ranked[0].name, "Wi-Fi", "default route menang");
+    assert!(ranked[0].is_primary && !ranked[0].is_virtual);
+    assert_eq!(ranked[1].name, "Ethernet", "fisik lain menyusul");
+    assert!(!ranked[1].is_primary);
+    let virtual_names: Vec<&str> = ranked[2..].iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        virtual_names,
+        vec!["Hyper-V", "MuMuVMM", "vEthernet (WSL)", "WireGuard"],
+        "virtual/VPN di belakang dengan urutan deterministik"
+    );
+    assert!(ranked[2..].iter().all(|i| i.is_virtual));
+    assert_eq!(
+        ranked.iter().filter(|i| i.is_primary).count(),
+        1,
+        "hanya index 0 yang primary"
+    );
+}
+
+#[test]
+fn rank_interfaces_virtual_only_fallback_keeps_virtual_flag() {
+    let raw: Vec<(String, IpAddr)> = vec![
+        ("MuMuVMM".to_string(), "192.168.56.1".parse().unwrap()),
+        ("vEthernet (WSL)".to_string(), "172.20.0.1".parse().unwrap()),
+    ];
+    let ranked = rank_interfaces(raw, None);
+    assert_eq!(ranked.len(), 2);
+    assert!(
+        ranked[0].is_primary && ranked[0].is_virtual,
+        "fallback virtual-only tetap menandai is_virtual = true"
+    );
+    assert!(ranked.iter().all(|i| i.is_virtual));
+}
+
+#[test]
+fn rank_interfaces_deduplicates_ip_preferring_physical_name() {
+    let raw: Vec<(String, IpAddr)> = vec![
+        ("MuMuVMM".to_string(), "192.168.1.50".parse().unwrap()),
+        ("Ethernet".to_string(), "192.168.1.50".parse().unwrap()),
+    ];
+    let ranked = rank_interfaces(raw, None);
+    assert_eq!(ranked.len(), 1, "IP duplikat digabung");
+    assert_eq!(ranked[0].name, "Ethernet", "nama fisik dipertahankan");
+    assert!(!ranked[0].is_virtual && ranked[0].is_primary);
+}
+
+#[test]
+fn rank_interfaces_classifies_known_virtual_subnets_and_name_hints() {
+    let raw: Vec<(String, IpAddr)> = vec![
+        ("Adapter A".to_string(), "172.17.0.5".parse().unwrap()),
+        ("Adapter B".to_string(), "192.168.56.7".parse().unwrap()),
+        ("Ethernet 2".to_string(), "192.168.1.10".parse().unwrap()),
+    ];
+    let ranked = rank_interfaces(raw, None);
+    assert_eq!(ranked[0].name, "Ethernet 2");
+    assert!(!ranked[0].is_virtual);
+    assert!(
+        ranked[1..].iter().all(|i| i.is_virtual),
+        "subnet Docker 172.17.x dan VirtualBox 192.168.56.x dianggap virtual"
+    );
+}
+
+#[test]
+fn select_candidate_ips_packs_physical_first_then_virtual_up_to_cap() {
+    let ranked = interfaces(&[
+        ("Wi-Fi", "192.168.1.20"),
+        ("Ethernet", "192.168.1.10"),
+        ("MuMuVMM", "192.168.56.1"),
+        ("vEthernet (WSL)", "172.20.0.1"),
+        ("Hyper-V", "172.17.0.1"),
+        ("WireGuard", "10.8.0.2"),
+    ]);
+    let ips = select_candidate_ips(&ranked, None, 4);
+    assert_eq!(ips.len(), 4, "dibatasi max_count");
+    // Tanpa default route, urutan fisik deterministik menurut nama: Ethernet lalu Wi-Fi.
+    assert_eq!(ips[0], "192.168.1.10");
+    assert_eq!(ips[1], "192.168.1.20");
+    assert!(
+        ips[2..]
+            .iter()
+            .all(|ip| ranked.iter().any(|i| &i.ip == ip && i.is_virtual)),
+        "slot sisa diisi virtual, bukan menggusur fisik"
+    );
+}
+
+#[test]
+fn select_candidate_ips_puts_explicit_selection_first_and_keeps_cap() {
+    let ranked = interfaces(&[
+        ("Wi-Fi", "192.168.1.20"),
+        ("Ethernet", "192.168.1.10"),
+        ("MuMuVMM", "192.168.56.1"),
+    ]);
+    let ips = select_candidate_ips(&ranked, Some(" 192.168.1.10 "), 2);
+    assert_eq!(
+        ips,
+        vec!["192.168.1.10".to_string(), "192.168.1.20".to_string()],
+        "pilihan eksplisit di depan lalu fisik lain"
+    );
+    assert!(select_candidate_ips(&ranked, None, 0).is_empty());
+}
+
+#[test]
+fn inbound_attempt_tracker_caps_recent_dedupes_and_counts_distinct_ips() {
+    let tracker = InboundAttemptTracker::new();
+    let base = Instant::now();
+    tracker.record_inbound_attempt_at("192.168.1.20", "health", base);
+    // Retry < 1 detik dari IP yang sama tidak boleh menggelembungkan hitungan.
+    tracker.record_inbound_attempt_at("192.168.1.20", "health", base + Duration::from_millis(500));
+    let deduped = tracker.inbound_attempts_summary();
+    assert_eq!(deduped.recent.len(), 1);
+    assert_eq!(deduped.attempts_since_qr_generated, 1);
+    assert_eq!(deduped.distinct_ips_since_qr, 1);
+
+    for i in 0..12 {
+        let ip = format!("10.0.0.{i}");
+        tracker.record_inbound_attempt_at(&ip, "health", base + Duration::from_secs(2 + i * 2));
+    }
+    let summary = tracker.inbound_attempts_summary();
+    assert_eq!(summary.recent.len(), 10, "ring buffer dibatasi 10 entri");
+    assert_eq!(summary.recent[0].ip, "10.0.0.11", "terbaru lebih dulu");
+    assert_eq!(summary.attempts_since_qr_generated, 13);
+    assert_eq!(summary.distinct_ips_since_qr, 13);
+
+    tracker.reset_inbound_attempts();
+    let reset = tracker.inbound_attempts_summary();
+    assert_eq!(reset.recent.len(), 0);
+    assert_eq!(reset.distinct_ips_since_qr, 0);
+    assert_eq!(reset.attempts_since_qr_generated, 0);
+}
+
+#[test]
+fn last_lan_error_slot_sets_and_clears() {
+    let slot = LastLanError::default();
+    assert_eq!(slot.get(), None);
+    slot.set(Some("port 8080 dipakai".to_string()));
+    assert_eq!(slot.get().as_deref(), Some("port 8080 dipakai"));
+    slot.set(None);
+    assert_eq!(slot.get(), None);
+}
+
+#[test]
+fn validate_server_start_preconditions_rejects_wrong_mode_or_incomplete_setup() {
+    let conn = test_db("precondmode");
+
+    set_runtime(&conn, "standalone", 1);
+    set_admin(&conn, "rahasia123", 1);
+    let wrong_mode = validate_server_start_preconditions(&conn).unwrap_err();
+    assert!(wrong_mode.contains("server"), "pesan harus menyebut mode server: {wrong_mode}");
+
+    set_runtime(&conn, "server", 0);
+    let incomplete = validate_server_start_preconditions(&conn).unwrap_err();
+    assert!(
+        incomplete.contains("Pengaturan awal"),
+        "pesan harus menyebut pengaturan awal: {incomplete}"
+    );
+}
+
+#[test]
+fn validate_server_start_preconditions_rejects_default_or_missing_admin_password() {
+    let conn = test_db("precondadmin");
+    set_runtime(&conn, "server", 1);
+
+    set_admin(&conn, "admin", 1);
+    let default_pw = validate_server_start_preconditions(&conn).unwrap_err();
+    assert!(
+        default_pw.contains("default"),
+        "password default admin/admin wajib ditolak: {default_pw}"
+    );
+
+    set_admin(&conn, "rahasia123", 0);
+    let inactive = validate_server_start_preconditions(&conn).unwrap_err();
+    assert!(inactive.contains("tidak aktif"), "admin nonaktif ditolak: {inactive}");
+
+    conn.execute("DELETE FROM users WHERE username = 'admin'", []).unwrap();
+    let missing = validate_server_start_preconditions(&conn).unwrap_err();
+    assert!(missing.contains("admin"), "admin hilang ditolak: {missing}");
+}
+
+#[test]
+fn validate_server_start_preconditions_accepts_configured_server_with_strong_password() {
+    let conn = test_db("precondok");
+    set_runtime(&conn, "server", 1);
+    set_admin(&conn, "rahasia123", 1);
+    assert_eq!(validate_server_start_preconditions(&conn), Ok(()));
+}
+
+// --- Slice 1: route gates, error body, dan health payload ---
+
+#[test]
+fn pairing_verify_returns_503_when_setup_incomplete() {
+    let conn = test_db("pair503");
+    set_runtime(&conn, "server", 0);
+    let (token, _expires) = auth::create_pairing_token(&conn, None, 300).unwrap();
+    let error = super::routes::verify_pairing_gated(
+        &conn,
+        &PairingVerifyRequest {
+            pairing_token: token,
+            device_id: "hp-1".into(),
+            device_name: "HP Admin".into(),
+        },
+        Some("192.168.1.10"),
+    )
+    .unwrap_err();
+    assert_eq!(error.status, 503, "setup belum selesai wajib HTTP 503");
+    assert!(error.message.contains("pengaturan awal"));
+}
+
+#[tokio::test]
+async fn too_many_requests_carries_retry_after_seconds_in_json_body() {
+    let response =
+        super::ApiError::too_many_requests_with_retry("Terlalu banyak percobaan", 42)
+            .into_response();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["retry_after_seconds"], 42);
+    assert_eq!(body["error"], "Terlalu banyak percobaan");
+
+    // Tanpa retry, field tidak boleh muncul (backward-compatible).
+    let plain = super::ApiError::too_many_requests("tanpa retry").into_response();
+    let bytes = axum::body::to_bytes(plain.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(body.get("retry_after_seconds").is_none());
+}
+
+#[test]
+fn health_payload_exposes_server_id_without_network_or_inbound_details() {
+    let conn = test_db("health");
+    conn.execute(
+        "UPDATE app_runtime_config SET server_instance_id = 'srv-abc' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let payload = super::routes::health_payload(&conn).unwrap();
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["store_name"], "Toko Uji");
+    assert_eq!(payload["server_id"], "srv-abc");
+    for forbidden in [
+        "interfaces",
+        "candidate_ips",
+        "local_ips",
+        "inbound",
+        "recent",
+        "distinct_ips_since_qr",
+    ] {
+        assert!(
+            payload.get(forbidden).is_none(),
+            "/api/health tidak boleh mengekspos {forbidden}"
+        );
+    }
+}
+
+// --- Slice 1: rate limiter dan gerbang login LAN ---
+
+#[test]
+fn rate_limiter_reports_retry_after_from_oldest_failure_in_window() {
+    let limiter = auth::RateLimiter::new();
+    let base = Instant::now();
+    for _ in 0..10 {
+        limiter.record_failure_at("10.0.0.1", base);
+    }
+    assert!(limiter.allow_at("10.0.0.1", base).is_err(), "batas 10 tercapai");
+    assert_eq!(
+        limiter.allow_at("10.0.0.1", base + Duration::from_secs(100)).unwrap_err(),
+        200,
+        "retry = 300 - umur kegagalan tertua"
+    );
+    assert_eq!(
+        limiter.allow_at("10.0.0.1", base + Duration::from_secs(299)).unwrap_err(),
+        1,
+        "retry minimal 1 detik"
+    );
+    assert!(
+        limiter.allow_at("10.0.0.1", base + Duration::from_secs(301)).is_ok(),
+        "entri di luar jendela 300s dipangkas"
+    );
+    assert!(limiter.allow("10.0.0.2").is_ok(), "IP lain tidak terpengaruh");
+}
+
+#[test]
+fn login_lan_rejects_generic_401_when_setup_incomplete_or_default_password() {
+    let conn = test_db("loginguard");
+    set_admin(&conn, "admin", 1);
+    seed_user(&conn, "admin1", "rahasia123", "admin");
+    conn.execute(
+        "INSERT INTO lan_paired_devices
+             (device_id, device_name, device_type, device_secret_hash)
+         VALUES ('hp-1', 'HP Admin', 'client_mobile', ?1)",
+        params![auth::sha256_hex("ds_benar")],
+    )
+    .unwrap();
+
+    // Wizard belum selesai: kredensial benar pun harus 401 generik.
+    set_runtime(&conn, "server", 0);
+    let incomplete = login_lan(
+        &conn,
+        &login_req("admin1", "rahasia123", "hp-1", Some("ds_benar")),
+    )
+    .unwrap_err();
+    assert_eq!(incomplete.status, 401);
+    assert_eq!(incomplete.message, "Username atau password salah");
+
+    // Password default admin/admin tidak boleh lolos lewat LAN HTTP.
+    set_runtime(&conn, "server", 1);
+    let default_pw = login_lan(&conn, &login_req("admin", "admin", "hp-1", Some("ds_benar")))
+        .unwrap_err();
+    assert_eq!(default_pw.status, 401);
+    assert_eq!(default_pw.message, "Username atau password salah");
 }

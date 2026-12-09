@@ -61,6 +61,10 @@ pub fn is_expired(expires_at: &str) -> bool {
     true
 }
 
+/// Jendela geser rate limit (5 menit) dan batas kegagalan per IP.
+const RATE_WINDOW: Duration = Duration::from_secs(300);
+const RATE_MAX_FAILURES: usize = 10;
+
 /// Rate limiter in-memory: maksimal 10 percobaan gagal per IP per 5 menit.
 pub struct RateLimiter {
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
@@ -73,25 +77,45 @@ impl RateLimiter {
         }
     }
 
-    fn prune(entries: &mut Vec<Instant>) {
-        entries.retain(|instant| instant.elapsed() < Duration::from_secs(300));
+    fn prune_at(entries: &mut Vec<Instant>, now: Instant) {
+        entries.retain(|instant| now.saturating_duration_since(*instant) < RATE_WINDOW);
     }
 
-    pub fn allow(&self, ip: &str) -> bool {
+    /// Cek izin pada waktu sekarang; `Err(detik)` = berapa lama klien harus menunggu.
+    pub fn allow(&self, ip: &str) -> Result<(), u64> {
+        self.allow_at(ip, Instant::now())
+    }
+
+    /// Varian deterministik untuk unit test (waktu acuan dapat dikendalikan).
+    pub(crate) fn allow_at(&self, ip: &str, now: Instant) -> Result<(), u64> {
         let mut map = match self.attempts.lock() {
             Ok(map) => map,
-            Err(_) => return false,
+            Err(_) => return Err(1),
         };
         let entries = map.entry(ip.to_string()).or_default();
-        Self::prune(entries);
-        entries.len() < 10
+        Self::prune_at(entries, now);
+        if entries.len() < RATE_MAX_FAILURES {
+            return Ok(());
+        }
+        // Kegagalan tertua menentukan kapan slot pertama kembali bebas.
+        let oldest = match entries.first() {
+            Some(instant) => *instant,
+            None => return Ok(()),
+        };
+        let elapsed = now.saturating_duration_since(oldest).as_secs();
+        Err(RATE_WINDOW.as_secs().saturating_sub(elapsed).max(1))
     }
 
     pub fn record_failure(&self, ip: &str) {
+        self.record_failure_at(ip, Instant::now());
+    }
+
+    /// Catat kegagalan pada waktu tertentu (dipakai unit test sliding window).
+    pub(crate) fn record_failure_at(&self, ip: &str, now: Instant) {
         if let Ok(mut map) = self.attempts.lock() {
             let entries = map.entry(ip.to_string()).or_default();
-            Self::prune(entries);
-            entries.push(Instant::now());
+            Self::prune_at(entries, now);
+            entries.push(now);
         }
     }
 }
@@ -342,6 +366,30 @@ pub fn login_lan(
     }
     if !matches!(req.device_type.as_str(), "client_pc" | "client_mobile") {
         return Err(ApiError::bad_request("device_type tidak valid"));
+    }
+
+    // Gerbang keamanan LAN: wizard wajib selesai dan password default pabrik tidak boleh
+    // dipakai. Alasan spesifik hanya dicatat server-side; klien selalu mendapat 401 generik.
+    let setup_completed: i64 = conn
+        .query_row(
+            "SELECT setup_completed FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if setup_completed == 0 {
+        eprintln!(
+            "LAN_AUTH: login ditolak, setup_completed = 0 (user '{}')",
+            req.username.trim()
+        );
+        return Err(ApiError::unauthorized("Username atau password salah"));
+    }
+    if crate::commands::user_cmd::bootstrap_password_requires_change(
+        req.username.trim(),
+        &req.password,
+    ) {
+        eprintln!("LAN_AUTH: login ditolak, password admin masih default ('admin')");
+        return Err(ApiError::unauthorized("Username atau password salah"));
     }
 
     let row: Option<(i64, String, String, Option<String>, String, i64)> = conn

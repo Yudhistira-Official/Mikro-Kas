@@ -15,7 +15,60 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 
-const LOGO_MAX_BYTES: u64 = 200 * 1024;
+/// Payload `/api/health` (tanpa daftar antarmuka/log inbound agar tidak bocor ke LAN).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite untuk membaca nama toko dan `server_instance_id`.
+///
+/// Returns:
+/// - JSON `{status, app, version, store_name, server_id, server_time}`.
+pub(crate) fn health_payload(conn: &Connection) -> Result<Value, ApiError> {
+    let store_name = auth::store_name(conn);
+    // Kolom bisa belum ada pada DB sangat lama; health tetap harus menjawab.
+    let server_id: Option<String> = conn
+        .query_row(
+            "SELECT server_instance_id FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten();
+    Ok(json!({
+        "status": "ok",
+        "app": "mikrokas",
+        "version": auth::SERVER_VERSION,
+        "store_name": store_name,
+        "server_id": server_id,
+        "server_time": chrono::Utc::now().to_rfc3339(),
+    }))
+}
+
+/// Pastikan wizard setup selesai sebelum pairing diterima (HTTP 503 bila belum).
+pub(crate) fn ensure_setup_completed(conn: &Connection) -> Result<(), ApiError> {
+    let setup_completed: i64 = conn
+        .query_row(
+            "SELECT setup_completed FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if setup_completed == 0 {
+        return Err(ApiError::service_unavailable(
+            "Server belum menyelesaikan pengaturan awal",
+        ));
+    }
+    Ok(())
+}
+
+/// Verifikasi pairing setelah gerbang setup awal (dipisah agar bisa diuji tanpa Axum).
+pub(crate) fn verify_pairing_gated(
+    conn: &Connection,
+    req: &PairingVerifyRequest,
+    client_ip: Option<&str>,
+) -> Result<auth::PairingVerifyResponse, ApiError> {
+    ensure_setup_completed(conn)?;
+    auth::verify_pairing(conn, req, client_ip)
+}
 
 pub fn build_router(state: LanServerState) -> Router {
     let cors = tower_http::cors::CorsLayer::permissive();
@@ -69,15 +122,14 @@ fn require_role(session: &SessionAuth, allowed: &[&str]) -> Result<(), ApiError>
     }
 }
 
-async fn health(State(state): State<LanServerState>) -> Result<Json<Value>, ApiError> {
-    let store_name = with_db(&state.app, |conn| Ok(auth::store_name(conn))).await?;
-    Ok(Json(json!({
-        "status": "ok",
-        "app": "mikrokas",
-        "version": auth::SERVER_VERSION,
-        "store_name": store_name,
-        "server_time": chrono::Utc::now().to_rfc3339(),
-    })))
+async fn health(
+    State(state): State<LanServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Result<Json<Value>, ApiError> {
+    // Hanya catat IP + endpoint; daftar antarmuka & log tidak pernah diekspos di sini.
+    state.record_inbound_attempt(&addr.ip().to_string(), "health");
+    let payload = with_db(&state.app, |conn| health_payload(conn)).await?;
+    Ok(Json(payload))
 }
 
 async fn pairing_verify(
@@ -86,18 +138,23 @@ async fn pairing_verify(
     Json(req): Json<PairingVerifyRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let ip = addr.ip().to_string();
-    if !state.rate.allow(&ip) {
-        return Err(ApiError::too_many_requests(
+    state.record_inbound_attempt(&ip, "pairing_verify");
+    if let Err(retry_after) = state.rate.allow(&ip) {
+        return Err(ApiError::too_many_requests_with_retry(
             "Terlalu banyak percobaan pairing. Coba lagi beberapa menit.",
+            retry_after,
         ));
     }
     let ip_for_auth = ip.clone();
     let result = with_db(&state.app, move |conn| {
-        auth::verify_pairing(conn, &req, Some(ip_for_auth.as_str()))
+        verify_pairing_gated(conn, &req, Some(ip_for_auth.as_str()))
     })
     .await;
-    if result.is_err() {
-        state.rate.record_failure(&ip);
+    // 503 = server belum siap, bukan percobaan brute force; jangan masuk hitungan rate limit.
+    if let Err(err) = &result {
+        if err.status != 503 {
+            state.rate.record_failure(&ip);
+        }
     }
     let paired = result?;
     Ok(Json(json!(paired)))
@@ -109,9 +166,11 @@ async fn login(
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let ip = addr.ip().to_string();
-    if !state.rate.allow(&ip) {
-        return Err(ApiError::too_many_requests(
+    // Login rutin sengaja TIDAK dicatat ke InboundAttemptTracker (hanya health/pairing).
+    if let Err(retry_after) = state.rate.allow(&ip) {
+        return Err(ApiError::too_many_requests_with_retry(
             "Terlalu banyak percobaan login. Coba lagi beberapa menit.",
+            retry_after,
         ));
     }
     let ip_for_auth = ip.clone();
@@ -209,7 +268,7 @@ fn toko_payload(conn: &Connection) -> Result<Value, ApiError> {
         .flatten()
         .and_then(|path| {
             let meta = std::fs::metadata(&path).ok()?;
-            if meta.len() > LOGO_MAX_BYTES {
+            if meta.len() > (crate::lan_client::LOGO_MAX_BYTES as u64) {
                 return None;
             }
             let bytes = std::fs::read(&path).ok()?;
