@@ -75,6 +75,7 @@ function HealthQr({ url }) {
   return (
     <div
       ref={containerRef}
+      role="img"
       aria-label="QR uji konektivitas health URL"
       style={{
         display: "inline-flex",
@@ -85,6 +86,92 @@ function HealthQr({ url }) {
       }}
     />
   );
+}
+
+/**
+ * useModalA11y — kelola fokus & tombol Escape untuk dialog konfirmasi.
+ *
+ * Parameters:
+ * - `open`: true saat dialog tampil.
+ * - `onClose`: dipanggil saat Escape ditekan (hanya bila `locked` false).
+ * - `locked`: true saat proses berjalan; Escape diabaikan.
+ *
+ * Returns:
+ * - `dialogRef`: pasang pada container `.modal-content` (harus `tabIndex={-1}`).
+ *
+ * Side effects:
+ * - Menyimpan `document.activeElement` saat open, memindahkan fokus ke kontrol
+ *   pertama di dalam dialog, menjebak Tab/Shift+Tab, dan mengembalikan fokus ke
+ *   pemicu saat dialog ditutup.
+ */
+function useModalA11y(open, onClose, locked) {
+  const dialogRef = useRef(null);
+  const triggerRef = useRef(null);
+  // Simpan callback/nilai terbaru di ref agar effect tidak dijalankan ulang tiap render.
+  const onCloseRef = useRef(onClose);
+  const lockedRef = useRef(locked);
+  onCloseRef.current = onClose;
+  lockedRef.current = locked;
+
+  useEffect(() => {
+    if (!open) return undefined;
+    triggerRef.current = document.activeElement;
+
+    const dialog = dialogRef.current;
+    const getFocusable = () => {
+      if (!dialog) return [];
+      return Array.from(
+        dialog.querySelectorAll(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    };
+
+    // Pindahkan fokus ke kontrol pertama (atau container) saat dialog terbuka.
+    const first = getFocusable()[0];
+    if (first) {
+      first.focus();
+    } else if (dialog) {
+      dialog.focus();
+    }
+
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        if (!lockedRef.current) {
+          event.preventDefault();
+          onCloseRef.current();
+        }
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const items = getFocusable();
+      if (items.length === 0) {
+        event.preventDefault();
+        dialog?.focus();
+        return;
+      }
+      const firstEl = items[0];
+      const lastEl = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === firstEl) {
+        event.preventDefault();
+        lastEl.focus();
+      } else if (!event.shiftKey && document.activeElement === lastEl) {
+        event.preventDefault();
+        firstEl.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      const trigger = triggerRef.current;
+      if (trigger && typeof trigger.focus === "function") {
+        trigger.focus();
+      }
+    };
+  }, [open]);
+
+  return dialogRef;
 }
 
 export default function LanNetwork() {
@@ -116,6 +203,10 @@ export default function LanNetwork() {
   const activePort = status?.port || Number(serverPort) || 8080;
   const serverRunning = Boolean(status?.running);
   const isServerMode = config?.mode === "server";
+
+  // Fokus/Escape/Tab-trap untuk dua dialog konfirmasi.
+  const activateDialogRef = useModalA11y(confirmActivate, () => setConfirmActivate(false), busy);
+  const resetDialogRef = useModalA11y(confirmReset, () => setConfirmReset(false), busy);
 
   const netshCommand = `netsh advfirewall firewall add rule name="MikroKas LAN Server (TCP ${activePort})" dir=in action=allow protocol=TCP localport=${activePort} remoteip=localsubnet profile=private,public`;
 
@@ -520,7 +611,17 @@ export default function LanNetwork() {
               <div className="lan-card__header">
                 <h2 className="lan-card__title">Hubungkan HP sebagai Client Mobile</h2>
                 {countdown > 0 ? (
-                  <span className="lan-badge lan-badge--warning">{formatCountdown(countdown)}</span>
+                  <span
+                    className="lan-badge"
+                    style={{
+                      color: "var(--color-text-primary)",
+                      background: "var(--color-surface-container)",
+                      border: "1px solid var(--color-surface-border)",
+                      fontWeight: 700,
+                    }}
+                  >
+                    {formatCountdown(countdown)}
+                  </span>
                 ) : qrData ? (
                   <span className="lan-badge lan-badge--danger">QR Kedaluwarsa — buat ulang</span>
                 ) : null}
@@ -565,25 +666,34 @@ export default function LanNetwork() {
                     <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
                       Token Pairing (sekali pakai)
                     </p>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      <input
-                        type="text"
-                        className="input-field"
-                        readOnly
-                        value={qrData.pairing_token}
-                        onFocus={(e) => e.target.select()}
-                        aria-label="Token pairing sekali pakai"
-                        style={{ flex: "1 1 220px" }}
-                      />
-                      <button type="button" className="btn-secondary" onClick={handleCopyToken}>
-                        <span className="material-symbols-outlined">content_copy</span>
-                        Salin Token
-                      </button>
-                    </div>
-                    {countdown > 0 && (
-                      <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                        Token berlaku {formatCountdown(countdown)} lagi. Membuat QR baru akan
-                        membatalkan token ini.
+                    {countdown > 0 ? (
+                      <>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                          <input
+                            type="text"
+                            className="input-field"
+                            readOnly
+                            value={qrData.pairing_token}
+                            onFocus={(e) => e.target.select()}
+                            aria-label="Token pairing sekali pakai"
+                            style={{ flex: "1 1 220px" }}
+                          />
+                          <button type="button" className="btn-secondary" onClick={handleCopyToken}>
+                            <span className="material-symbols-outlined">content_copy</span>
+                            Salin Token
+                          </button>
+                        </div>
+                        <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
+                          Token berlaku {formatCountdown(countdown)} lagi. Membuat QR baru akan
+                          membatalkan token ini.
+                        </p>
+                      </>
+                    ) : (
+                      <p
+                        className="text-label-md"
+                        style={{ color: "var(--color-text-primary)", fontWeight: 600 }}
+                      >
+                        Token kedaluwarsa — buat QR baru.
                       </p>
                     )}
                   </div>
@@ -838,6 +948,7 @@ export default function LanNetwork() {
                   </tbody>
                 </table>
               </div>
+              {busy && busyReason}
             </section>
           </div>
         ) : config?.mode === "client_pc" ? (
@@ -880,9 +991,19 @@ export default function LanNetwork() {
 
       {confirmActivate && (
         <div className="modal-overlay" onClick={() => !busy && setConfirmActivate(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={activateDialogRef}
+            className="modal-content"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lan-activate-modal-title"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="sales-modal__header">
-              <h2 className="text-headline-md">Aktifkan Mode Server?</h2>
+              <h2 id="lan-activate-modal-title" className="text-headline-md">
+                Aktifkan Mode Server?
+              </h2>
               <button
                 type="button"
                 className="btn-icon"
@@ -932,9 +1053,19 @@ export default function LanNetwork() {
 
       {confirmReset && (
         <div className="modal-overlay" onClick={() => !busy && setConfirmReset(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={resetDialogRef}
+            className="modal-content"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="lan-reset-id-modal-title"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="sales-modal__header">
-              <h2 className="text-headline-md">Reset Identitas Server?</h2>
+              <h2 id="lan-reset-id-modal-title" className="text-headline-md">
+                Reset Identitas Server?
+              </h2>
               <button
                 type="button"
                 className="btn-icon"
