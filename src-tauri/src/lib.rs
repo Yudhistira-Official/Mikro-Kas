@@ -386,6 +386,8 @@ pub fn run() {
             // Setup awal (first-run wizard)
             commands::setup_cmd::complete_initial_setup,
             commands::setup_cmd::mark_onboarding_tutorial_completed,
+            commands::setup_cmd::dismiss_setup_checklist,
+            commands::setup_cmd::reset_client_pc_device_config,
             // Client LAN: koneksi, pairing, login, katalog, transaksi offline, monitoring, WS
             commands::lan_client_cmd::test_and_save_server_connection,
             commands::lan_client_cmd::probe_server_health,
