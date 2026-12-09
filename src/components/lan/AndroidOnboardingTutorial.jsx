@@ -36,6 +36,19 @@ const MUTED_TEXT = {
 };
 
 /**
+ * Gaya tambahan untuk tombol sekunder yang tidak aktif.
+ *
+ * `global.css` belum punya aturan `.btn-secondary:disabled`, jadi state nonaktif
+ * ditandai langsung agar tetap terlihat oleh pengguna.
+ *
+ * @param {boolean} isDisabled - True bila tombol sedang tidak aktif.
+ * @returns {{ opacity: number, cursor: string } | null} Gaya tambahan atau null.
+ */
+function disabledAffordance(isDisabled) {
+  return isDisabled ? { opacity: 0.45, cursor: "not-allowed" } : null;
+}
+
+/**
  * Panduan onboarding Android.
  *
  * @param {{
@@ -158,7 +171,7 @@ export default function AndroidOnboardingTutorial({
             fontWeight: 600,
             letterSpacing: "0.04em",
             textTransform: "uppercase",
-            color: "var(--color-primary)",
+            color: "var(--color-primary-container)",
           }}
         >
           Panduan Awal
@@ -174,96 +187,13 @@ export default function AndroidOnboardingTutorial({
         </p>
       </header>
 
-      {/* Indikator langkah: teks + bar + daftar nomor langkah. */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 8,
-          }}
-        >
-          <span style={{ fontSize: 14, fontWeight: 600 }}>
-            Langkah {step.stepNumber} dari {totalSteps}
-          </span>
-          <span style={{ ...MUTED_TEXT, overflowWrap: "break-word" }}>{step.title}</span>
-        </div>
-
-        <div
-          role="progressbar"
-          aria-label="Kemajuan panduan"
-          aria-valuemin={1}
-          aria-valuemax={totalSteps}
-          aria-valuenow={step.stepNumber}
-          aria-valuetext={`Langkah ${step.stepNumber} dari ${totalSteps}`}
-          style={{
-            height: 6,
-            borderRadius: 999,
-            background: "var(--color-surface-container)",
-            overflow: "hidden",
-          }}
-        >
-          <div
-            style={{
-              width: `${(step.stepNumber / totalSteps) * 100}%`,
-              height: "100%",
-              background: "var(--color-primary)",
-              transition: "width 0.2s ease",
-            }}
-          />
-        </div>
-
-        <ol
-          aria-label="Daftar langkah panduan"
-          style={{
-            listStyle: "none",
-            margin: 0,
-            padding: 0,
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 8,
-          }}
-        >
-          {ANDROID_ONBOARDING_STEPS.map((item) => {
-            const active = item.stepNumber === step.stepNumber;
-            return (
-              <li
-                key={item.id}
-                aria-current={active ? "step" : undefined}
-                aria-label={`Langkah ${item.stepNumber}: ${item.title}`}
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 999,
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  fontSize: 13,
-                  fontWeight: 600,
-                  background: active
-                    ? "var(--color-primary)"
-                    : "var(--color-surface-container)",
-                  color: active
-                    ? "var(--color-on-primary)"
-                    : "var(--color-text-secondary)",
-                }}
-              >
-                {item.stepNumber}
-              </li>
-            );
-          })}
-        </ol>
-      </div>
-
       {/* Peringatan inline saat status panduan gagal disimpan. */}
       {saveError && (
         <div
           role="alert"
           style={{
             background: "var(--color-error-container)",
-            color: "var(--color-error)",
+            color: "var(--color-text-primary)",
             border: "1px solid var(--color-error)",
             borderRadius: 8,
             padding: 12,
@@ -275,85 +205,190 @@ export default function AndroidOnboardingTutorial({
         </div>
       )}
 
-      <article className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <h2 style={{ margin: 0, fontSize: 17, lineHeight: "24px", fontWeight: 700 }}>
-          {step.title}
-        </h2>
-        <p style={{ ...MUTED_TEXT, margin: 0 }}>{step.summary}</p>
-
-        <ol
-          style={{
-            margin: 0,
-            paddingLeft: 20,
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-          }}
-        >
-          {step.instructions.map((instruction) => (
-            <li
-              key={instruction}
-              style={{
-                fontSize: 15,
-                lineHeight: "22px",
-                overflowWrap: "break-word",
-              }}
-            >
-              {instruction}
-            </li>
-          ))}
-        </ol>
-
-        {step.tip && (
-          <p
+      {/* Wilayah live: pembaca layar mengumumkan langkah saat berganti. */}
+      <div
+        aria-live="polite"
+        aria-atomic="true"
+        style={{ display: "flex", flexDirection: "column", gap: 16 }}
+      >
+        {/* Indikator langkah: teks + bar + daftar nomor langkah. */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div
             style={{
-              margin: 0,
-              padding: 12,
-              borderRadius: 8,
-              background: "var(--color-primary-fixed)",
-              color: "var(--color-text-primary)",
-              fontSize: 14,
-              lineHeight: "20px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 8,
             }}
           >
-            <strong>Catatan: </strong>
-            {step.tip}
-          </p>
-        )}
-      </article>
+            <span style={{ fontSize: 14, fontWeight: 600 }}>
+              Langkah {step.stepNumber} dari {totalSteps}
+            </span>
+            <span style={{ ...MUTED_TEXT, overflowWrap: "break-word" }}>
+              {step.title}
+            </span>
+          </div>
+
+          <div
+            role="progressbar"
+            aria-label="Kemajuan panduan"
+            aria-valuemin={1}
+            aria-valuemax={totalSteps}
+            aria-valuenow={step.stepNumber}
+            aria-valuetext={`Langkah ${step.stepNumber} dari ${totalSteps}`}
+            style={{
+              height: 6,
+              borderRadius: 999,
+              background: "var(--color-surface-container)",
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                width: `${(step.stepNumber / totalSteps) * 100}%`,
+                height: "100%",
+                background: "var(--color-primary)",
+                transition: "width 0.2s ease",
+              }}
+            />
+          </div>
+
+          <ol
+            aria-label="Daftar langkah panduan"
+            style={{
+              listStyle: "none",
+              margin: 0,
+              padding: 0,
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 8,
+            }}
+          >
+            {ANDROID_ONBOARDING_STEPS.map((item) => {
+              const active = item.stepNumber === step.stepNumber;
+              return (
+                <li
+                  key={item.id}
+                  aria-current={active ? "step" : undefined}
+                  aria-label={`Langkah ${item.stepNumber}: ${item.title}`}
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 999,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontSize: 13,
+                    fontWeight: 600,
+                    background: active
+                      ? "var(--color-primary-container)"
+                      : "var(--color-surface-container)",
+                    color: active
+                      ? "var(--color-on-primary)"
+                      : "var(--color-on-surface-variant)",
+                  }}
+                >
+                  {item.stepNumber}
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+
+        <article
+          className="card"
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <h2 style={{ margin: 0, fontSize: 17, lineHeight: "24px", fontWeight: 700 }}>
+            {step.title}
+          </h2>
+          <p style={{ ...MUTED_TEXT, margin: 0 }}>{step.summary}</p>
+
+          <ol
+            style={{
+              margin: 0,
+              paddingLeft: 20,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            {step.instructions.map((instruction) => (
+              <li
+                key={instruction}
+                style={{
+                  fontSize: 15,
+                  lineHeight: "22px",
+                  overflowWrap: "break-word",
+                }}
+              >
+                {instruction}
+              </li>
+            ))}
+          </ol>
+
+          {step.tip && (
+            <p
+              style={{
+                margin: 0,
+                padding: 12,
+                borderRadius: 8,
+                background: "var(--color-primary-fixed)",
+                color: "var(--color-text-primary)",
+                fontSize: 14,
+                lineHeight: "20px",
+              }}
+            >
+              <strong>Catatan: </strong>
+              {step.tip}
+            </p>
+          )}
+        </article>
+      </div>
 
       {/* Glosarium ringkas: tombol 44 px + daftar istilah tetap. */}
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <button
           type="button"
           className="btn-secondary"
-          style={{ ...BUTTON_STYLE, width: "100%" }}
+          style={{
+            ...BUTTON_STYLE,
+            width: "100%",
+            ...disabledAffordance(saving),
+          }}
           aria-expanded={glossaryOpen}
           aria-controls="android-tutorial-glossary"
           onClick={() => setGlossaryOpen((open) => !open)}
+          disabled={saving}
         >
           {glossaryOpen ? "Sembunyikan Istilah" : "Lihat Istilah Penting"}
         </button>
 
-        {glossaryOpen && (
-          <div
-            id="android-tutorial-glossary"
-            className="card"
-            style={{ display: "flex", flexDirection: "column", gap: 8 }}
-          >
-            <h2 style={{ margin: 0, fontSize: 15, lineHeight: "22px", fontWeight: 700 }}>
-              Istilah Penting
-            </h2>
-            <dl style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8 }}>
-              {glossaryEntries.map(([term, definition]) => (
-                <div key={term} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  <dt style={{ fontSize: 14, fontWeight: 600 }}>{term}</dt>
-                  <dd style={{ ...MUTED_TEXT, margin: 0 }}>{definition}</dd>
-                </div>
-              ))}
-            </dl>
-          </div>
-        )}
+        {/* Selalu terpasang agar `aria-controls` tetap menunjuk elemen valid. */}
+        <section
+          id="android-tutorial-glossary"
+          className="card"
+          hidden={!glossaryOpen}
+          aria-label="Istilah Penting"
+          style={{
+            display: glossaryOpen ? "flex" : "none",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: 15, lineHeight: "22px", fontWeight: 700 }}>
+            Istilah Penting
+          </h2>
+          <dl style={{ margin: 0, display: "flex", flexDirection: "column", gap: 8 }}>
+            {glossaryEntries.map(([term, definition]) => (
+              <div key={term} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                <dt style={{ fontSize: 14, fontWeight: 600 }}>{term}</dt>
+                <dd style={{ ...MUTED_TEXT, margin: 0 }}>{definition}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
       </div>
 
       {/* Navigasi langkah. */}
@@ -361,7 +396,10 @@ export default function AndroidOnboardingTutorial({
         <button
           type="button"
           className="btn-secondary"
-          style={BUTTON_STYLE}
+          style={{
+            ...BUTTON_STYLE,
+            ...disabledAffordance(isFirstStep || saving),
+          }}
           onClick={goPrevious}
           disabled={isFirstStep || saving}
         >
@@ -394,7 +432,11 @@ export default function AndroidOnboardingTutorial({
       <button
         type="button"
         className="btn-secondary"
-        style={{ ...BUTTON_STYLE, width: "100%" }}
+        style={{
+          ...BUTTON_STYLE,
+          width: "100%",
+          ...disabledAffordance(saving),
+        }}
         onClick={completeTutorial}
         disabled={saving}
       >

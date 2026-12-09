@@ -24,7 +24,8 @@
  */
 export const ANDROID_GLOSSARY = Object.freeze({
   "Server Kasir": "Komputer toko yang menyimpan data penjualan dan stok.",
-  "Kode QR": "Gambar pindai yang memuat alamat Server Kasir dan Token Pairing.",
+  "Alamat IP Server Kasir": "Alamat jaringan PC Server Kasir di Jaringan Wi-Fi toko.",
+  "Kode QR": "Gambar yang dipindai memuat Alamat IP Server Kasir dan Token Pairing.",
   "Token Pairing": "Kode rahasia sekali pakai untuk mengizinkan HP terhubung.",
   "Jaringan Wi-Fi": "Sambungan nirkabel yang menghubungkan HP dan PC toko.",
 });
@@ -66,7 +67,7 @@ export const ANDROID_ONBOARDING_STEPS = Object.freeze([
   Object.freeze({
     id: "sambungkan-jaringan-wifi",
     stepNumber: 2,
-    title: "Hubungkan HP dan PC ke Jaringan Wi-Fi yang Sama",
+    title: "Hubungkan HP dan PC ke Jaringan Wi-Fi yang sama",
     summary: "HP Android dan PC harus berada di Jaringan Wi-Fi yang sama.",
     instructions: Object.freeze([
       "Buka pengaturan Jaringan Wi-Fi di HP Android.",
@@ -85,7 +86,7 @@ export const ANDROID_ONBOARDING_STEPS = Object.freeze([
       "Ketuk tombol Pindai Kode QR.",
       "Arahkan kamera HP ke Kode QR di layar PC.",
       "Tunggu sampai aplikasi menampilkan nama toko.",
-      "Isi IP Server, Port, dan Token Pairing bila kamera gagal.",
+      "Isi Alamat IP Server Kasir, Port, dan Token Pairing bila kamera gagal.",
       "Ketuk Uji Koneksi untuk memeriksa sambungan.",
       "Ketuk Hubungkan setelah uji koneksi berhasil.",
     ]),
@@ -126,8 +127,9 @@ const CLIENT_ERROR_COPY = Object.freeze({
     steps: Object.freeze([
       "Pastikan PC Server Kasir menyala.",
       "Pastikan HP dan PC memakai Jaringan Wi-Fi yang sama.",
-      "Periksa alamat IP Server Kasir lalu coba lagi.",
-      "Buat Kode QR baru di PC bila alamat IP berubah.",
+      "Periksa Alamat IP Server Kasir.",
+      "Ketuk Coba Lagi setelah alamat benar.",
+      "Buat Kode QR baru di PC bila Alamat IP Server Kasir berubah.",
     ]),
   }),
   wrong_server: Object.freeze({
@@ -143,7 +145,7 @@ const CLIENT_ERROR_COPY = Object.freeze({
   }),
   unverified_server: Object.freeze({
     title: "Server Kasir Versi Lama",
-    summary: "Server Kasir ini memakai versi lama tanpa pemeriksaan identitas server.",
+    summary: "Server Kasir ini memakai versi lama tanpa pemeriksaan identitas Server Kasir.",
     steps: Object.freeze([
       "Pastikan PC ini benar-benar milik toko Anda.",
       "Periksa nama toko pada layar konfirmasi.",
@@ -199,9 +201,9 @@ const CLIENT_ERROR_COPY = Object.freeze({
   }),
   invalid_payload: Object.freeze({
     title: "Data Sambungan Tidak Lengkap",
-    summary: "Alamat IP, port, atau Token Pairing tidak valid.",
+    summary: "Alamat IP Server Kasir, port, atau Token Pairing tidak valid.",
     steps: Object.freeze([
-      "Periksa alamat IP Server Kasir.",
+      "Periksa Alamat IP Server Kasir.",
       "Pastikan port berisi angka antara 1024 dan 65535.",
       "Masukkan Token Pairing tanpa spasi tambahan.",
     ]),
@@ -327,7 +329,9 @@ export function formatPairingError(err, remainingQrSeconds = null) {
 
   // Tampilkan IP yang sudah dicoba agar diagnosis dapat ditindaklanjuti.
   if (attemptedIps.length > 0) {
-    steps.push(`Periksa alamat yang sudah dicoba: ${attemptedIps.slice(0, 4).join(", ")}.`);
+    steps.push(
+      `Periksa Alamat IP Server Kasir yang sudah dicoba: ${attemptedIps.slice(0, 4).join(", ")}.`,
+    );
   }
 
   if (code === "rate_limited" && retryAfterSeconds != null) {
