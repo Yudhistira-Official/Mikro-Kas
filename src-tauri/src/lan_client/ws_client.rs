@@ -35,6 +35,22 @@ pub struct MonitoringWsHandle {
 }
 
 impl MonitoringWsHandle {
+    /// Pasang flag stop baru hanya bila listener sedang aktif (satu lock atomik).
+    ///
+    /// Returns:
+    /// - `Some((new_flag, old_flag))` bila flag lama ada dan belum diset stop.
+    /// - `None` bila tidak ada listener / sudah stop, tanpa mengubah state.
+    fn replace_if_running(&self) -> Option<(Arc<AtomicBool>, Arc<AtomicBool>)> {
+        let mut guard = self.stop.lock().ok()?;
+        let old_flag = guard.as_ref()?.clone();
+        if old_flag.load(Ordering::SeqCst) {
+            return None;
+        }
+        let new_flag = Arc::new(AtomicBool::new(false));
+        *guard = Some(new_flag.clone());
+        Some((new_flag, old_flag))
+    }
+
     fn request_stop(&self) {
         if let Ok(mut guard) = self.stop.lock() {
             if let Some(flag) = guard.take() {
@@ -54,7 +70,7 @@ impl MonitoringWsHandle {
     }
 
     /// Hapus flag stop bila masih menunjuk ke thread yang sedang berakhir.
-    fn clear(&self, flag: &Arc<AtomicBool>) {
+    fn clear_if_matches(&self, flag: &Arc<AtomicBool>) {
         if let Ok(mut guard) = self.stop.lock() {
             if guard
                 .as_ref()
@@ -66,10 +82,22 @@ impl MonitoringWsHandle {
     }
 }
 
-pub fn start(app: &AppHandle, url: String, token: String) -> Result<(), String> {
-    let stop = app.state::<MonitoringWsHandle>().install();
-    let app = app.clone();
-    std::thread::Builder::new()
+/// Pasang flag stop lalu jalankan thread listener WS.
+///
+/// Parameters:
+/// - `stop`: flag stop yang sudah dipasang oleh `start`/`replace_if_running`.
+///
+/// Side effects:
+/// - Membersihkan flag bila thread gagal dibuat.
+fn spawn_listener(
+    app: &AppHandle,
+    url: String,
+    token: String,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let thread_app = app.clone();
+    let thread_stop = stop.clone();
+    let spawned = std::thread::Builder::new()
         .name("mikrokas-lan-ws".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -78,19 +106,32 @@ pub fn start(app: &AppHandle, url: String, token: String) -> Result<(), String> 
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    // Flag stop dipasang sebelum thread dibuat; bersihkan bila thread gagal start.
-                    app.state::<MonitoringWsHandle>().clear(&stop);
-                    let _ = app.emit(
+                    // Flag stop dipasang sebelum thread dibuat; bersihkan bila runtime gagal.
+                    thread_app
+                        .state::<MonitoringWsHandle>()
+                        .clear_if_matches(&thread_stop);
+                    let _ = thread_app.emit(
                         "lan-ws-status",
                         json!({ "status": "error", "message": error.to_string() }),
                     );
                     return;
                 }
             };
-            runtime.block_on(run_loop(app, url, token, stop));
-        })
-        .map_err(|e| format!("Gagal menjalankan listener WS: {e}"))?;
+            runtime.block_on(run_loop(thread_app, url, token, thread_stop));
+        });
+    if let Err(error) = spawned {
+        if let Some(handle) = app.try_state::<MonitoringWsHandle>() {
+            handle.clear_if_matches(&stop);
+        }
+        return Err(format!("Gagal menjalankan listener WS: {error}"));
+    }
     Ok(())
+}
+
+/// Pasang flag baru lalu mulai listener (dipakai `connect_monitoring_ws`).
+pub fn start(app: &AppHandle, url: String, token: String) -> Result<(), String> {
+    let stop = app.state::<MonitoringWsHandle>().install();
+    spawn_listener(app, url, token, stop)
 }
 
 pub fn stop(app: &AppHandle) {
@@ -125,13 +166,16 @@ pub fn is_running(app: &AppHandle) -> bool {
 /// Side effects:
 /// - Menghentikan listener lama dan memulai thread baru bila sedang aktif.
 /// - Tidak melakukan apa pun bila WS tidak aktif.
-pub fn restart_if_running(app: &AppHandle, url: String, token: String) {
-    if !is_running(app) {
-        return;
-    }
-    if let Err(error) = start(app, url, token) {
-        eprintln!("LAN_CLIENT: gagal restart WS setelah failover: {error}");
-    }
+pub fn restart_if_running(app: &AppHandle, url: String, token: String) -> Result<(), String> {
+    let Some(handle) = app.try_state::<MonitoringWsHandle>() else {
+        return Ok(());
+    };
+    let Some((new_flag, old_flag)) = handle.replace_if_running() else {
+        return Ok(());
+    };
+    // Hentikan listener lama sebelum thread baru memakai URL failover.
+    old_flag.store(true, Ordering::SeqCst);
+    spawn_listener(app, url, token, new_flag)
 }
 
 /// Ambil URL WS terbaru dari DB; jatuh ke URL awal bila DB tidak terbaca.
@@ -173,7 +217,7 @@ async fn run_loop(app: AppHandle, url: String, token: String, stop: Arc<AtomicBo
             Err(ConnectError::Unauthorized(message)) => {
                 // Sesi/perangkat dicabut Server: berhenti total, jangan reconnect tiap 5 detik.
                 if let Some(handle) = app.try_state::<MonitoringWsHandle>() {
-                    handle.clear(&stop);
+                    handle.clear_if_matches(&stop);
                 }
                 let _ = app.emit(
                     "lan-ws-status",
@@ -264,4 +308,49 @@ async fn pump(app: &AppHandle, mut stream: WsStream, stop: Arc<AtomicBool>) -> R
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Handle kosong / sudah stop tidak boleh diaktifkan kembali oleh restart.
+    #[test]
+    fn replace_if_running_returns_none_when_empty_or_stopped() {
+        let handle = MonitoringWsHandle::default();
+        assert!(handle.replace_if_running().is_none());
+
+        let flag = handle.install();
+        handle.request_stop();
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(
+            handle.replace_if_running().is_none(),
+            "flag yang sudah stop tidak boleh ditukar dengan listener baru"
+        );
+    }
+
+    /// Tukar flag secara atomik; sinyal pada flag lama tidak menghentikan flag baru.
+    #[test]
+    fn replace_if_running_swaps_live_flag_atomically() {
+        let handle = MonitoringWsHandle::default();
+        let old_flag = handle.install();
+        let Some((new_flag, returned_old)) = handle.replace_if_running() else {
+            panic!("listener aktif harus bisa ditukar");
+        };
+        assert!(Arc::ptr_eq(&old_flag, &returned_old));
+        assert!(!old_flag.load(Ordering::SeqCst));
+        assert!(!new_flag.load(Ordering::SeqCst));
+
+        // `restart_if_running` menyetop listener lama setelah swap.
+        returned_old.store(true, Ordering::SeqCst);
+        assert!(old_flag.load(Ordering::SeqCst));
+        assert!(!new_flag.load(Ordering::SeqCst));
+        let guard = handle.stop.lock().expect("lock state WS");
+        assert!(
+            guard
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &new_flag)),
+            "state harus menunjuk ke flag baru"
+        );
+    }
 }

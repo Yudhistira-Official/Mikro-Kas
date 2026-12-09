@@ -63,7 +63,11 @@ async fn failover_endpoint(
         if let (Ok(ws_url), Ok(token)) =
             (lan_client::http_to_ws_url(&winner), runtime.token())
         {
-            lan_client::ws_client::restart_if_running(app, ws_url, token.to_string());
+            if let Err(error) =
+                lan_client::ws_client::restart_if_running(app, ws_url, token.to_string())
+            {
+                eprintln!("LAN_CLIENT: gagal restart WS setelah failover: {error}");
+            }
         }
     }
     Some(winner)
