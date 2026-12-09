@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Outlet, NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
+import { Outlet, Link, NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import LogoMark from "../components/LogoMark";
 import { canAccessPath } from "../utils/permissions";
 
@@ -15,6 +15,9 @@ const clientMobileNavItems = [
   { path: "/?tab=stok", tab: "stok", label: "Stok", icon: "inventory_2" },
   { path: "/?tab=server", tab: "server", label: "Server", icon: "dns" },
 ];
+
+/** Tab monitoring yang sah; `?tab=` tak dikenal jatuh ke "ringkasan". */
+const VALID_TABS = ["ringkasan", "riwayat", "stok", "server"];
 
 const drawerRoutes = [
   { path: "/produk", label: "Produk & Stok", icon: "inventory_2" },
@@ -43,7 +46,8 @@ export default function MobileLayout({
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const activeTab = searchParams.get("tab") || "ringkasan";
+  const rawTab = searchParams.get("tab");
+  const activeTab = VALID_TABS.includes(rawTab) ? rawTab : "ringkasan";
   const touchStart = useRef(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -54,7 +58,9 @@ export default function MobileLayout({
     ? navItems.findIndex((item) => item.tab === activeTab)
     : navItems.findIndex((item) => item.path === location.pathname);
 
-  const allowedDrawerRoutes = drawerRoutes.filter((r) => canAccessPath(currentUser?.role, r.path));
+  const allowedDrawerRoutes = isClientMobile
+    ? []
+    : drawerRoutes.filter((r) => canAccessPath(currentUser?.role, r.path));
 
   const onTouchStart = (event) => {
     const touch = event.touches[0];
@@ -79,9 +85,9 @@ export default function MobileLayout({
   return (
     <>
       <header className="top-header mobile-top-header">
-        <NavLink to={logoTarget} style={{ textDecoration: "none", display: "flex", alignItems: "center", gap: "8px" }}>
+        <Link to={logoTarget} style={{ textDecoration: "none", display: "flex", alignItems: "center", gap: "8px" }}>
           <LogoMark size={38} variant="wordmark" />
-        </NavLink>
+        </Link>
         <div className="mobile-top-header__right">
           {currentUser && (
             <span className="mobile-top-header__user" title={currentUser.nama_lengkap || currentUser.username}>
@@ -96,7 +102,7 @@ export default function MobileLayout({
           {onLogout && (
             <button
               type="button"
-              className="btn-secondary mobile-top-header__logout"
+              className="btn-secondary mobile-top-header__logout mobile-logout-btn"
               onClick={onLogout}
               disabled={loggingOut}
             >
@@ -122,17 +128,38 @@ export default function MobileLayout({
           const itemActive = isClientMobile
             ? item.tab === activeTab
             : location.pathname === item.path;
+          const itemClass = `nav-item${itemActive ? " active" : ""}`;
+          const itemContent = (
+            <>
+              <span className="material-symbols-outlined">{item.icon}</span>
+              <span className="nav-label">{item.label}</span>
+            </>
+          );
+          // Link (bukan NavLink) agar 4 tab yang berbagi pathname "/" tidak
+          // semuanya dianggap aktif; hanya satu yang memakai aria-current.
+          if (isClientMobile) {
+            return (
+              <Link
+                key={item.path}
+                to={item.path}
+                className={itemClass}
+                aria-current={itemActive ? "page" : undefined}
+                onClick={() => setDrawerOpen(false)}
+              >
+                {itemContent}
+              </Link>
+            );
+          }
           return (
             <NavLink
               key={item.path}
               to={item.path}
               end={item.path === "/"}
-              className={`nav-item${itemActive ? " active" : ""}`}
+              className={itemClass}
               aria-current={itemActive ? "page" : undefined}
               onClick={() => setDrawerOpen(false)}
             >
-              <span className="material-symbols-outlined">{item.icon}</span>
-              <span className="nav-label">{item.label}</span>
+              {itemContent}
             </NavLink>
           );
         })}

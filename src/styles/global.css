@@ -45,6 +45,21 @@
   --color-tertiary-amber: #F59E0B;
   --color-accent-gradient: #3B82F6;
 
+  /* Semantic surfaces — status, monitoring & WCAG AA pairs */
+  --color-success-surface: #ECFDF5;
+  --color-success-on: #047857;
+  --color-warning-surface: #FFFBEB;
+  --color-warning-on: #92400E;
+  --color-warning-border: #FDE68A;
+  --color-danger-surface: #FEF2F2;
+  --color-danger-on: #B91C1C;
+  --color-danger-border: #FECACA;
+  --color-skeleton-base: #E2E8F0;
+  --color-skeleton-sheen: #F1F5F9;
+  --color-hero-divider: rgba(255, 255, 255, 0.28);
+  --color-modal-backdrop: rgba(15, 23, 42, 0.5);
+  --color-shadow-sheet: rgba(15, 23, 42, 0.16);
+
   /* Typography */
   --font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
 }
@@ -776,7 +791,7 @@ select optgroup {
     margin-left: 64px;
   }
 
-  .top-header {
+  .desktop-layout .top-header {
     display: none;
   }
 }
@@ -854,10 +869,16 @@ select optgroup {
 
 /* ========== Desktop Overhaul: responsive, clean, non-Android layout ========== */
 @media (min-width: 768px) {
-  body {
+  body:has(.desktop-layout) {
     padding: 0;
     overflow: hidden;
     background: var(--color-surface);
+  }
+
+  /* MobileLayout (Android) tetap dapat discroll pada 768–800px. */
+  .mobile-main {
+    height: 100dvh;
+    overflow-y: auto;
   }
 
   p,
@@ -2490,9 +2511,10 @@ select optgroup {
   text-decoration: none;
 }
 
-.mobile-top-header__logout {
-  min-height: 36px;
-  padding: 4px 10px;
+.mobile-top-header__logout,
+.mobile-logout-btn {
+  min-height: 44px;
+  padding: 10px 14px;
   font-size: 12px;
 }
 
@@ -2825,23 +2847,23 @@ select optgroup {
 }
 
 .lan-badge--info {
-  background: #EFF6FF;
-  color: #2563EB;
+  background: var(--color-primary-fixed);
+  color: var(--color-primary-container);
 }
 
 .lan-badge--success {
-  background: #ECFDF5;
-  color: #047857;
+  background: var(--color-success-surface);
+  color: var(--color-success-on);
 }
 
 .lan-badge--warning {
-  background: #FFFBEB;
-  color: #92400E;
+  background: var(--color-warning-surface);
+  color: var(--color-warning-on);
 }
 
 .lan-badge--danger {
-  background: #FEF2F2;
-  color: #B91C1C;
+  background: var(--color-danger-surface);
+  color: var(--color-danger-on);
 }
 
 .lan-alert {
@@ -3074,18 +3096,18 @@ select optgroup {
 }
 
 .monitoring-status-pill--live {
-  background: #ECFDF5;
-  color: #047857;
+  background: var(--color-success-surface);
+  color: var(--color-success-on);
 }
 
 .monitoring-status-pill--connecting {
-  background: var(--color-surface-container, #F1F5F9);
-  color: var(--color-text-secondary, #64748B);
+  background: var(--color-surface-container);
+  color: var(--color-on-surface-variant);
 }
 
 .monitoring-status-pill--degraded {
-  background: #FFFBEB;
-  color: #92400E;
+  background: var(--color-warning-surface);
+  color: var(--color-warning-on);
 }
 
 /* --- Degraded polling banner (ws_degraded_polling) --- */
@@ -3099,9 +3121,9 @@ select optgroup {
 }
 
 .monitoring-banner--degraded {
-  background: #FFFBEB;
-  border: 1px solid #FDE68A;
-  color: #92400E;
+  background: var(--color-warning-surface);
+  border: 1px solid var(--color-warning-border);
+  color: var(--color-warning-on);
 }
 
 .monitoring-banner__text {
@@ -3112,7 +3134,7 @@ select optgroup {
   font-size: 13px;
   line-height: 1.5;
   font-weight: 500;
-  color: #92400E;
+  color: var(--color-warning-on);
   overflow-wrap: anywhere;
 }
 
@@ -3128,8 +3150,8 @@ select optgroup {
   border: none;
   border-radius: 10px;
   padding: 10px 16px;
-  background: #92400E;
-  color: #FFFFFF;
+  background: var(--color-warning-on);
+  color: var(--color-on-primary);
   font-family: var(--font-family);
   font-size: 14px;
   font-weight: 600;
@@ -3151,7 +3173,7 @@ select optgroup {
 .monitoring-section__title {
   font-size: 16px;
   font-weight: 600;
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
   margin: 0;
 }
 
@@ -3160,8 +3182,8 @@ select optgroup {
   flex-direction: column;
   gap: 12px;
   min-width: 0;
-  background: var(--color-surface-container-lowest, #FFFFFF);
-  border: 1px solid var(--color-surface-border, #E2E8F0);
+  background: var(--color-surface-container-lowest);
+  border: 1px solid var(--color-surface-border);
   border-radius: 12px;
   padding: 16px;
 }
@@ -3169,14 +3191,14 @@ select optgroup {
 .monitoring-card__title {
   font-size: 15px;
   font-weight: 600;
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
   margin: 0;
 }
 
 .monitoring-muted {
   font-size: 12px;
   line-height: 1.5;
-  color: var(--color-text-secondary, #64748B);
+  color: var(--color-text-secondary);
   margin: 0;
   overflow-wrap: anywhere;
 }
@@ -3189,8 +3211,8 @@ select optgroup {
   min-width: 0;
   padding: 20px;
   border-radius: 16px;
-  background: var(--color-primary-container, #2563EB);
-  color: var(--color-on-primary, #FFFFFF);
+  background: var(--color-primary-container);
+  color: var(--color-on-primary);
 }
 
 .monitoring-hero__label {
@@ -3198,7 +3220,7 @@ select optgroup {
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--color-on-primary-container, #EFF6FF);
+  color: var(--color-on-primary-container);
 }
 
 .monitoring-hero__value {
@@ -3206,7 +3228,7 @@ select optgroup {
   line-height: 34px;
   font-weight: 700;
   letter-spacing: -0.02em;
-  color: #FFFFFF;
+  color: var(--color-on-primary);
   overflow-wrap: anywhere;
 }
 
@@ -3216,7 +3238,7 @@ select optgroup {
   gap: 12px;
   margin-top: 12px;
   padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.28);
+  border-top: 1px solid var(--color-hero-divider);
 }
 
 .monitoring-hero__stat {
@@ -3229,13 +3251,13 @@ select optgroup {
 .monitoring-hero__stat-label {
   font-size: 11px;
   font-weight: 500;
-  color: var(--color-on-primary-container, #EFF6FF);
+  color: var(--color-on-primary-container);
 }
 
 .monitoring-hero__stat-value {
   font-size: 15px;
   font-weight: 700;
-  color: #FFFFFF;
+  color: var(--color-on-primary);
   overflow-wrap: anywhere;
 }
 
@@ -3256,13 +3278,13 @@ select optgroup {
 }
 
 .monitoring-kv-row__label {
-  color: var(--color-text-secondary, #64748B);
+  color: var(--color-text-secondary);
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
 .monitoring-kv-row__value {
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
   text-align: right;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -3301,15 +3323,15 @@ select optgroup {
 }
 
 .monitoring-alert-tile--warning {
-  background: #FFFBEB;
-  border-color: #FDE68A;
-  color: #92400E;
+  background: var(--color-warning-surface);
+  border-color: var(--color-warning-border);
+  color: var(--color-warning-on);
 }
 
 .monitoring-alert-tile--danger {
-  background: #FEF2F2;
-  border-color: #FECACA;
-  color: #B91C1C;
+  background: var(--color-danger-surface);
+  border-color: var(--color-danger-border);
+  color: var(--color-danger-on);
 }
 
 /* --- Transaction list (riwayat) --- */
@@ -3321,8 +3343,8 @@ select optgroup {
   min-height: 64px;
   text-align: left;
   cursor: pointer;
-  background: var(--color-surface-container-lowest, #FFFFFF);
-  border: 1px solid var(--color-surface-border, #E2E8F0);
+  background: var(--color-surface-container-lowest);
+  border: 1px solid var(--color-surface-border);
   border-radius: 12px;
   padding: 14px 16px;
   font-family: var(--font-family);
@@ -3330,11 +3352,11 @@ select optgroup {
 }
 
 .monitoring-tx-card__no {
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
 }
 
 .monitoring-tx-card__total {
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
 }
 
 .monitoring-tx-meta {
@@ -3343,7 +3365,7 @@ select optgroup {
   gap: 8px;
   flex-wrap: wrap;
   font-size: 12px;
-  color: var(--color-text-secondary, #64748B);
+  color: var(--color-text-secondary);
 }
 
 /* --- Filter controls (stok) --- */
@@ -3378,13 +3400,13 @@ select optgroup {
 
 .monitoring-empty .material-symbols-outlined {
   font-size: 44px;
-  color: var(--color-outline, #94A3B8);
+  color: var(--color-outline);
 }
 
 .monitoring-empty__title {
   font-size: 15px;
   font-weight: 600;
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
   margin: 0;
   overflow-wrap: anywhere;
 }
@@ -3392,7 +3414,7 @@ select optgroup {
 .monitoring-empty__text {
   font-size: 13px;
   line-height: 1.5;
-  color: var(--color-text-secondary, #64748B);
+  color: var(--color-text-secondary);
   margin: 0;
   overflow-wrap: anywhere;
 }
@@ -3422,7 +3444,12 @@ select optgroup {
 
 .monitoring-skeleton__card {
   border-radius: 12px;
-  background: linear-gradient(90deg, #E2E8F0 25%, #F1F5F9 37%, #E2E8F0 63%);
+  background: linear-gradient(
+    90deg,
+    var(--color-skeleton-base) 25%,
+    var(--color-skeleton-sheen) 37%,
+    var(--color-skeleton-base) 63%
+  );
   background-size: 400% 100%;
   animation: monitoringShimmer 1.4s ease infinite;
 }
@@ -3469,10 +3496,10 @@ select optgroup {
   align-items: center;
   justify-content: center;
   border-radius: 8px;
-  border: 1px solid #FECACA;
+  border: 1px solid var(--color-danger-border);
   padding: 10px 20px;
-  background: #FEF2F2;
-  color: #B91C1C;
+  background: var(--color-danger-surface);
+  color: var(--color-danger-on);
   font-family: var(--font-family);
   font-size: 15px;
   font-weight: 600;
@@ -3482,43 +3509,39 @@ select optgroup {
 }
 
 .monitoring-btn-danger:hover {
-  background: #FEE2E2;
+  background: var(--color-error-container);
 }
 
-/* --- Inline disconnect confirmation --- */
-.monitoring-confirm {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border-radius: 12px;
-  background: #FEF2F2;
-  border: 1px solid #FECACA;
-}
-
+/* --- Disconnect confirmation (rendered as modal sheet) --- */
 .monitoring-confirm__title {
   margin: 0;
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
-  color: #B91C1C;
+  color: var(--color-danger-on);
 }
 
 .monitoring-confirm__text {
   margin: 0;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
 }
 
 .monitoring-confirm__actions {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  margin-top: 4px;
 }
 
 .monitoring-confirm__actions > * {
   flex: 1 1 auto;
   min-height: 44px;
+}
+
+.monitoring-sheet--confirm {
+  max-width: 420px;
+  gap: 10px;
 }
 
 /* --- Transaction detail bottom sheet (transaction_detail_modal) --- */
@@ -3529,7 +3552,7 @@ select optgroup {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.45);
+  background: var(--color-modal-backdrop);
   animation: fadeIn 0.15s ease-out;
 }
 
@@ -3538,11 +3561,11 @@ select optgroup {
   max-width: 480px;
   max-height: 88dvh;
   overflow-y: auto;
-  background: var(--color-surface-bright, #FFFFFF);
+  background: var(--color-surface-bright);
   border-top-left-radius: 18px;
   border-top-right-radius: 18px;
   padding: 16px 16px calc(20px + env(safe-area-inset-bottom, 0px));
-  box-shadow: 0 -8px 30px rgba(15, 23, 42, 0.16);
+  box-shadow: 0 -8px 30px var(--color-shadow-sheet);
   animation: slideUp 0.2s ease-out;
   display: flex;
   flex-direction: column;
@@ -3559,7 +3582,7 @@ select optgroup {
 .monitoring-sheet__title {
   font-size: 16px;
   font-weight: 600;
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
   margin: 0;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -3572,9 +3595,9 @@ select optgroup {
   min-width: 44px;
   min-height: 44px;
   border-radius: 8px;
-  border: 1px solid var(--color-surface-border, #E2E8F0);
-  background: var(--color-surface-container, #F1F5F9);
-  color: var(--color-text-primary, #1E293B);
+  border: 1px solid var(--color-surface-border);
+  background: var(--color-surface-container);
+  color: var(--color-text-primary);
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -3588,7 +3611,7 @@ select optgroup {
 
 .monitoring-sheet__divider {
   height: 1px;
-  background: var(--color-surface-border, #E2E8F0);
+  background: var(--color-surface-border);
   margin: 2px 0;
 }
 
@@ -3619,7 +3642,7 @@ select optgroup {
   gap: 12px;
   font-size: 16px;
   font-weight: 700;
-  color: var(--color-text-primary, #1E293B);
+  color: var(--color-text-primary);
 }
 
 @media (min-width: 600px) {
@@ -3632,6 +3655,10 @@ select optgroup {
     border-radius: 18px;
     max-width: 520px;
   }
+
+  .monitoring-sheet--confirm {
+    max-width: 420px;
+  }
 }
 
 /* Semua kontrol interaktif monitoring memenuhi target sentuh 44px. */
@@ -3640,6 +3667,16 @@ select optgroup {
 .monitoring-page .input-field,
 .monitoring-page button {
   min-height: 44px;
+}
+
+/* Fokus keyboard yang jelas untuk kontrol monitoring & bottom nav. */
+.monitoring-tx-card:focus-visible,
+.monitoring-alert-tile:focus-visible,
+.monitoring-banner__action:focus-visible,
+.monitoring-btn-danger:focus-visible,
+.nav-item:focus-visible {
+  outline: 2px solid var(--color-primary-container);
+  outline-offset: 2px;
 }
 
 /* ============================================================
@@ -3808,9 +3845,9 @@ select optgroup {
   gap: 4px;
   padding: 10px 12px;
   border-radius: 10px;
-  background: #FEF2F2;
-  border: 1px solid #FECACA;
-  color: #B91C1C;
+  background: var(--color-danger-surface);
+  border: 1px solid var(--color-danger-border);
+  color: var(--color-danger-on);
 }
 
 .onboarding-ste__error-title {

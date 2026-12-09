@@ -54,10 +54,14 @@ const FOCUSABLE_SELECTOR = [
  * Side effects: memanggil IPC monitoring, berlangganan event `lan-event` dan
  * `lan-ws-status`, serta polling 15 detik saat WebSocket tidak terhubung.
  */
+/** Tab monitoring yang sah; `?tab=` tak dikenal jatuh ke "ringkasan". */
+const VALID_TABS = ["ringkasan", "riwayat", "stok", "server"];
+
 export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenMobilePairing }) {
   const { addToast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = searchParams.get("tab") || "ringkasan";
+  const rawTab = searchParams.get("tab");
+  const activeTab = VALID_TABS.includes(rawTab) ? rawTab : "ringkasan";
 
   const onForceLogoutRef = useRef(onForceLogout);
   useEffect(() => {
@@ -274,21 +278,56 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
     };
   }, [selectedTx]);
 
-  // --- Dialog konfirmasi inline: fokus ke tombol Batal + Escape membatalkan ---
+  // --- Modal konfirmasi putus koneksi: Escape + Tab trap + fokus awal + restore ---
+  const confirmDialogRef = useRef(null);
   const confirmCancelRef = useRef(null);
+  const confirmLastFocusedRef = useRef(null);
+  const disconnectTriggerRef = useRef(null);
   useEffect(() => {
     if (!confirmDisconnect) return undefined;
+    confirmLastFocusedRef.current = document.activeElement;
     const timer = window.setTimeout(() => confirmCancelRef.current?.focus(), 0);
+
     const handleKeyDown = (event) => {
       if (event.key === "Escape") {
         event.preventDefault();
         setConfirmDisconnect(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const root = confirmDialogRef.current;
+      if (!root) return;
+      const nodes = Array.from(root.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+        (node) => node.getClientRects().length > 0,
+      );
+      if (nodes.length === 0) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      const active = document.activeElement;
+      if (!root.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
-    document.addEventListener("keydown", handleKeyDown);
+
+    document.addEventListener("keydown", handleKeyDown, true);
     return () => {
       window.clearTimeout(timer);
-      document.removeEventListener("keydown", handleKeyDown);
+      document.removeEventListener("keydown", handleKeyDown, true);
+      const previous = confirmLastFocusedRef.current;
+      const trigger = disconnectTriggerRef.current;
+      const target = trigger instanceof HTMLElement ? trigger : previous;
+      if (target instanceof HTMLElement && typeof target.focus === "function") {
+        target.focus();
+      }
     };
   }, [confirmDisconnect]);
 
@@ -326,7 +365,10 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
       </div>
 
       {!wsConnected && (
-        <div className="monitoring-banner monitoring-banner--degraded" role="alert">
+        <div
+          className="monitoring-banner monitoring-banner--degraded"
+          role={wsConnecting ? "status" : "alert"}
+        >
           <p className="monitoring-banner__text">
             <span className="material-symbols-outlined" aria-hidden="true">cloud_off</span>
             {bannerText}
@@ -338,7 +380,12 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
       )}
 
       {loading ? (
-        <div className="monitoring-skeleton" aria-busy="true" aria-label="Memuat data monitoring">
+        <div
+          className="monitoring-skeleton"
+          role="status"
+          aria-busy="true"
+          aria-label="Memuat data monitoring"
+        >
           <div className="monitoring-skeleton__card monitoring-skeleton__card--hero" />
           <div className="monitoring-skeleton__grid">
             <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
@@ -546,59 +593,73 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
                   </strong>
                 </div>
 
-                {confirmDisconnect ? (
-                  <div className="monitoring-confirm" role="alertdialog" aria-labelledby="monitoring-confirm-title">
-                    <p id="monitoring-confirm-title" className="monitoring-confirm__title">
-                      Putuskan koneksi ke Server Kasir?
-                    </p>
-                    <p className="monitoring-confirm__text">
-                      Data monitoring akan berhenti diperbarui sampai Anda memindai QR lagi.
-                    </p>
-                    <div className="monitoring-confirm__actions">
-                      <button
-                        ref={confirmCancelRef}
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => setConfirmDisconnect(false)}
-                      >
-                        Batal
-                      </button>
-                      <button type="button" className="monitoring-btn-danger" onClick={handleDisconnect}>
-                        Ya, Putuskan
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="monitoring-server-actions">
-                    <button type="button" className="btn-primary" onClick={loadData}>
-                      <span className="material-symbols-outlined" aria-hidden="true">refresh</span>
-                      Perbarui Data
+                <div className="monitoring-server-actions">
+                  <button type="button" className="btn-primary" onClick={loadData}>
+                    <span className="material-symbols-outlined" aria-hidden="true">refresh</span>
+                    Perbarui Data
+                  </button>
+                  {onOpenMobilePairing && (
+                    <button type="button" className="btn-secondary" onClick={onOpenMobilePairing}>
+                      <span className="material-symbols-outlined" aria-hidden="true">qr_code_scanner</span>
+                      Scan QR Ulang
                     </button>
-                    {onOpenMobilePairing && (
-                      <button type="button" className="btn-secondary" onClick={onOpenMobilePairing}>
-                        <span className="material-symbols-outlined" aria-hidden="true">qr_code_scanner</span>
-                        Scan QR Ulang
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="monitoring-btn-danger"
-                      onClick={() => setConfirmDisconnect(true)}
-                    >
-                      <span className="material-symbols-outlined" aria-hidden="true">link_off</span>
-                      Putuskan Koneksi
+                  )}
+                  <button
+                    ref={disconnectTriggerRef}
+                    type="button"
+                    className="monitoring-btn-danger"
+                    onClick={() => setConfirmDisconnect(true)}
+                  >
+                    <span className="material-symbols-outlined" aria-hidden="true">link_off</span>
+                    Putuskan Koneksi
+                  </button>
+                  {onForceLogout && (
+                    <button type="button" className="btn-secondary" onClick={onForceLogout}>
+                      Keluar
                     </button>
-                    {onForceLogout && (
-                      <button type="button" className="btn-secondary" onClick={onForceLogout}>
-                        Keluar
-                      </button>
-                    )}
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             </section>
           )}
         </>
+      )}
+
+      {confirmDisconnect && (
+        <div
+          className="monitoring-modal-overlay"
+          onClick={() => setConfirmDisconnect(false)}
+        >
+          <div
+            className="monitoring-sheet monitoring-sheet--confirm"
+            ref={confirmDialogRef}
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="monitoring-confirm-title"
+            aria-describedby="monitoring-confirm-text"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="monitoring-confirm-title" className="monitoring-confirm__title">
+              Putuskan koneksi ke Server Kasir?
+            </h2>
+            <p id="monitoring-confirm-text" className="monitoring-confirm__text">
+              Data monitoring akan berhenti diperbarui sampai Anda memindai QR lagi.
+            </p>
+            <div className="monitoring-confirm__actions">
+              <button
+                ref={confirmCancelRef}
+                type="button"
+                className="btn-secondary"
+                onClick={() => setConfirmDisconnect(false)}
+              >
+                Batal
+              </button>
+              <button type="button" className="monitoring-btn-danger" onClick={handleDisconnect}>
+                Ya, Putuskan
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {selectedTx && (
