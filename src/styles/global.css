@@ -4298,6 +4298,7 @@ select optgroup {
    ============================================================ */
 /* Elemen baru ini hanya dipakai pada viewport handphone. */
 .login-mobile-only,
+.setup-wizard-info-trigger,
 .mobile-shell__identity,
 .mobile-shell__logout,
 .setup-wizard-progress--mobile,
@@ -4382,7 +4383,7 @@ select optgroup {
   }
 
   .pairing-segmented {
-    flex: 0 0 36px;
+    flex: 0 0 38px;
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 2px;
@@ -4391,14 +4392,14 @@ select optgroup {
     background: var(--color-surface-container-high);
   }
 
-  .pairing-segmented button {
+  .mobile-pairing-page .pairing-segmented button {
     height: 30px;
     min-height: 0 !important;
     padding: 0 8px !important;
     border: 0;
     border-radius: 8px;
     background: transparent;
-    color: var(--color-text-secondary);
+    color: var(--color-on-surface-variant);
     font-size: 13px;
     font-weight: 600;
   }
@@ -4445,11 +4446,10 @@ select optgroup {
     margin: 0;
     font-size: 12px;
     line-height: 16px;
-    color: var(--color-text-secondary);
+    color: var(--color-on-surface-variant);
     text-align: center;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: break-word;
   }
 
   .pairing-manual-pane {
@@ -4517,7 +4517,9 @@ select optgroup {
   .pairing-error-banner {
     flex: 0 0 auto;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
+    max-height: 104px;
+    overflow-y: auto;
     gap: 8px;
     padding: 8px 10px;
     border: 1px solid var(--color-danger-border);
@@ -4537,9 +4539,8 @@ select optgroup {
     margin: 0;
     font-size: 12px;
     line-height: 16px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .pairing-error-banner button,
@@ -4556,7 +4557,9 @@ select optgroup {
   .pairing-status-banner {
     flex: 0 0 auto;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
+    max-height: 104px;
+    overflow-y: auto;
     gap: 8px;
     padding: 8px 10px;
     border: 1px solid var(--color-primary-fixed-dim);
@@ -4572,9 +4575,8 @@ select optgroup {
     margin: 0;
     font-size: 12px;
     line-height: 16px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .mobile-pairing-page__sheet-close {
@@ -4822,7 +4824,24 @@ select optgroup {
     min-height: 0;
     gap: 8px;
     padding-bottom: 56px;
-    overflow-y: auto;
+    overflow: hidden;
+  }
+
+  .setup-wizard-form--scroll { overflow-y: auto; }
+
+  .setup-wizard-page .store-profile-help { display: none; }
+
+  .setup-wizard-actions > .setup-wizard-info-trigger {
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    min-height: 40px !important;
+    padding: 0 !important;
+    border: 1px solid var(--color-surface-border);
+    border-radius: 10px;
+    background: var(--color-primary-fixed);
+    color: var(--color-primary-container);
   }
 
   .setup-wizard-form .input-field {
@@ -4903,11 +4922,12 @@ select optgroup {
   .mobile-shell__identity .mobile-shell__connection {
     display: inline-flex;
     align-self: flex-start;
-    padding: 1px 6px;
+    padding: 2px 8px;
     border-radius: 999px;
-    font-size: 9px;
+    font-size: 11px;
+    line-height: 14px;
     font-weight: 700;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.02em;
     text-transform: uppercase;
   }
 
@@ -5057,11 +5077,11 @@ select optgroup {
   }
 
   .monitoring-kpi span {
-    font-size: 10px;
-    color: var(--color-text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--color-on-surface-variant);
+    white-space: normal;
+    overflow-wrap: break-word;
   }
 
   .monitoring-kpi strong {
@@ -5086,8 +5106,9 @@ select optgroup {
     padding: 3px 8px;
     border-radius: 999px;
     background: var(--color-surface-container);
-    color: var(--color-text-secondary);
-    font-size: 10px;
+    color: var(--color-on-surface-variant);
+    font-size: 11px;
+    line-height: 15px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -5189,6 +5210,16 @@ select optgroup {
   .monitoring-confirm__actions > *,
   .monitoring-sheet button {
     min-height: 38px !important;
+  }
+
+  .mobile-pairing-page button:focus-visible,
+  .pairing-segmented button:focus-visible,
+  .login-mobile-switch:focus-visible,
+  .setup-wizard-actions > button:focus-visible,
+  .pairing-help-btn:focus-visible,
+  .mobile-shell__logout:focus-visible {
+    outline: 2px solid var(--color-primary-container);
+    outline-offset: 2px;
   }
 }
 

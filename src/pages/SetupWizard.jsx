@@ -66,6 +66,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [showSetupInfo, setShowSetupInfo] = useState(false);
   const [finished, setFinished] = useState(false);
   const [serverAddr, setServerAddr] = useState("");
 
@@ -487,7 +488,7 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
         )}
 
         {!finished && !bindRecovery && (
-          <form className="setup-wizard-form" onSubmit={handleSubmit}>
+          <form className={`setup-wizard-form${isClientRecovery ? " setup-wizard-form--scroll" : ""}`} onSubmit={handleSubmit}>
             {mode === "client_pc" ? (
               <>
                 <label className="input-label" htmlFor="setup-server-ip">
@@ -867,7 +868,14 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                   <strong>Toko Saya</strong>.
                 </InfoNote>
                 <div className="setup-wizard-actions">
-                  <span />
+                  <button
+                    type="button"
+                    className="setup-wizard-info-trigger"
+                    aria-label="Lihat informasi setup"
+                    onClick={() => setShowSetupInfo(true)}
+                  >
+                    <span className="material-symbols-outlined">info</span>
+                  </button>
                   <button
                     type="submit"
                     className="btn-primary"
@@ -983,6 +991,40 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 Login sebagai Admin
                 <span className="material-symbols-outlined">arrow_forward</span>
               </button>
+            </div>
+          </div>
+        )}
+
+        {showSetupInfo && (
+          <div
+            className="pairing-sheet-backdrop"
+            onClick={(event) => event.target === event.currentTarget && setShowSetupInfo(false)}
+          >
+            <div
+              className="pairing-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Informasi setup"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="pairing-sheet__header">
+                <h2>Informasi Setup</h2>
+                <button
+                  type="button"
+                  className="pairing-help-btn"
+                  aria-label="Tutup informasi"
+                  autoFocus
+                  onClick={() => setShowSetupInfo(false)}
+                >
+                  <span className="material-symbols-outlined">close</span>
+                </button>
+              </div>
+              <div className="pairing-sheet__body">
+                <p>
+                  Username admin tetap <strong>admin</strong>; password baru dipakai untuk
+                  login pertama. Nama toko kosong otomatis menjadi <strong>Toko Saya</strong>.
+                </p>
+              </div>
             </div>
           </div>
         )}

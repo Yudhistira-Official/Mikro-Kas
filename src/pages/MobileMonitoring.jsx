@@ -472,10 +472,12 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
                 <button
                   type="button"
                   className="monitoring-alert-tile monitoring-alert-tile--danger"
-                  onClick={() => setSearchParams({ tab: "riwayat" })}
+                  onClick={() => setSearchParams({ tab: "stok" })}
                 >
-                  <span className="monitoring-alert-tile__label">Transaksi</span>
-                  <strong className="monitoring-alert-tile__value">{jumlahTransaksi}</strong>
+                  <span className="monitoring-alert-tile__label">Stok Habis</span>
+                  <strong className="monitoring-alert-tile__value">
+                    {summary?.out_of_stock_count || 0}
+                  </strong>
                 </button>
               </div>
             </section>

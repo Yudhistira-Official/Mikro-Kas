@@ -123,6 +123,12 @@ const SHEET_FOCUSABLE = [
 function PairingSheet({ title, onClose, children }) {
   const sheetRef = useRef(null);
   const closeRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+
+  // Simpan callback terbaru tanpa mengulang efek focus trap saat induk render ulang.
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     const previous = document.activeElement;
@@ -132,7 +138,7 @@ function PairingSheet({ title, onClose, children }) {
     const handleKeyDown = (event) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (event.key !== "Tab") return;
@@ -161,7 +167,7 @@ function PairingSheet({ title, onClose, children }) {
         previous.focus();
       }
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div
@@ -785,6 +791,22 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
       : "Isi alamat Server Kasir dan Token Pairing";
 
   /**
+   * Pindah tab dengan tombol panah sesuai pola ARIA tabs.
+   *
+   * @param {React.KeyboardEvent<HTMLButtonElement>} event - Event keyboard.
+   * @returns {void}
+   */
+  const handleTabKeyDown = (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const next = activeTab === "qr" ? "manual" : "qr";
+    setActiveTab(next);
+    window.requestAnimationFrame(() => {
+      document.getElementById(next === "qr" ? "pairing-tab-qr" : "pairing-tab-manual")?.focus();
+    });
+  };
+
+  /**
    * Buka sheet langkah pemulihan untuk error berbentuk kartu diagnosis.
    *
    * @returns {void}
@@ -820,7 +842,9 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
           id="pairing-tab-qr"
           aria-selected={activeTab === "qr"}
           aria-controls="pairing-panel-qr"
+          tabIndex={activeTab === "qr" ? 0 : -1}
           onClick={() => setActiveTab("qr")}
+          onKeyDown={handleTabKeyDown}
         >
           Pindai QR
         </button>
@@ -830,7 +854,9 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
           id="pairing-tab-manual"
           aria-selected={activeTab === "manual"}
           aria-controls="pairing-panel-manual"
+          tabIndex={activeTab === "manual" ? 0 : -1}
           onClick={() => setActiveTab("manual")}
+          onKeyDown={handleTabKeyDown}
         >
           Manual / URL
         </button>
