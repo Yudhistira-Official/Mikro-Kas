@@ -332,6 +332,7 @@ pub fn detect_ranked_interfaces() -> Vec<NetworkInterface> {
 }
 
 /// Semua IPv4 LAN non-loopback/non-link-local dalam urutan peringkat (proyeksi lama).
+#[allow(dead_code)] // Proyeksi legacy; T1.3 memakai detect_ranked_interfaces/select_candidate_ips.
 pub fn detect_local_ipv4() -> Vec<String> {
     detect_ranked_interfaces()
         .into_iter()

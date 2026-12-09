@@ -382,6 +382,7 @@ pub fn run() {
             commands::lan_server_cmd::generate_pairing_qr,
             commands::lan_server_cmd::list_paired_devices,
             commands::lan_server_cmd::revoke_paired_device,
+            commands::lan_server_cmd::regenerate_server_instance_id,
             // Setup awal (first-run wizard)
             commands::setup_cmd::complete_initial_setup,
             // Client LAN: koneksi, pairing, login, katalog, transaksi offline, monitoring, WS

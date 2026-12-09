@@ -4,9 +4,15 @@ use crate::commands::user_cmd::{
     require_admin, require_admin_internal, require_admin_when_logged_in, AuthState, User,
 };
 use crate::db::{self, DbState};
+// DTO LAN dipakai bersama desktop & Android; jangan pernah merujuk `crate::lan_server` di sini
+// agar `lan_server_cmd.rs` tetap bisa dikompilasi untuk target Android.
+use crate::lan_types::{InboundAttemptSummary, NetworkInterface};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+// Validasi IP hanya dipakai jalur desktop; import digerbangi agar build Android bebas warning.
+#[cfg(not(target_os = "android"))]
 use std::net::Ipv4Addr;
+#[cfg(not(target_os = "android"))]
 use std::str::FromStr;
 use tauri::{AppHandle, Manager, State};
 
@@ -27,9 +33,123 @@ pub(crate) fn mode_error(mode: &str) -> String {
     )
 }
 
+/// Batas port TCP yang boleh dipakai LAN Server (port istimewa < 1024 ditolak).
+const SERVER_PORT_MIN: u16 = 1024;
+const SERVER_PORT_MAX: u16 = 65535;
+
+/// Tulis mode runtime + port/IP opsional ke `app_runtime_config` (id = 1).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+/// - `mode`: peran perangkat (`standalone`/`server`/`client_pc`/`client_mobile`).
+/// - `server_port`: port server baru; `None` mempertahankan nilai lama.
+/// - `server_ip`: IP server baru; `None` tidak mengubah, teks kosong menghapus (NULL).
+///
+/// Returns:
+/// - `Ok(())` bila validasi lolos dan UPDATE berhasil.
+/// - `Err(String)` bila mode tidak valid di platform ini atau port di luar batas.
+///
+/// Side effects:
+/// - Hanya `UPDATE app_runtime_config` (aman dipanggil di dalam `unchecked_transaction`).
+/// - Tidak menyentuh pragma, AppHandle, atau state jaringan.
+pub(crate) fn apply_mode_db(
+    conn: &Connection,
+    mode: &str,
+    server_port: Option<u16>,
+    server_ip: Option<&str>,
+) -> Result<(), String> {
+    let mode = mode.trim().to_ascii_lowercase();
+    if !mode_allowed(&mode) {
+        return Err(mode_error(&mode));
+    }
+    if let Some(port) = server_port {
+        if !(SERVER_PORT_MIN..=SERVER_PORT_MAX).contains(&port) {
+            return Err(format!(
+                "Port server harus di antara {SERVER_PORT_MIN} dan {SERVER_PORT_MAX} (diberikan: {port})"
+            ));
+        }
+    }
+    db::ensure_runtime_config(conn);
+
+    // `None` = pertahankan IP lama; `Some(None)` = kosongkan (NULL); `Some(Some(ip))` = set.
+    let server_ip_update: Option<Option<String>> = server_ip.map(|ip| {
+        let trimmed = ip.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+
+    match server_ip_update {
+        Some(new_ip) => conn.execute(
+            "UPDATE app_runtime_config
+             SET mode = ?1, server_port = COALESCE(?2, server_port), server_ip = ?3,
+                 updated_at = datetime('now')
+             WHERE id = 1",
+            params![mode, server_port.map(|p| p as i64), new_ip],
+        ),
+        None => conn.execute(
+            "UPDATE app_runtime_config
+             SET mode = ?1, server_port = COALESCE(?2, server_port), updated_at = datetime('now')
+             WHERE id = 1",
+            params![mode, server_port.map(|p| p as i64)],
+        ),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Apakah perangkat ini berperan sebagai Client (bukan Server Kasir)?
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite; boleh berupa DB uji minimal tanpa `app_runtime_config`.
+///
+/// Returns:
+/// - `Ok(true)` untuk mode `client_pc`/`client_mobile`.
+/// - `Ok(false)` untuk mode Server/standalone, baris id = 1 tidak ada, atau tabel tidak ada.
+#[allow(dead_code)] // Consumed by T3.1/T3.2 (write guards on Client devices).
+pub(crate) fn is_client_mode(conn: &Connection) -> Result<bool, String> {
+    // DB uji minimal di modul command lain tidak punya tabel ini; perlakukan sebagai non-client
+    // agar unit test mereka tidak ikut gagal.
+    if !db::column_exists(conn, "app_runtime_config", "mode") {
+        return Ok(false);
+    }
+    let mode: Option<String> = conn
+        .query_row(
+            "SELECT mode FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(matches!(
+        mode.as_deref(),
+        Some("client_mobile") | Some("client_pc")
+    ))
+}
+
+/// Tolak operasi tulis dari perangkat Client agar perubahan data hanya terjadi di Server Kasir.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite untuk memeriksa mode runtime.
+///
+/// Returns:
+/// - `Ok(())` bila perangkat bukan Client.
+/// - `Err(String)` berisi pesan Indonesia baku bila perangkat Client.
+#[allow(dead_code)] // Consumed by T3.1/T3.2 (write guards on Client devices).
+pub(crate) fn reject_client_write(conn: &Connection) -> Result<(), String> {
+    if is_client_mode(conn)? {
+        return Err("Perubahan ini hanya dapat dilakukan di Server Kasir.".to_string());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct RuntimeConfig {
     pub mode: String,
+    /// Platform hasil kompilasi (`android`/`desktop`), sumber kebenaran tunggal di Rust.
+    pub platform_os: String,
     pub server_port: i64,
     pub server_ip: Option<String>,
     pub device_id: String,
@@ -40,6 +160,10 @@ pub struct RuntimeConfig {
     pub has_device_secret: bool,
     pub has_session_token: bool,
     pub setup_completed: bool,
+    /// True bila tutorial onboarding sudah pernah diselesaikan/dilewati.
+    pub onboarding_tutorial_completed: bool,
+    /// True bila checklist setup di dashboard sudah disembunyikan pengguna.
+    pub setup_checklist_dismissed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,6 +186,14 @@ pub struct PairingQrResponse {
     pub ttl_seconds: i64,
     pub server_ip: String,
     pub port: i64,
+    /// Token pairing sekali pakai (dimasukkan juga ke `payload_json`).
+    pub pairing_token: String,
+    /// Kandidat IP Server (maksimal 4, fisik dulu) agar klien bisa mencoba berurutan.
+    pub candidate_ips: Vec<String>,
+    /// URL health check untuk QR uji konektivitas (`http://<ip>:<port>/api/health`).
+    pub health_url: String,
+    /// Identitas stabil Server (UUID) untuk verifikasi bahwa klien terhubung ke server yang benar.
+    pub server_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +204,12 @@ pub struct LanServerStatusView {
     pub primary_ip: Option<String>,
     pub connected_ws_clients: usize,
     pub paired_devices_count: i64,
+    /// Adapter jaringan terperingkat (desktop) atau kosong (Android).
+    pub interfaces: Vec<NetworkInterface>,
+    /// Ringkasan percobaan masuk sejak QR terakhir untuk diagnosis firewall.
+    pub inbound_attempts: InboundAttemptSummary,
+    /// Pesan kegagalan start LAN Server terakhir, bila ada.
+    pub last_lan_error: Option<String>,
 }
 
 pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, String> {
@@ -79,12 +217,20 @@ pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, St
     conn.query_row(
         "SELECT mode, server_port, server_ip, device_id, device_name, paired_server_name,
                 last_catalog_sync_at, session_expires_at,
-                device_secret IS NOT NULL, session_token IS NOT NULL, setup_completed
+                device_secret IS NOT NULL, session_token IS NOT NULL, setup_completed,
+                onboarding_tutorial_completed, setup_checklist_dismissed
          FROM app_runtime_config WHERE id = 1",
         [],
         |row| {
             Ok(RuntimeConfig {
                 mode: row.get(0)?,
+                // Identitas platform dihitung saat kompilasi: satu-satunya sumber kebenaran.
+                platform_os: if cfg!(target_os = "android") {
+                    "android"
+                } else {
+                    "desktop"
+                }
+                .to_string(),
                 server_port: row.get(1)?,
                 server_ip: row.get(2)?,
                 device_id: row.get(3)?,
@@ -95,6 +241,8 @@ pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, St
                 has_device_secret: row.get::<_, i64>(8)? != 0,
                 has_session_token: row.get::<_, i64>(9)? != 0,
                 setup_completed: row.get::<_, i64>(10)? != 0,
+                onboarding_tutorial_completed: row.get::<_, i64>(11)? != 0,
+                setup_checklist_dismissed: row.get::<_, i64>(12)? != 0,
             })
         },
     )
@@ -181,19 +329,12 @@ pub fn set_runtime_mode(
 ) -> Result<RuntimeConfig, String> {
     require_admin_when_logged_in(auth.inner())?;
     let mode = mode.trim().to_ascii_lowercase();
-    if !mode_allowed(&mode) {
-        return Err(mode_error(&mode));
-    }
+
+    // Tulis mode/port hanya di DB (apply_mode_db), lalu efek samping jaringan dijalankan
+    // SETELAH commit dan di luar mutex DB.
     {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
-        db::ensure_runtime_config(&conn);
-        conn.execute(
-            "UPDATE app_runtime_config
-             SET mode = ?1, server_port = COALESCE(?2, server_port), updated_at = datetime('now')
-             WHERE id = 1",
-            params![mode, server_port.map(|p| p as i64)],
-        )
-        .map_err(|e| e.to_string())?;
+        apply_mode_db(&conn, &mode, server_port, None)?;
 
         #[cfg(not(target_os = "android"))]
         if mode == "server" {
@@ -203,15 +344,27 @@ pub fn set_runtime_mode(
         hydrate_if_client_pc(&conn, &auth, &mode);
     }
 
+    // Baca konfigurasi terbaru setelah commit agar port yang dipakai start akurat.
+    let config = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        read_runtime_config(&conn)?
+    };
+
     #[cfg(not(target_os = "android"))]
-    if mode != "server" {
+    if mode == "server" {
+        // Server dinyalakan setelah commit; kegagalan prasyarat (mis. password default)
+        // tidak membatalkan perubahan mode — halaman /jaringan menampilkan langkah gagal.
+        let port = config.server_port.max(1) as u16;
+        if let Err(e) = crate::lan_server::start_lan_server(&app, port) {
+            eprintln!("LAN_SERVER: gagal start setelah set_runtime_mode: {e}");
+        }
+    } else {
         crate::lan_server::stop_lan_server(&app);
     }
     #[cfg(target_os = "android")]
     let _ = &app;
 
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
-    read_runtime_config(&conn)
+    Ok(config)
 }
 
 fn paired_devices_count(app: &AppHandle) -> i64 {
@@ -229,9 +382,33 @@ fn paired_devices_count(app: &AppHandle) -> i64 {
 }
 
 fn build_status(app: &AppHandle) -> LanServerStatusView {
-    let local_ips = lan_local_ips();
-    let primary_ip = local_ips.first().cloned();
     let running_port = running_port(app);
+
+    // Desktop: deteksi adapter sekali, lalu turunkan `local_ips`/`primary_ip` dari hasil
+    // yang sama agar ketiga field (interfaces, local_ips, primary_ip) selalu konsisten.
+    #[cfg(not(target_os = "android"))]
+    let (interfaces, local_ips, primary_ip, inbound_attempts, last_lan_error) = {
+        let interfaces = crate::lan_server::detect_ranked_interfaces();
+        let local_ips: Vec<String> = interfaces.iter().map(|iface| iface.ip.clone()).collect();
+        let primary_ip = local_ips.first().cloned();
+        let (inbound_attempts, last_lan_error) =
+            match app.try_state::<crate::lan_server::LanServerState>() {
+                Some(state) => (state.inbound_attempts_summary(), state.last_error()),
+                None => (InboundAttemptSummary::default(), None),
+            };
+        (interfaces, local_ips, primary_ip, inbound_attempts, last_lan_error)
+    };
+
+    // Android: tidak ada LAN Server; kembalikan default aman.
+    #[cfg(target_os = "android")]
+    let (interfaces, local_ips, primary_ip, inbound_attempts, last_lan_error) = (
+        Vec::new(),
+        Vec::new(),
+        None,
+        InboundAttemptSummary::default(),
+        None,
+    );
+
     LanServerStatusView {
         running: running_port.is_some(),
         port: running_port,
@@ -239,17 +416,9 @@ fn build_status(app: &AppHandle) -> LanServerStatusView {
         primary_ip,
         connected_ws_clients: connected_ws_clients(app),
         paired_devices_count: paired_devices_count(app),
-    }
-}
-
-fn lan_local_ips() -> Vec<String> {
-    #[cfg(not(target_os = "android"))]
-    {
-        return crate::lan_server::detect_local_ipv4();
-    }
-    #[cfg(target_os = "android")]
-    {
-        Vec::new()
+        interfaces,
+        inbound_attempts,
+        last_lan_error,
     }
 }
 
@@ -337,23 +506,76 @@ pub fn stop_lan_server(app: AppHandle, auth: State<AuthState>) -> Result<LanServ
 
 #[tauri::command]
 pub fn generate_pairing_qr(
+    app: AppHandle,
     state: State<DbState>,
     auth: State<AuthState>,
     server_ip: Option<String>,
 ) -> Result<PairingQrResponse, String> {
     #[cfg(not(target_os = "android"))]
     {
-        return generate_pairing_qr_desktop(state.inner(), auth.inner(), server_ip);
+        return generate_pairing_qr_desktop(&app, state.inner(), auth.inner(), server_ip);
     }
     #[cfg(target_os = "android")]
     {
-        let _ = (state, auth, server_ip);
+        let _ = (app, state, auth, server_ip);
         Err("QR pairing hanya tersedia pada mode Server di desktop".into())
     }
 }
 
+/// Validasi IP Server pilihan untuk QR pairing (murni, tanpa I/O).
+///
+/// Parameters:
+/// - `ip`: teks IP yang diminta pengguna (boleh kosong untuk memakai peringkat teratas).
+/// - `detected`: adapter hasil `detect_ranked_interfaces()`.
+///
+/// Returns:
+/// - `Ok(String)`: IP ter-trim bila ada di `detected`, atau IPv4 privat valid
+///   (RFC1918 `10/8`, `172.16/12`, `192.168/16`, atau CGNAT `100.64/10`).
+/// - `Err(String)`: IP tidak valid, loopback, unspecified, link-local, multicast,
+///   broadcast, publik, IPv6, atau teks rusak.
+#[cfg(not(target_os = "android"))]
+fn validate_selected_server_ip(ip: &str, detected: &[NetworkInterface]) -> Result<String, String> {
+    let trimmed = ip.trim();
+    if trimmed.is_empty() {
+        return Err("IP server tidak boleh kosong".to_string());
+    }
+    // IP yang benar-benar terdeteksi pada adapter perangkat selalu diterima.
+    if detected.iter().any(|iface| iface.ip == trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    let addr =
+        Ipv4Addr::from_str(trimmed).map_err(|_| format!("IP tidak valid: {trimmed}"))?;
+    if is_allowed_private_override(addr) {
+        Ok(trimmed.to_string())
+    } else {
+        Err(format!("IP {trimmed} bukan IP privat LAN yang diizinkan"))
+    }
+}
+
+/// True bila `addr` termasuk rentang IPv4 privat yang aman dipakai LAN (RFC1918/CGNAT).
+#[cfg(not(target_os = "android"))]
+fn is_allowed_private_override(addr: Ipv4Addr) -> bool {
+    // Tolak alamat khusus yang tidak masuk akal sebagai IP Server LAN.
+    if addr.is_loopback()
+        || addr.is_unspecified()
+        || addr.is_link_local()
+        || addr.is_multicast()
+        || addr.is_broadcast()
+    {
+        return false;
+    }
+    let octets = addr.octets();
+    let rfc1918 = octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168);
+    // CGNAT 100.64.0.0/10 (second octet 64..=127) lazim pada jaringan toko/ISP.
+    let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    rfc1918 || cgnat
+}
+
 #[cfg(not(target_os = "android"))]
 fn generate_pairing_qr_desktop(
+    app: &AppHandle,
     state: &DbState,
     auth: &AuthState,
     server_ip: Option<String>,
@@ -366,23 +588,19 @@ fn generate_pairing_qr_desktop(
         .as_ref()
         .map(|user| user.id);
 
-    let local_ips = lan_local_ips();
+    let interfaces = crate::lan_server::detect_ranked_interfaces();
     let selected_ip = match server_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ip) => {
-            Ipv4Addr::from_str(ip).map_err(|_| format!("IP tidak valid: {ip}"))?;
-            if !local_ips.is_empty() && !local_ips.iter().any(|local| local == ip) {
-                return Err(format!("IP {ip} bukan IP LAN perangkat ini"));
-            }
-            ip.to_string()
-        }
-        None => local_ips
+        Some(ip) => validate_selected_server_ip(ip, &interfaces)?,
+        None => interfaces
             .first()
-            .cloned()
+            .map(|iface| iface.ip.clone())
             .ok_or_else(|| "Tidak ada IPv4 LAN aktif yang terdeteksi".to_string())?,
     };
 
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     db::ensure_runtime_config(&conn);
+    // Identitas server wajib ada agar klien bisa memverifikasi server yang benar.
+    let server_id = db::ensure_server_instance_id(&conn)?;
     let port: i64 = conn
         .query_row("SELECT server_port FROM app_runtime_config WHERE id = 1", [], |row| {
             row.get(0)
@@ -395,16 +613,28 @@ fn generate_pairing_qr_desktop(
         crate::lan_server::auth::PAIRING_TTL_SECONDS,
     )
     .map_err(|e| e.message)?;
+    drop(conn);
+
+    // Kandidat IP: pilihan pengguna lebih dulu, lalu fisik, lalu adapter virtual (maks 4).
+    let candidate_ips = crate::lan_server::select_candidate_ips(&interfaces, Some(&selected_ip), 4);
+    let health_url = format!("http://{}:{}/api/health", selected_ip, port);
 
     let payload = serde_json::json!({
         "app": "mikrokas",
         "server_ip": selected_ip,
         "port": port,
         "pairing_token": pairing_token,
+        "candidates": &candidate_ips,
+        "server_id": &server_id,
     });
     let payload_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     let qr_png_base64 = crate::qris::generate_qr_image_base64(&payload_json)
         .map_err(|e| format!("Gagal membuat QR: {e:?}"))?;
+
+    // QR baru = baseline baru: buang hitungan percobaan pra-QR agar diagnosis firewall bersih.
+    if let Some(lan_state) = app.try_state::<crate::lan_server::LanServerState>() {
+        lan_state.reset_inbound_attempts();
+    }
 
     Ok(PairingQrResponse {
         payload_json,
@@ -413,7 +643,62 @@ fn generate_pairing_qr_desktop(
         ttl_seconds: crate::lan_server::auth::PAIRING_TTL_SECONDS,
         server_ip: selected_ip,
         port,
+        pairing_token,
+        candidate_ips,
+        health_url,
+        server_id,
     })
+}
+
+/// Ganti `server_instance_id` Server dengan UUID v4 baru (desktop only).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite; tabel/baris `app_runtime_config` dipastikan ada lebih dulu.
+///
+/// Returns:
+/// - `Ok(String)`: UUID v4 baru yang sudah dipersist ke baris id = 1.
+/// - `Err(String)`: baris config tidak ada atau penulisan gagal.
+///
+/// Side effects:
+/// - `ensure_setup_state` (idempotent) lalu `UPDATE app_runtime_config.server_instance_id`.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn regenerate_server_instance_id_db(conn: &Connection) -> Result<String, String> {
+    db::ensure_setup_state(conn);
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let updated = conn
+        .execute(
+            "UPDATE app_runtime_config SET server_instance_id = ?1, updated_at = datetime('now')
+             WHERE id = 1",
+            params![new_id],
+        )
+        .map_err(|e| format!("simpan server_instance_id gagal: {e}"))?;
+    if updated == 0 {
+        return Err("baris app_runtime_config id = 1 tidak ditemukan".to_string());
+    }
+    Ok(new_id)
+}
+
+/// Regenerasi identitas Server dari halaman /jaringan (admin only).
+///
+/// Returns:
+/// - `Ok(String)`: UUID v4 baru.
+/// - `Err(String)`: bukan admin, atau dipanggil di Android (tidak didukung).
+#[tauri::command]
+pub fn regenerate_server_instance_id(
+    state: State<DbState>,
+    auth: State<AuthState>,
+) -> Result<String, String> {
+    require_admin(&auth)?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        regenerate_server_instance_id_db(&conn)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = state;
+        Err("Identitas server hanya tersedia pada perangkat desktop.".to_string())
+    }
 }
 
 #[tauri::command]
@@ -525,4 +810,252 @@ pub fn revoke_paired_device(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::{
+        apply_mode_db, is_client_mode, read_runtime_config, regenerate_server_instance_id_db,
+        reject_client_write, validate_selected_server_ip,
+    };
+    use crate::lan_types::NetworkInterface;
+    use rusqlite::{params, Connection};
+
+    /// DB uji minimal dengan skema `app_runtime_config` lengkap (kolom Slice 1 disertakan).
+    fn test_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mode TEXT NOT NULL DEFAULT 'standalone'
+                    CHECK (mode IN ('standalone', 'server', 'client_pc', 'client_mobile')),
+                server_port INTEGER NOT NULL DEFAULT 8080,
+                server_ip TEXT,
+                device_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                device_secret TEXT,
+                paired_server_name TEXT,
+                session_token TEXT,
+                cached_user_json TEXT,
+                session_expires_at TEXT,
+                last_catalog_sync_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                setup_completed INTEGER NOT NULL DEFAULT 0,
+                server_instance_id TEXT,
+                onboarding_tutorial_completed INTEGER NOT NULL DEFAULT 0,
+                setup_checklist_dismissed INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Sisipkan baris id = 1 dengan mode tertentu (kolom lain memakai default).
+    fn insert_row(conn: &Connection, mode: &str) {
+        conn.execute(
+            "INSERT INTO app_runtime_config (id, mode, device_id, device_name)
+             VALUES (1, ?1, 'dev-test', 'Perangkat Uji')",
+            params![mode],
+        )
+        .unwrap();
+    }
+
+    /// Baca (mode, server_port, server_ip) baris id = 1.
+    fn read_row(conn: &Connection) -> (String, i64, Option<String>) {
+        conn.query_row(
+            "SELECT mode, server_port, server_ip FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn is_client_mode_true_only_for_client_roles() {
+        for (mode, expected) in [
+            ("standalone", false),
+            ("server", false),
+            ("client_pc", true),
+            ("client_mobile", true),
+        ] {
+            let conn = test_db();
+            insert_row(&conn, mode);
+            assert_eq!(is_client_mode(&conn).unwrap(), expected, "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn is_client_mode_false_when_table_missing() {
+        // DB uji minimal modul command lain tidak punya app_runtime_config sama sekali.
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!is_client_mode(&conn).unwrap());
+    }
+
+    #[test]
+    fn reject_client_write_blocks_client_roles_only() {
+        for mode in ["standalone", "server"] {
+            let conn = test_db();
+            insert_row(&conn, mode);
+            assert!(reject_client_write(&conn).is_ok(), "mode {mode} harus lolos");
+        }
+        for mode in ["client_pc", "client_mobile"] {
+            let conn = test_db();
+            insert_row(&conn, mode);
+            let err = reject_client_write(&conn).unwrap_err();
+            assert_eq!(
+                err,
+                "Perubahan ini hanya dapat dilakukan di Server Kasir.",
+                "mode {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_mode_db_updates_mode_port_and_ip_inside_transaction() {
+        let conn = test_db();
+        insert_row(&conn, "standalone");
+        // Harus aman dipanggil di dalam unchecked_transaction (hanya operasi SQL).
+        let tx = conn.unchecked_transaction().unwrap();
+        apply_mode_db(&tx, "server", Some(9090), Some("192.168.1.10")).unwrap();
+        tx.commit().unwrap();
+
+        let (mode, port, ip) = read_row(&conn);
+        assert_eq!(mode, "server");
+        assert_eq!(port, 9090);
+        assert_eq!(ip.as_deref(), Some("192.168.1.10"));
+    }
+
+    #[test]
+    fn apply_mode_db_clears_blank_ip_but_keeps_none() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+        conn.execute(
+            "UPDATE app_runtime_config SET server_ip = '10.0.0.5', server_port = 8080 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+
+        // `None` tidak mengubah IP/port lama.
+        apply_mode_db(&conn, "server", None, None).unwrap();
+        let (_, port, ip) = read_row(&conn);
+        assert_eq!(port, 8080);
+        assert_eq!(ip.as_deref(), Some("10.0.0.5"));
+
+        // Teks kosong menghapus IP (NULL).
+        apply_mode_db(&conn, "server", None, Some("   ")).unwrap();
+        let (_, _, ip) = read_row(&conn);
+        assert_eq!(ip, None);
+    }
+
+    #[test]
+    fn apply_mode_db_rejects_invalid_mode_and_out_of_range_port() {
+        let conn = test_db();
+        insert_row(&conn, "standalone");
+
+        assert!(apply_mode_db(&conn, "bogus", None, None).is_err());
+        assert!(apply_mode_db(&conn, "server", Some(80), None).is_err());
+        assert!(apply_mode_db(&conn, "server", Some(0), None).is_err());
+
+        // Penolakan tidak boleh mengubah baris.
+        let (mode, _, _) = read_row(&conn);
+        assert_eq!(mode, "standalone");
+    }
+
+    #[test]
+    fn validate_selected_server_ip_accepts_detected_and_private_overrides() {
+        let detected = vec![NetworkInterface {
+            name: "Wi-Fi".to_string(),
+            ip: "192.168.1.20".to_string(),
+            is_virtual: false,
+            is_primary: true,
+        }];
+        // IP hasil deteksi selalu diterima (meski bukan rentang privat murni).
+        assert_eq!(
+            validate_selected_server_ip("192.168.1.20", &detected).unwrap(),
+            "192.168.1.20"
+        );
+        for ip in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.0.10",
+            "100.64.0.1",
+            "100.127.255.254",
+        ] {
+            assert_eq!(
+                validate_selected_server_ip(ip, &detected).unwrap(),
+                ip,
+                "{ip} harus diterima"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_selected_server_ip_rejects_non_lan_addresses() {
+        let detected: Vec<NetworkInterface> = Vec::new();
+        for ip in [
+            "127.0.0.1",     // loopback
+            "0.0.0.0",       // unspecified
+            "169.254.1.1",   // link-local
+            "224.0.0.1",     // multicast
+            "255.255.255.255", // broadcast
+            "8.8.8.8",       // publik
+            "172.15.0.1",    // di bawah 172.16/12
+            "172.32.0.1",    // di atas 172.16/12
+            "100.63.255.255", // di bawah CGNAT
+            "100.128.0.0",   // di atas CGNAT
+            "::1",           // IPv6
+            "not-an-ip",     // teks rusak
+            "",              // kosong
+        ] {
+            assert!(
+                validate_selected_server_ip(ip, &detected).is_err(),
+                "{ip} harus ditolak"
+            );
+        }
+    }
+
+    #[test]
+    fn read_runtime_config_exposes_platform_and_setup_flags() {
+        let conn = test_db();
+        conn.execute(
+            "INSERT INTO app_runtime_config
+                (id, mode, device_id, device_name, setup_completed,
+                 onboarding_tutorial_completed, setup_checklist_dismissed)
+             VALUES (1, 'standalone', 'dev-test', 'Perangkat Uji', 1, 0, 1)",
+            [],
+        )
+        .unwrap();
+
+        let config = read_runtime_config(&conn).unwrap();
+        assert_eq!(config.platform_os, "desktop");
+        assert!(!config.onboarding_tutorial_completed);
+        assert!(config.setup_checklist_dismissed);
+    }
+
+    #[test]
+    fn regenerate_server_instance_id_replaces_with_new_uuid_v4() {
+        let conn = test_db();
+        let old = "11111111-1111-4111-8111-111111111111";
+        conn.execute(
+            "INSERT INTO app_runtime_config (id, mode, device_id, device_name, server_instance_id)
+             VALUES (1, 'server', 'dev-test', 'Perangkat Uji', ?1)",
+            params![old],
+        )
+        .unwrap();
+
+        let new_id = regenerate_server_instance_id_db(&conn).unwrap();
+        assert_ne!(new_id, old, "identitas server harus berubah");
+        let parsed = uuid::Uuid::parse_str(&new_id).unwrap();
+        assert_eq!(parsed.get_version_num(), 4, "harus UUID v4: {new_id}");
+
+        let persisted: String = conn
+            .query_row(
+                "SELECT server_instance_id FROM app_runtime_config WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted, new_id, "nilai baru harus tersimpan");
+    }
 }
