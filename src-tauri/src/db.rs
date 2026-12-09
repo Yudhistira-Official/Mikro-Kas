@@ -294,8 +294,18 @@ pub fn ensure_runtime_config(conn: &Connection) {
 /// Memakai `COUNT(*) > 0` sebagai sinyal salah: instalasi bersih yang sudah punya baris
 /// (dibuat `ensure_runtime_config` saat start pertama) tapi wizard belum selesai akan
 /// ter-backfill `1` dan wizard hilang selamanya.
+///
+/// Slice 1 menambah tiga kolom aditif (`server_instance_id`,
+/// `onboarding_tutorial_completed`, `setup_checklist_dismissed`) beserta backfill satu kali
+/// untuk instalasi v4.0.x, plus pemulihan baris `admin` yang hilang/kosong.
 pub fn ensure_setup_state(conn: &Connection) {
     let had_setup_column = column_exists(conn, "app_runtime_config", "setup_completed");
+    // Kunci one-shot backfill: status kolom dicatat SEBELUM `ensure_column` menambahkannya,
+    // sehingga boot berikutnya tidak pernah menimpa pilihan pengguna.
+    let had_tutorial_column =
+        column_exists(conn, "app_runtime_config", "onboarding_tutorial_completed");
+    let had_checklist_column =
+        column_exists(conn, "app_runtime_config", "setup_checklist_dismissed");
     let had_runtime_config: bool = conn
         .query_row(
             "SELECT COUNT(*) FROM app_runtime_config WHERE id = 1",
@@ -312,6 +322,20 @@ pub fn ensure_setup_state(conn: &Connection) {
         "INTEGER NOT NULL DEFAULT 0",
     );
     ensure_runtime_config(conn);
+    // DDL aditif (idempotent) di luar transaksi data backfill di bawah.
+    ensure_column(conn, "app_runtime_config", "server_instance_id", "TEXT");
+    ensure_column(
+        conn,
+        "app_runtime_config",
+        "onboarding_tutorial_completed",
+        "INTEGER NOT NULL DEFAULT 0",
+    );
+    ensure_column(
+        conn,
+        "app_runtime_config",
+        "setup_checklist_dismissed",
+        "INTEGER NOT NULL DEFAULT 0",
+    );
 
     if !had_setup_column && had_runtime_config {
         // Instalasi lama (naik versi) tidak boleh melihat wizard setup.
@@ -320,6 +344,9 @@ pub fn ensure_setup_state(conn: &Connection) {
             [],
         );
     }
+
+    backfill_setup_flags(conn, had_tutorial_column, had_checklist_column);
+    recover_missing_admin(conn);
 
     // Normalisasi peran per platform: Android hanya client_mobile, desktop tanpa client_mobile.
     #[cfg(target_os = "android")]
@@ -333,6 +360,185 @@ pub fn ensure_setup_state(conn: &Connection) {
         [],
     );
 }
+
+/// Backfill data satu kali untuk `onboarding_tutorial_completed`,
+/// `setup_checklist_dismissed`, dan `server_instance_id` di dalam satu transaksi.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite yang sudah punya kolom baru.
+/// - `had_tutorial_column`: true bila kolom tutorial sudah ada sebelum DDL (berarti backfill
+///   tutorial sudah pernah jalan dan tidak boleh diulang).
+/// - `had_checklist_column`: sama untuk kolom checklist.
+///
+/// Side effects:
+/// - `UPDATE` baris `app_runtime_config` id = 1 (tutorial/checklist/server_instance_id).
+fn backfill_setup_flags(
+    conn: &Connection,
+    had_tutorial_column: bool,
+    had_checklist_column: bool,
+) {
+    // Transaksi data tunggal: semua backfill sukses bersama atau tidak sama sekali.
+    let tx = match conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(e) => {
+            eprintln!("DB_INIT: Transaksi backfill setup gagal dibuka: {e}");
+            return;
+        }
+    };
+
+    // Snapshot baris runtime config; `None` bila tabel/baris tidak ada (DB rusak/uji minimal).
+    let snapshot: Option<(String, i64, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT mode, setup_completed, device_secret, server_instance_id
+             FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .ok();
+
+    let Some((mode, setup_completed, device_secret, server_instance_id)) = snapshot else {
+        // Tidak ada yang bisa di-backfill; lepaskan transaksi (rollback).
+        return;
+    };
+
+    // Android yang sudah ter-pairing (device_secret terisi) tidak perlu tutorial lagi,
+    // begitu pula instalasi yang wizard-nya sudah selesai.
+    let has_device_secret = device_secret
+        .as_deref()
+        .map(|secret| !secret.trim().is_empty())
+        .unwrap_or(false);
+    if !had_tutorial_column && (has_device_secret || setup_completed == 1) {
+        let _ = tx.execute(
+            "UPDATE app_runtime_config SET onboarding_tutorial_completed = 1 WHERE id = 1",
+            [],
+        );
+    }
+
+    if !had_checklist_column && setup_completed == 1 {
+        let _ = tx.execute(
+            "UPDATE app_runtime_config SET setup_checklist_dismissed = 1 WHERE id = 1",
+            [],
+        );
+    }
+
+    // Server hasil upgrade harus langsung punya identitas stabil untuk verifikasi QR.
+    let needs_server_id = server_instance_id
+        .as_deref()
+        .map(|id| id.trim().is_empty())
+        .unwrap_or(true);
+    if mode == "server" && needs_server_id {
+        if let Err(e) = ensure_server_instance_id(&tx) {
+            eprintln!("DB_INIT: Gagal menyiapkan server_instance_id: {e}");
+        }
+    }
+
+    if let Err(e) = tx.commit() {
+        eprintln!("DB_INIT: Commit backfill setup gagal: {e}");
+    }
+}
+
+/// Pemulihan baris `admin` yang hilang atau punya `password_hash` kosong.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite yang mungkin sudah punya tabel `users`.
+///
+/// Returns: tidak ada (kegagalan hanya dicatat ke stderr).
+///
+/// Side effects:
+/// - `seed_default_admin` (bila baris admin hilang) atau menulis hash default bcrypt
+///   (bila `password_hash` kosong pada baris yang sudah ada).
+/// - Memaksa `setup_completed = 0` agar LAN login dan auto-start Server tetap terblokir
+///   sampai pengguna menetapkan password kuat pada wizard.
+///
+/// Catatan: `seed_default_admin` berhenti lebih awal bila sudah ada admin aktif, sehingga
+/// baris admin dengan hash kosong harus diperbaiki eksplisit di sini.
+fn recover_missing_admin(conn: &Connection) {
+    if !table_exists(conn, "users") {
+        return;
+    }
+
+    // `password_hash` NOT NULL, jadi `None` berarti baris admin tidak ada sama sekali.
+    let admin_hash: Option<String> = conn
+        .query_row(
+            "SELECT password_hash FROM users WHERE username = 'admin'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+
+    match admin_hash {
+        None => {
+            // Baris admin hilang: seed ulang memakai jalur resmi.
+            if let Err(e) = seed_default_admin(conn) {
+                eprintln!("DB_INIT: Seed admin gagal saat pemulihan: {e}");
+            }
+        }
+        Some(hash) if hash.trim().is_empty() => {
+            // Baris admin ada tapi hash kosong: tulis hash default bcrypt secara eksplisit.
+            match bcrypt::hash("admin", 10) {
+                Ok(new_hash) => {
+                    if let Err(e) = conn.execute(
+                        "UPDATE users SET password_hash = ?1, is_active = 1 WHERE username = 'admin'",
+                        rusqlite::params![new_hash],
+                    ) {
+                        eprintln!("DB_INIT: Gagal memperbaiki hash admin kosong: {e}");
+                    }
+                }
+                Err(e) => eprintln!("DB_INIT: Gagal membuat hash admin default: {e}"),
+            }
+        }
+        // Hash non-kosong (termasuk bcrypt v4.0.x) = admin sehat, jangan sentuh.
+        Some(_) => return,
+    }
+
+    let _ = conn.execute(
+        "UPDATE app_runtime_config SET setup_completed = 0 WHERE id = 1",
+        [],
+    );
+}
+
+/// Mengembalikan `server_instance_id` yang ada, atau mencetak & menyimpan UUID v4 baru.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config` dan baris id = 1.
+///
+/// Returns:
+/// - `Ok(String)`: UUID v4 identitas Server (stabil antar boot).
+/// - `Err(String)`: baris config tidak ada / penulisan gagal.
+///
+/// Side effects:
+/// - `UPDATE app_runtime_config SET server_instance_id = <uuid> WHERE id = 1` saat nilai
+///   belum ada atau kosong. Nilai yang sudah terisi tidak pernah ditimpa.
+pub(crate) fn ensure_server_instance_id(conn: &Connection) -> Result<String, String> {
+    // Nilai lama dibaca sebagai Option karena kolomnya nullable pada DB hasil upgrade.
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT server_instance_id FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("baca server_instance_id gagal: {e}"))?;
+
+    if let Some(id) = existing {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let updated = conn
+        .execute(
+            "UPDATE app_runtime_config SET server_instance_id = ?1 WHERE id = 1",
+            rusqlite::params![new_id],
+        )
+        .map_err(|e| format!("simpan server_instance_id gagal: {e}"))?;
+    if updated == 0 {
+        return Err("baris app_runtime_config id = 1 tidak ditemukan".to_string());
+    }
+    Ok(new_id)
+}
+
 
 /// Pragma SQLite untuk mode Server (desktop saja). Serialisasi tetap dijaga Mutex<Connection>.
 pub fn apply_server_pragmas(conn: &Connection) {
@@ -376,6 +582,23 @@ pub fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
             Some(false)
         })
         .unwrap_or(false)
+}
+
+/// True bila tabel ada (PRAGMA table_info mengembalikan minimal satu kolom).
+///
+/// Dipakai `recover_missing_admin` agar uji/DB minimal tanpa tabel `users` tidak
+/// memicu error saat startup.
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = match conn.prepare(&pragma) {
+        Ok(stmt) => stmt,
+        Err(_) => return false,
+    };
+    let exists = match stmt.query_map([], |_| Ok(())) {
+        Ok(mut rows) => rows.next().is_some(),
+        Err(_) => false,
+    };
+    exists
 }
 
 fn ensure_dir(dir: &PathBuf) -> Result<(), String> {
@@ -422,7 +645,7 @@ fn seed_default_admin(conn: &Connection) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_setup_state, seed_default_admin};
+    use super::{ensure_server_instance_id, ensure_setup_state, seed_default_admin};
     use bcrypt::verify;
     use rusqlite::{params, Connection};
 
@@ -668,5 +891,258 @@ mod tests {
         ensure_setup_state(&conn);
         let (_, flag) = runtime_row(&conn);
         assert_eq!(flag, 0, "wizard harus tetap muncul setelah restart");
+    }
+
+    // --- Slice 1: kolom wizard/checklist, server_instance_id, dan pemulihan admin ---
+
+    /// Skema `app_runtime_config` v4.0.2: sudah punya `setup_completed`, belum punya
+    /// `server_instance_id`, `onboarding_tutorial_completed`, dan `setup_checklist_dismissed`.
+    fn test_connection_v402() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                mode TEXT NOT NULL DEFAULT 'standalone'
+                    CHECK (mode IN ('standalone', 'server', 'client_pc', 'client_mobile')),
+                server_port INTEGER NOT NULL DEFAULT 8080,
+                server_ip TEXT,
+                device_id TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                device_secret TEXT,
+                paired_server_name TEXT,
+                session_token TEXT,
+                cached_user_json TEXT,
+                session_expires_at TEXT,
+                last_catalog_sync_at TEXT,
+                setup_completed INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// Menambahkan tabel `users` v4.0.2 ke koneksi yang sudah ada (untuk uji pemulihan admin).
+    fn add_users_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                nama_lengkap TEXT,
+                role TEXT NOT NULL DEFAULT 'kasir',
+                is_active INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT (datetime('now')),
+                updated_at TEXT DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+    }
+
+    /// Menyisipkan baris runtime config tunggal (id = 1) pada skema v4.0.2.
+    fn seed_runtime_row(
+        conn: &Connection,
+        mode: &str,
+        device_secret: Option<&str>,
+        setup_completed: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO app_runtime_config
+                 (id, mode, device_id, device_name, device_secret, setup_completed)
+             VALUES (1, ?1, 'dev-uji', 'PC Uji', ?2, ?3)",
+            params![mode, device_secret, setup_completed],
+        )
+        .unwrap();
+    }
+
+    /// Membaca (setup_completed, onboarding_tutorial_completed,
+    /// setup_checklist_dismissed, server_instance_id) dari baris id = 1.
+    fn runtime_flags(conn: &Connection) -> (i64, i64, i64, Option<String>) {
+        conn.query_row(
+            "SELECT setup_completed, onboarding_tutorial_completed,
+                    setup_checklist_dismissed, server_instance_id
+             FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fresh_install_flags_default_to_zero() {
+        // Instalasi bersih: admin sudah di-seed, tapi wizard + tutorial + checklist belum selesai.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        seed_default_admin(&conn).unwrap();
+
+        ensure_setup_state(&conn);
+
+        let (setup, tutorial, checklist, server_id) = runtime_flags(&conn);
+        assert_eq!(setup, 0, "instalasi bersih harus melihat wizard");
+        assert_eq!(tutorial, 0, "tutorial Android belum dijalankan");
+        assert_eq!(checklist, 0, "checklist belum ditutup");
+        assert_eq!(server_id, None, "server_instance_id baru dibuat di mode server");
+    }
+
+    #[test]
+    fn v40x_desktop_upgrade_backfills_checklist_and_tutorial() {
+        // Upgrade v4.0.x desktop: wizard sudah pernah selesai, jadi semua flag ikut selesai.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        seed_default_admin(&conn).unwrap();
+        seed_runtime_row(&conn, "standalone", None, 1);
+
+        ensure_setup_state(&conn);
+
+        let (setup, tutorial, checklist, _) = runtime_flags(&conn);
+        assert_eq!(setup, 1, "upgrade tidak boleh melihat wizard lagi");
+        assert_eq!(tutorial, 1, "tutorial backfill saat setup sudah selesai");
+        assert_eq!(checklist, 1, "checklist backfill saat setup sudah selesai");
+    }
+
+    #[test]
+    fn v402_server_upgrade_backfills_server_instance_id() {
+        // Upgrade v4.0.2 mode server: identitas server wajib langsung terisi dan stabil.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        seed_default_admin(&conn).unwrap();
+        seed_runtime_row(&conn, "server", None, 1);
+
+        ensure_setup_state(&conn);
+        let (_, _, _, first_id) = runtime_flags(&conn);
+        let first_id = first_id.expect("mode server harus punya server_instance_id");
+        assert!(!first_id.trim().is_empty());
+        assert!(
+            uuid::Uuid::parse_str(&first_id).is_ok(),
+            "server_instance_id harus UUID valid: {first_id}"
+        );
+
+        // Idempotensi: boot berikutnya tidak boleh mengganti identitas server.
+        ensure_setup_state(&conn);
+        let (_, _, _, second_id) = runtime_flags(&conn);
+        assert_eq!(Some(first_id), second_id);
+    }
+
+    #[test]
+    fn paired_android_upgrade_backfills_tutorial() {
+        // Android yang sudah ter-pairing (device_secret terisi) tidak perlu tutorial lagi.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        seed_default_admin(&conn).unwrap();
+        seed_runtime_row(&conn, "client_mobile", Some("secret-lama"), 0);
+
+        ensure_setup_state(&conn);
+
+        let (setup, tutorial, checklist, _) = runtime_flags(&conn);
+        assert_eq!(tutorial, 1, "device_secret terisi menandakan tutorial sudah dilewati");
+        assert_eq!(checklist, 0, "checklist khusus desktop");
+        assert_eq!(setup, 0, "setup tetap belum selesai pada client Android");
+    }
+
+    #[test]
+    fn checklist_backfill_runs_only_once() {
+        // Backfill hanya boleh sekali: bila pengguna menutup/membuka checklist setelahnya,
+        // nilai pilihannya tidak boleh ditimpa pada boot berikutnya.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        seed_default_admin(&conn).unwrap();
+        seed_runtime_row(&conn, "standalone", None, 1);
+
+        ensure_setup_state(&conn);
+        conn.execute(
+            "UPDATE app_runtime_config SET setup_checklist_dismissed = 0 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        ensure_setup_state(&conn);
+
+        let (_, _, checklist, _) = runtime_flags(&conn);
+        assert_eq!(checklist, 0, "backfill checklist tidak boleh berulang");
+    }
+
+    #[test]
+    fn missing_admin_row_is_reseeded_and_setup_reopened() {
+        // Tabel users ada tapi baris admin hilang: seed ulang dan paksa wizard terbuka.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        seed_runtime_row(&conn, "standalone", None, 1);
+
+        ensure_setup_state(&conn);
+
+        let (setup, _, _, _) = runtime_flags(&conn);
+        assert_eq!(setup, 0, "LAN login & auto-start harus terblokir sampai password baru");
+        assert_eq!(count_username(&conn, "admin"), 1);
+        let (_, role, active) = seeded_admin_fields(&conn);
+        assert_eq!(role, "admin");
+        assert_eq!(active, 1);
+        assert!(verify("admin", &password_hash(&conn, "admin")).unwrap());
+    }
+
+    #[test]
+    fn empty_admin_hash_is_repaired_and_setup_reopened() {
+        // Baris admin ada tapi password_hash kosong: perbaiki hash default + buka wizard.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        conn.execute(
+            "INSERT INTO users (username, password_hash, nama_lengkap, role, is_active)
+             VALUES ('admin', '   ', 'Administrator', 'admin', 1)",
+            [],
+        )
+        .unwrap();
+        seed_runtime_row(&conn, "standalone", None, 1);
+
+        ensure_setup_state(&conn);
+
+        let (setup, _, _, _) = runtime_flags(&conn);
+        assert_eq!(setup, 0, "hash kosong harus memaksa setup ulang");
+        let (_, role, active) = seeded_admin_fields(&conn);
+        assert_eq!(role, "admin");
+        assert_eq!(active, 1);
+        let hash = password_hash(&conn, "admin");
+        assert!(!hash.trim().is_empty());
+        assert!(verify("admin", &hash).unwrap(), "hash default harus valid");
+    }
+
+    #[test]
+    fn valid_admin_keeps_setup_completed() {
+        // Upgrade normal (hash bcrypt asli) tidak boleh membuka ulang wizard.
+        let conn = test_connection_v402();
+        add_users_table(&conn);
+        seed_default_admin(&conn).unwrap();
+        seed_runtime_row(&conn, "standalone", None, 1);
+
+        ensure_setup_state(&conn);
+
+        let (setup, _, _, _) = runtime_flags(&conn);
+        assert_eq!(setup, 1);
+    }
+
+    #[test]
+    fn ensure_server_instance_id_mints_once() {
+        // Mint UUID v4 satu kali, lalu selalu mengembalikan nilai yang sama.
+        let conn = test_connection_v402();
+        seed_runtime_row(&conn, "standalone", None, 0);
+        // Kolom dibuat oleh `ensure_setup_state`; di sini disiapkan manual agar fokus uji.
+        conn.execute(
+            "ALTER TABLE app_runtime_config ADD COLUMN server_instance_id TEXT",
+            [],
+        )
+        .unwrap();
+
+        let first = ensure_server_instance_id(&conn).unwrap();
+        assert!(!first.trim().is_empty());
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+
+        let second = ensure_server_instance_id(&conn).unwrap();
+        assert_eq!(first, second, "identitas server harus idempotent");
+
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT server_instance_id FROM app_runtime_config WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some(first.as_str()));
     }
 }

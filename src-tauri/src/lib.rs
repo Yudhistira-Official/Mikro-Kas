@@ -8,6 +8,9 @@ mod db;
 #[cfg(not(target_os = "android"))]
 mod lan_server;
 mod lan_client;
+// DTO LAN dipakai bersama desktop & Android: deklarasi wajib tanpa cfg agar
+// build Android tidak pernah merujuk modul `lan_server` yang khusus desktop.
+pub mod lan_types;
 mod logger;
 mod models;
 mod pdf_plugin;
@@ -67,19 +70,45 @@ pub fn run() {
                 app.manage(lan_server::LanServerState::new(app.handle().clone()));
                 app.manage(lan_server::LanServerHandle::default());
                 if runtime_mode == "server" {
-                    let port = {
+                    // Baca mode/port/flag setup dalam satu query di bawah mutex DB, lalu
+                    // pastikan identitas server terisi SEBELUM lock dilepas.
+                    let (port, setup_completed) = {
                         let state = app.state::<db::DbState>();
                         let conn = state.0.lock().map_err(|e| anyhow::Error::msg(e.to_string()))?;
-                        conn.query_row(
-                            "SELECT server_port FROM app_runtime_config WHERE id = 1",
-                            [],
-                            |row| row.get::<_, i64>(0),
-                        )
-                        .unwrap_or(8080)
+                        let (mode, port, setup_completed): (String, i64, i64) = conn
+                            .query_row(
+                                "SELECT mode, server_port, setup_completed
+                                 FROM app_runtime_config WHERE id = 1",
+                                [],
+                                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                            )
+                            .unwrap_or_else(|_| ("standalone".to_string(), 8080, 0));
+                        // Upgrade v4.0.x mode server wajib langsung punya server_instance_id;
+                        // kegagalan dicatat, bukan panic, agar app tetap bisa dibuka.
+                        if mode == "server" {
+                            if let Err(e) = db::ensure_server_instance_id(&conn) {
+                                logger::log(&format!(
+                                    "LAN_SERVER: gagal menyiapkan server_instance_id: {e}"
+                                ));
+                            }
+                        }
+                        (port, setup_completed)
                     };
-                    match lan_server::start_lan_server(app.handle(), port.max(1) as u16) {
-                        Ok(actual) => logger::log(&format!("LAN_SERVER: aktif di port {actual}")),
-                        Err(e) => logger::log(&format!("LAN_SERVER: gagal start otomatis: {e}")),
+                    // Auto-start hanya setelah wizard selesai: LAN login & pairing harus
+                    // tetap terblokir pada instalasi yang belum menyetel password.
+                    if setup_completed == 1 {
+                        match lan_server::start_lan_server(app.handle(), port.max(1) as u16) {
+                            Ok(actual) => {
+                                logger::log(&format!("LAN_SERVER: aktif di port {actual}"))
+                            }
+                            Err(e) => {
+                                logger::log(&format!("LAN_SERVER: gagal start otomatis: {e}"))
+                            }
+                        }
+                    } else {
+                        logger::log(
+                            "LAN_SERVER: auto-start ditunda sampai setup wizard selesai",
+                        );
                     }
                 }
             }
