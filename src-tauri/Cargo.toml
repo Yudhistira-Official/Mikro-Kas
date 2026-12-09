@@ -42,7 +42,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Provider crypto rustls dipasang eksplisit di awal `run()`; reqwest 0.13 lewat
 # tauri-plugin-updater memakai `rustls-no-provider` dan panic bila belum ada provider.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokio-tungstenite = "0.24"
+# Rustls/ring/webpki-roots sudah dipakai reqwest; WSS memakai stack TLS yang sama.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 local-ip-address = "0.6"
 uuid = { version = "1", features = ["v4"] }

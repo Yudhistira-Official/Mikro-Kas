@@ -2,16 +2,18 @@
 
 use super::sync;
 use super::{
-    apply_catalog, dedupe_candidate_ips, enforce_cached_session, estimate_offline_total,
-    evaluate_cached_session, evaluate_server_id, CachedSessionVerdict, ClientError,
-    ClientErrorCode, ClientItemInput, ClientTransactionInput, PairingQrPayload,
-    ServerHealthResponse, ServerIdDecision,
+    apply_catalog, dedupe_candidate_endpoints, dedupe_candidate_ips, enforce_cached_session,
+    estimate_offline_total, evaluate_cached_session, evaluate_server_id, http_to_ws_url,
+    is_local_lan_endpoint, normalize_endpoint_url, probe_endpoints_and_select,
+    save_pairing_with_endpoints, update_active_endpoint, CachedSessionVerdict, ClientError,
+    ClientErrorCode, ClientItemInput, ClientTransactionInput, PairingQrPayload, RuntimeSnapshot,
+    ServerHealthResponse, ServerIdDecision, MAX_ENDPOINT_CANDIDATES,
 };
 use crate::commands::user_cmd::{AuthState, User};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn test_db(label: &str) -> Connection {
     let stamp = SystemTime::now()
@@ -715,4 +717,225 @@ fn catalog_sync_matching_identity_or_legacy_payload_keeps_session() {
     assert!(cached_json.is_some());
     assert!(expires.is_some());
     assert!(auth.0.lock().unwrap().is_some());
+}
+
+// --- R1: multi-endpoint normalization, probing cepat, dan failover ---
+
+#[test]
+fn normalize_endpoint_url_accepts_full_urls_and_bare_hosts() {
+    assert_eq!(
+        normalize_endpoint_url(" https://abc.trycloudflare.com/ ", None)
+            .unwrap(),
+        "https://abc.trycloudflare.com"
+    );
+    assert_eq!(
+        normalize_endpoint_url("http://192.168.1.10:8080///", None)
+            .unwrap(),
+        "http://192.168.1.10:8080"
+    );
+    assert_eq!(
+        normalize_endpoint_url("kasir.toko.id", Some(8443))
+            .unwrap(),
+        "http://kasir.toko.id:8443"
+    );
+    assert_eq!(
+        normalize_endpoint_url("192.168.1.10", Some(8080))
+            .unwrap(),
+        "http://192.168.1.10:8080"
+    );
+    // URL lengkap tanpa port tidak boleh diberi default_port.
+    assert_eq!(
+        normalize_endpoint_url("https://kasir.toko.id", Some(8443))
+            .unwrap(),
+        "https://kasir.toko.id"
+    );
+}
+
+#[test]
+fn normalize_endpoint_url_rejects_invalid_input() {
+    for raw in ["", "ftp://toko.id", "https://toko.id/api", "http://toko.id?x=1", "http://toko.id/#a", "http://to ko.id", "toko.id"] {
+        assert!(
+            normalize_endpoint_url(raw, if raw == "toko.id" { None } else { Some(8080) }).is_err(),
+            "{raw} harus ditolak"
+        );
+    }
+}
+
+#[test]
+fn http_to_ws_url_maps_scheme_and_adds_events_path() {
+    assert_eq!(
+        http_to_ws_url("http://192.168.1.5:8080").unwrap(),
+        "ws://192.168.1.5:8080/ws/events"
+    );
+    assert_eq!(
+        http_to_ws_url("https://toko.trycloudflare.com").unwrap(),
+        "wss://toko.trycloudflare.com/ws/events"
+    );
+    assert!(http_to_ws_url("https://toko.id/path").is_err());
+}
+
+#[test]
+fn is_local_lan_endpoint_prefers_only_http_private_hosts() {
+    assert!(is_local_lan_endpoint("http://192.168.1.10:8080"));
+    assert!(is_local_lan_endpoint("http://10.0.0.5"));
+    assert!(is_local_lan_endpoint("http://172.31.1.1"));
+    assert!(is_local_lan_endpoint("http://100.64.0.1")); // Tailscale/CGNAT
+    assert!(is_local_lan_endpoint("http://localhost:8080"));
+    assert!(!is_local_lan_endpoint("https://192.168.1.10"));
+    assert!(!is_local_lan_endpoint("http://8.8.8.8:8080"));
+}
+
+#[test]
+fn dedupe_candidate_endpoints_merges_lan_https_dedupes_and_caps() {
+    let endpoints = vec![
+        "https://toko.trycloudflare.com".to_string(),
+        "http://192.168.1.10:8080".to_string(),
+        "https://toko.trycloudflare.com/".to_string(),
+    ];
+    let candidates = vec!["192.168.1.11".to_string(), "192.168.1.12".to_string()];
+    let urls = dedupe_candidate_endpoints("192.168.1.10", 8080, &candidates, &endpoints, 6);
+    assert_eq!(urls.len(), 4, "duplikat primary/endpoint dibuang");
+    assert_eq!(urls[0], "http://192.168.1.10:8080");
+    assert_eq!(urls[1], "http://192.168.1.11:8080");
+    assert_eq!(urls[2], "http://192.168.1.12:8080");
+    assert_eq!(urls[3], "https://toko.trycloudflare.com");
+
+    // QR legacy tanpa `endpoints`: tetap menghasilkan kandidat LAN.
+    let legacy = dedupe_candidate_endpoints("192.168.1.10", 8080, &candidates, &[], 6);
+    assert_eq!(legacy.len(), 3);
+    assert_eq!(legacy[0], "http://192.168.1.10:8080");
+
+    // Batas keras 6 endpoint.
+    let many: Vec<String> = (1..=10)
+        .map(|index| format!("http://192.168.2.{index}:8080"))
+        .collect();
+    assert_eq!(
+        dedupe_candidate_endpoints("10.0.0.1", 8080, &many, &[], 99).len(),
+        MAX_ENDPOINT_CANDIDATES
+    );
+}
+
+#[test]
+fn qr_payload_with_endpoints_is_backward_compatible() {
+    let payload = r#"{
+        "server_ip":"192.168.1.10","port":8080,"pairing_token":"pr_abc",
+        "endpoints":["https://toko.trycloudflare.com"]
+    }"#;
+    let parsed: PairingQrPayload = serde_json::from_str(payload).unwrap();
+    assert_eq!(parsed.endpoints.len(), 1);
+    let legacy: PairingQrPayload =
+        serde_json::from_str(r#"{"server_ip":"192.168.1.10","port":8080,"pairing_token":"pr_abc"}"#)
+            .unwrap();
+    assert!(legacy.endpoints.is_empty());
+}
+
+/// Jalankan server health tiruan di loopback; `hang = true` membiarkan koneksi
+/// menggantung tanpa mengirim respons (untuk menguji short-circuit/timeout).
+async fn spawn_mock_health(hang: bool) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock health");
+    let address = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        if hang {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            return;
+        }
+        let body = r#"{"status":"ok","app":"mikrokas","version":"4.1.0","store_name":"Toko Uji","server_id":"srv-uji","server_time":"2026-12-09T00:00:00Z"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[tokio::test]
+async fn probe_endpoints_short_circuits_when_primary_is_healthy() {
+    let (healthy, healthy_task) = spawn_mock_health(false).await;
+    // Endpoint kedua menggantung; permenang indeks 0 harus meng-abort probe ini.
+    let (hanging, hanging_task) = spawn_mock_health(true).await;
+    let urls = vec![healthy.clone(), hanging];
+
+    let started = Instant::now();
+    let (winner, health) = probe_endpoints_and_select(&urls, Some("srv-uji"), false)
+        .await
+        .expect("health primer harus menang");
+    let elapsed = started.elapsed();
+    assert_eq!(winner, healthy);
+    assert_eq!(health.store_name, "Toko Uji");
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "tidak boleh menunggu hanging endpoint 8 detik: {elapsed:?}"
+    );
+    healthy_task.abort();
+    hanging_task.abort();
+}
+
+#[tokio::test]
+async fn probe_endpoints_falls_back_to_remote_after_lan_hangs() {
+    let (lan_hanging, lan_task) = spawn_mock_health(true).await;
+    // `0.0.0.0` bukan LAN menurut `is_local_lan_endpoint`, tetapi di Linux
+    // tetap terhubung ke loopback — cukup untuk menguji jendela kasih remote.
+    let (remote_reply, remote_task) = spawn_mock_health(false).await;
+    let remote = remote_reply.replacen("127.0.0.1", "0.0.0.0", 1);
+    let urls = vec![lan_hanging, remote.clone()];
+
+    let started = Instant::now();
+    let (winner, _) = probe_endpoints_and_select(&urls, Some("srv-uji"), false)
+        .await
+        .expect("remote harus menang setelah LAN gagal");
+    assert_eq!(winner, remote);
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "remote harus dipilih setelah jendela kasih 1.2 detik, bukan 8 detik"
+    );
+    lan_task.abort();
+    remote_task.abort();
+}
+
+#[test]
+fn pairing_endpoints_persist_and_failover_updates_active() {
+    let conn = test_db("multi_endpoint");
+    let endpoints = vec![
+        "http://192.168.1.10:8080".to_string(),
+        "https://toko.trycloudflare.com".to_string(),
+    ];
+    save_pairing_with_endpoints(
+        &conn,
+        "https://toko.trycloudflare.com",
+        &endpoints,
+        "Toko Uji",
+        "secret-tidak-dicetak",
+    )
+    .unwrap();
+
+    let snapshot = RuntimeSnapshot::read(&conn).unwrap();
+    assert_eq!(
+        snapshot.base_url().unwrap(),
+        "https://toko.trycloudflare.com"
+    );
+    assert_eq!(snapshot.ws_url().unwrap(), "wss://toko.trycloudflare.com/ws/events");
+    // Fallback legacy `http://{server_ip}:{server_port}` ikut masuk daftar.
+    assert_eq!(snapshot.all_endpoints().len(), 3);
+    assert_eq!(
+        snapshot.all_endpoints()[2],
+        "http://toko.trycloudflare.com:443"
+    );
+    assert_eq!(snapshot.server_ip.as_deref(), Some("toko.trycloudflare.com"));
+    assert_eq!(snapshot.server_port, 443);
+
+    update_active_endpoint(&conn, "http://192.168.1.10:8080").unwrap();
+    let updated = RuntimeSnapshot::read(&conn).unwrap();
+    assert_eq!(updated.active_endpoint_url.as_deref(), Some("http://192.168.1.10:8080"));
+    assert_eq!(updated.base_url().unwrap(), "http://192.168.1.10:8080");
+    assert_eq!(updated.all_endpoints()[0], "http://192.168.1.10:8080");
+    assert_eq!(updated.server_port, 8080);
 }

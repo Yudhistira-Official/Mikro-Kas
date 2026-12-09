@@ -4,14 +4,15 @@ use crate::commands::user_cmd::{AuthState, User};
 use crate::db::DbState;
 use crate::lan_client::sync::{self, OfflineQueueStatus, SyncBatchResult};
 use crate::lan_client::{
-    self, CachedSessionVerdict, CatalogSyncSummary, ClientError, ClientErrorCode,
-    ClientTransactionInput, ClientTransactionResult, LanLoginResponse, LowStockItem,
+    self, normalize_endpoint_url, CachedSessionVerdict, CatalogSyncSummary, ClientError,
+    ClientErrorCode, ClientTransactionInput, ClientTransactionResult, LanLoginResponse, LowStockItem,
     MonitoringSummary, MonitoringTransactionDetail, MonitoringTransactionsPage,
     PairingVerifyResult, RuntimeSnapshot, ServerHealthResponse, ServerPairingResponse,
-    ServerSessionUser,
+    ServerSessionUser, MAX_ENDPOINT_CANDIDATES,
 };
 use rusqlite::OptionalExtension;
 use serde_json::Value;
+use std::future::Future;
 use tauri::{AppHandle, Manager, State};
 
 fn snapshot(state: &DbState) -> Result<RuntimeSnapshot, String> {
@@ -19,20 +20,87 @@ fn snapshot(state: &DbState) -> Result<RuntimeSnapshot, String> {
     RuntimeSnapshot::read(&conn)
 }
 
-/// Validasi alamat Server dari QR/input manual.
+/// Cari endpoint alternatif yang sehat setelah endpoint aktif gagal jaringan.
 ///
 /// Parameters:
-/// - `server_ip`: alamat mentah dari pengguna/QR.
+/// - `state`: DB state untuk menyimpan pemenang failover.
+/// - `runtime`: snapshot berisi daftar endpoint yang diketahui.
+/// - `failed_url`: endpoint yang baru saja gagal (dikecualikan).
 ///
 /// Returns:
-/// - `Ok(String)` alamat yang sudah di-trim.
-/// - `Err(ClientError)` `invalid_payload` bila kosong atau mengandung skema/path.
-fn validate_server_address(server_ip: &str) -> Result<String, ClientError> {
-    let trimmed = server_ip.trim();
-    if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
-        return Err(ClientError::invalid_payload("Alamat server tidak valid"));
+/// - `Some(url)` bila ada alternatif sehat; `active_endpoint_url` sudah diperbarui.
+/// - `None` bila tidak ada kandidat atau semua alternatif gagal.
+///
+/// Side effects:
+/// - Menulis `active_endpoint_url`, `server_ip`, `server_port` bila failover sukses.
+async fn failover_endpoint(
+    state: &DbState,
+    runtime: &RuntimeSnapshot,
+    failed_url: &str,
+) -> Option<String> {
+    let alternates: Vec<String> = runtime
+        .all_endpoints()
+        .into_iter()
+        .filter(|url| url != failed_url)
+        .collect();
+    if alternates.is_empty() {
+        return None;
     }
-    Ok(trimmed.to_string())
+    let (winner, _) = lan_client::probe_endpoints_and_select(&alternates, None, true)
+        .await
+        .ok()?;
+    let conn = state.0.lock().ok()?;
+    if let Err(error) = lan_client::update_active_endpoint(&conn, &winner) {
+        eprintln!("LAN_CLIENT: gagal menyimpan failover endpoint: {error}");
+        return None;
+    }
+    Some(winner)
+}
+
+/// Jalankan permintaan sekali, lalu retry satu kali ke endpoint alternatif hanya
+/// untuk kegagalan transport (`status == None`).
+///
+/// Parameters:
+/// - `request`: closure yang menerima URL owning dan menghasilkan future permintaan.
+///
+/// Returns:
+/// - Hasil permintaan pertama bila sukses; hasil retry bila sukses; error terakhir.
+/// - Error HTTP (401/403/429/5xx) TIDAK pernah memicu failover.
+async fn with_failover<T, F, Fut>(
+    state: &DbState,
+    runtime: &RuntimeSnapshot,
+    base_url: &str,
+    mut request: F,
+) -> Result<T, ClientError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<T, ClientError>>,
+{
+    match request(base_url.to_string()).await {
+        Ok(value) => Ok(value),
+        Err(error) if error.status.is_none() => {
+            if let Some(winner) = failover_endpoint(state, runtime, base_url).await {
+                request(winner).await
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Validasi dan normalisasi alamat Server dari QR/input manual.
+///
+/// Parameters:
+/// - `server_ip`: URL penuh (`http://`/`https://`) atau host/IP mentah.
+/// - `port`: port default untuk host tanpa skema; `0` dibolehkan untuk URL penuh.
+///
+/// Returns:
+/// - `Ok(String)` origin bersih tanpa trailing slash.
+/// - `Err(ClientError::invalid_payload)` bila alamat kosong/malformed.
+fn validate_server_address(server_ip: &str, port: u16) -> Result<String, ClientError> {
+    let default_port = if port > 0 { Some(port) } else { None };
+    normalize_endpoint_url(server_ip, default_port)
 }
 
 /// Nama perangkat efektif: input pengguna bila ada, selain itu nama perangkat runtime.
@@ -44,25 +112,25 @@ fn resolve_device_name(runtime: &RuntimeSnapshot, device_name: Option<&str>) -> 
         .unwrap_or_else(|| runtime.device_name.clone())
 }
 
-/// Simpan IP pemenang + kredensial perangkat setelah pairing sukses.
+/// Simpan endpoint pemenang + kandidat + kredensial setelah pairing sukses.
 ///
 /// Side effects:
-/// - Menulis `server_ip`, `server_port`, `paired_server_name`, `device_secret`,
-///   dan `mode = 'client_mobile'` ke `app_runtime_config`.
+/// - Menulis `active_endpoint_url`, `server_endpoints_json`, `server_ip`,
+///   `server_port`, `paired_server_name`, `device_secret`, dan mode client.
 fn persist_pairing(
     state: &DbState,
-    server_ip: &str,
-    port: i64,
+    winner_url: &str,
+    endpoints: &[String],
     response: &ServerPairingResponse,
 ) -> Result<(), ClientError> {
     let conn = state
         .0
         .lock()
         .map_err(|e| ClientError::invalid_payload(format!("Gagal mengunci database: {e}")))?;
-    lan_client::save_pairing(
+    lan_client::save_pairing_with_endpoints(
         &conn,
-        server_ip,
-        port,
+        winner_url,
+        endpoints,
         &response.store_name,
         &response.device_secret,
     )
@@ -72,8 +140,8 @@ fn persist_pairing(
 /// Terima respons pairing: tolak bila Server tidak memasangkan, lalu simpan kredensial.
 fn finish_pairing(
     state: &DbState,
-    server_ip: &str,
-    port: i64,
+    winner_url: &str,
+    endpoints: &[String],
     response: ServerPairingResponse,
 ) -> Result<PairingVerifyResult, ClientError> {
     if !response.paired {
@@ -81,7 +149,7 @@ fn finish_pairing(
             "Server menolak pairing perangkat",
         ));
     }
-    persist_pairing(state, server_ip, port, &response)?;
+    persist_pairing(state, winner_url, endpoints, &response)?;
     Ok(PairingVerifyResult {
         paired: true,
         store_name: response.store_name,
@@ -236,22 +304,16 @@ pub async fn test_and_save_server_connection(
     port: u16,
     mode: String,
 ) -> Result<ServerHealthResponse, String> {
-    let server_ip = server_ip.trim().to_string();
-    if server_ip.is_empty() || server_ip.contains("://") || server_ip.contains('/') {
-        return Err("Alamat server tidak valid".into());
-    }
-    if port == 0 {
-        return Err("Port server tidak valid".into());
-    }
+    let base_url = validate_server_address(&server_ip, port).map_err(|error| error.message)?;
+    let (host, effective_port) = lan_client::endpoint_host_port(&base_url)?;
     if !matches!(mode.as_str(), "client_pc" | "client_mobile") {
         return Err(format!("Mode client tidak valid: {mode}"));
     }
-    let base_url = format!("http://{server_ip}:{port}");
     let health = lan_client::test_connection(&base_url)
         .await
         .map_err(|e| e.message)?;
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    lan_client::save_connection(&conn, &server_ip, port, &mode, &health.store_name)?;
+    lan_client::save_connection(&conn, &host, effective_port, &mode, &health.store_name)?;
     Ok(health)
 }
 
@@ -261,11 +323,8 @@ pub async fn probe_server_health(
     port: u16,
 ) -> Result<ServerHealthResponse, ClientError> {
     // Probe non-saving: tidak menyentuh database sama sekali.
-    let server_ip = validate_server_address(&server_ip)?;
-    if port == 0 {
-        return Err(ClientError::invalid_payload("Port server tidak valid"));
-    }
-    let base_url = format!("http://{server_ip}:{port}");
+    // Menerima URL penuh (port diabaikan) ataupun IP/host + port.
+    let base_url = validate_server_address(&server_ip, port)?;
     lan_client::test_connection(&base_url).await
 }
 
@@ -282,25 +341,29 @@ pub async fn verify_mobile_pairing_qr(
     let device_name = resolve_device_name(&runtime, device_name.as_deref());
     let port = payload.port as u16;
 
-    // Coba semua kandidat IP (maksimal 4) dan pilih Server pertama yang sah.
-    let (server_ip, _health) = lan_client::probe_candidates_and_select(
+    // Probe semua kandidat (maksimal 6 URL) dan langsung pakai pemenang sehat.
+    let endpoints = lan_client::dedupe_candidate_endpoints(
         &payload.server_ip,
+        port,
         &payload.candidates,
+        &payload.endpoints,
+        MAX_ENDPOINT_CANDIDATES,
+    );
+    let (winner_url, _health) = lan_client::probe_endpoints_and_select(
+        &endpoints,
         payload.server_id.as_deref(),
         allow_unverified_server.unwrap_or(false),
-        port,
     )
     .await?;
 
-    let base_url = format!("http://{server_ip}:{port}");
     let response = lan_client::verify_pairing(
-        &base_url,
+        &winner_url,
         &payload.pairing_token,
         &runtime.device_id,
         &device_name,
     )
     .await?;
-    finish_pairing(&state, &server_ip, payload.port, response)
+    finish_pairing(&state, &winner_url, &endpoints, response)
 }
 
 #[tauri::command]
@@ -312,10 +375,7 @@ pub async fn verify_mobile_pairing_manual(
     device_name: Option<String>,
     allow_unverified_server: Option<bool>,
 ) -> Result<PairingVerifyResult, ClientError> {
-    let server_ip = validate_server_address(&server_ip)?;
-    if port == 0 {
-        return Err(ClientError::invalid_payload("Port server tidak valid"));
-    }
+    let base_url = validate_server_address(&server_ip, port)?;
     let pairing_token = pairing_token.trim();
     if pairing_token.is_empty() {
         return Err(ClientError::invalid_payload("Token pairing wajib diisi"));
@@ -325,24 +385,21 @@ pub async fn verify_mobile_pairing_manual(
 
     // Input manual tidak membawa `server_id`; health probe tetap memastikan
     // alamat benar-benar Server MikroKas sebelum verifikasi token.
-    let (server_ip, _health) = lan_client::probe_candidates_and_select(
-        &server_ip,
-        &[],
+    let (winner_url, _health) = lan_client::probe_endpoints_and_select(
+        &[base_url.clone()],
         None,
         allow_unverified_server.unwrap_or(false),
-        port,
     )
     .await?;
 
-    let base_url = format!("http://{server_ip}:{port}");
     let response = lan_client::verify_pairing(
-        &base_url,
+        &winner_url,
         pairing_token,
         &runtime.device_id,
         &device_name,
     )
     .await?;
-    finish_pairing(&state, &server_ip, port as i64, response)
+    finish_pairing(&state, &winner_url, &[winner_url.clone()], response)
 }
 
 #[tauri::command]
@@ -353,9 +410,22 @@ pub async fn lan_login(
     password: String,
 ) -> Result<LanLoginResponse, String> {
     let runtime = snapshot(&state)?;
-    let response = lan_client::login(&runtime, username.trim(), &password)
+    let username = username.trim().to_string();
+    let response = {
+        let runtime = runtime.clone();
+        with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+            let runtime = runtime.clone();
+            let username = username.clone();
+            let password = password.clone();
+            async move {
+                let mut attempt = runtime;
+                attempt.active_endpoint_url = Some(base_url);
+                lan_client::login(&attempt, &username, &password).await
+            }
+        })
         .await
-        .map_err(|e| e.message)?;
+        .map_err(|error| error.message)?
+    };
 
     {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
@@ -403,6 +473,7 @@ pub async fn disconnect_lan_server(
     conn.execute(
         "UPDATE app_runtime_config
          SET server_ip = NULL, device_secret = NULL, paired_server_name = NULL,
+             active_endpoint_url = NULL, server_endpoints_json = NULL,
              updated_at = datetime('now')
          WHERE id = 1",
         [],
@@ -418,9 +489,13 @@ pub async fn sync_catalog_from_server(
     auth: State<'_, AuthState>,
 ) -> Result<CatalogSyncSummary, String> {
     let runtime = snapshot(&state)?;
-    let base_url = runtime.base_url()?;
     let token = runtime.token()?.to_string();
-    let payload = match lan_client::fetch_catalog(&base_url, &token).await {
+    let payload = with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        async move { lan_client::fetch_catalog(&base_url, &token).await }
+    })
+    .await;
+    let payload = match payload {
         Ok(payload) => payload,
         Err(error) => {
             // Reconnect pertama yang ditolak Server (401/403) berarti sesi/perangkat
@@ -459,10 +534,16 @@ pub async fn submit_client_transaction(
 ) -> Result<ClientTransactionResult, String> {
     let (uuid, payload) = lan_client::build_transaction_payload(&input)?;
     let runtime = snapshot(&state)?;
-    let base_url = runtime.base_url()?;
     let token = runtime.token()?.to_string();
 
-    match lan_client::post_transaction(&base_url, &token, &payload).await {
+    // Transport error mencoba failover dulu sebelum transaksi dimasukkan antrean offline.
+    let response = with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        let payload = payload.clone();
+        async move { lan_client::post_transaction(&base_url, &token, &payload).await }
+    })
+    .await;
+    match response {
         Ok(response) => Ok(transaction_result(&response, uuid)),
         Err(error) => {
             let queueable = error.status.is_none()
@@ -512,11 +593,14 @@ pub async fn fetch_monitoring_summary(
     tanggal: Option<String>,
 ) -> Result<MonitoringSummary, String> {
     let runtime = snapshot(&state)?;
-    let base_url = runtime.base_url()?;
-    let token = runtime.token()?;
-    lan_client::fetch_monitoring_summary(&base_url, token, tanggal.as_deref())
-        .await
-        .map_err(|e| e.message)
+    let token = runtime.token()?.to_string();
+    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        let tanggal = tanggal.clone();
+        async move { lan_client::fetch_monitoring_summary(&base_url, &token, tanggal.as_deref()).await }
+    })
+    .await
+    .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -526,11 +610,17 @@ pub async fn fetch_monitoring_transactions(
     kasir_id: Option<i64>,
 ) -> Result<MonitoringTransactionsPage, String> {
     let runtime = snapshot(&state)?;
-    let base_url = runtime.base_url()?;
-    let token = runtime.token()?;
-    lan_client::fetch_monitoring_transactions(&base_url, token, tanggal.as_deref(), kasir_id)
-        .await
-        .map_err(|e| e.message)
+    let token = runtime.token()?.to_string();
+    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        let tanggal = tanggal.clone();
+        async move {
+            lan_client::fetch_monitoring_transactions(&base_url, &token, tanggal.as_deref(), kasir_id)
+                .await
+        }
+    })
+    .await
+    .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -539,11 +629,13 @@ pub async fn fetch_monitoring_transaction_detail(
     transaksi_id: i64,
 ) -> Result<MonitoringTransactionDetail, String> {
     let runtime = snapshot(&state)?;
-    let base_url = runtime.base_url()?;
-    let token = runtime.token()?;
-    lan_client::fetch_monitoring_detail(&base_url, token, transaksi_id)
-        .await
-        .map_err(|e| e.message)
+    let token = runtime.token()?.to_string();
+    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        async move { lan_client::fetch_monitoring_detail(&base_url, &token, transaksi_id).await }
+    })
+    .await
+    .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -551,11 +643,13 @@ pub async fn fetch_monitoring_low_stock(
     state: State<'_, DbState>,
 ) -> Result<Vec<LowStockItem>, String> {
     let runtime = snapshot(&state)?;
-    let base_url = runtime.base_url()?;
-    let token = runtime.token()?;
-    lan_client::fetch_low_stock(&base_url, token)
-        .await
-        .map_err(|e| e.message)
+    let token = runtime.token()?.to_string();
+    with_failover(&state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        async move { lan_client::fetch_low_stock(&base_url, &token).await }
+    })
+    .await
+    .map_err(|error| error.message)
 }
 
 #[tauri::command]

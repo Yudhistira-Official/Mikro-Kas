@@ -16,10 +16,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Batas waktu permintaan biasa (`GET`/`POST` API). R1: dinaikkan dari 5s ke 15s
+/// agar koneksi HTTPS/Tunnel yang lebih lambat tidak gagal prematur.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Batas waktu health probe per endpoint. R1: dinaikkan dari 4s ke 8s;
+/// probing paralel + short-circuit mencegah total tunggu 8s saat endpoint utama sehat.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
 pub const LOGO_MAX_BYTES: usize = 200 * 1024;
 pub const METODE_BAYAR_VALID: [&str; 4] = ["tunai", "qris", "transfer", "lainnya"];
 
@@ -248,6 +252,7 @@ impl std::error::Error for ClientError {}
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {
     pub mode: String,
+    /// IP/host legacy (kompatibel UI lama); boleh berisi URL penuh.
     pub server_ip: Option<String>,
     pub server_port: i64,
     pub device_id: String,
@@ -255,17 +260,65 @@ pub struct RuntimeSnapshot {
     pub device_secret: Option<String>,
     pub paired_server_name: Option<String>,
     pub session_token: Option<String>,
+    /// Semua kandidat endpoint (LAN + remote) hasil decode `server_endpoints_json`.
+    pub server_endpoints: Vec<String>,
+    /// Endpoint pemenang pairing/failover terakhir.
+    pub active_endpoint_url: Option<String>,
+    /// Identitas Server untuk verifikasi failover (kolom opsional).
+    #[allow(dead_code)]
+    pub server_instance_id: Option<String>,
 }
 
 impl RuntimeSnapshot {
+    /// Baca snapshot runtime dengan aman terhadap DB lama yang belum punya
+    /// kolom endpoint baru (kolom dibaca sebagai `NULL` bila tidak ada).
+    ///
+    /// Returns:
+    /// - `Ok(Self)` bila baris id = 1 ada.
+    /// - `Err(String)` bila query gagal.
+    ///
+    /// Side effects: memanggil `ensure_runtime_config` (seed baris bila kosong).
     pub fn read(conn: &Connection) -> Result<Self, String> {
         crate::db::ensure_runtime_config(conn);
-        conn.query_row(
+        let endpoints_column = if crate::db::column_exists(
+            conn,
+            "app_runtime_config",
+            "server_endpoints_json",
+        ) {
+            "server_endpoints_json"
+        } else {
+            "NULL"
+        };
+        let active_column = if crate::db::column_exists(conn, "app_runtime_config", "active_endpoint_url")
+        {
+            "active_endpoint_url"
+        } else {
+            "NULL"
+        };
+        let instance_column =
+            if crate::db::column_exists(conn, "app_runtime_config", "server_instance_id") {
+                "server_instance_id"
+            } else {
+                "NULL"
+            };
+        let query = format!(
             "SELECT mode, server_ip, server_port, device_id, device_name, device_secret,
-                    paired_server_name, session_token
-             FROM app_runtime_config WHERE id = 1",
+                    paired_server_name, session_token, {endpoints_column}, {active_column},
+                    {instance_column}
+             FROM app_runtime_config WHERE id = 1"
+        );
+        conn.query_row(
+            &query,
             [],
             |row| {
+                let raw_endpoints: Option<String> = row.get(8)?;
+                let server_endpoints = raw_endpoints
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|url| normalize_endpoint_url(&url, None).ok())
+                    .collect();
+                let active_endpoint_url: Option<String> = row.get(9)?;
                 Ok(Self {
                     mode: row.get(0)?,
                     server_ip: row.get(1)?,
@@ -275,30 +328,74 @@ impl RuntimeSnapshot {
                     device_secret: row.get(5)?,
                     paired_server_name: row.get(6)?,
                     session_token: row.get(7)?,
+                    server_endpoints,
+                    active_endpoint_url,
+                    server_instance_id: row.get(10)?,
                 })
             },
         )
         .map_err(|e| e.to_string())
     }
 
+    /// URL dasar untuk permintaan HTTP: active endpoint → endpoint tersimpan →
+    /// fallback `server_ip`/`server_port`.
+    ///
+    /// Bila `server_ip` sudah mengandung `http://`/`https://`, nilai itu
+    /// dikembalikan apa adanya (tanpa menambah skema/port).
     pub fn base_url(&self) -> Result<String, String> {
+        if let Some(active) = self
+            .active_endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            return normalize_endpoint_url(active, None)
+                .map_err(|error| error.message);
+        }
+        if let Some(endpoint) = self.server_endpoints.first() {
+            return Ok(endpoint.clone());
+        }
         let ip = self
             .server_ip
             .as_deref()
             .map(str::trim)
             .filter(|ip| !ip.is_empty())
             .ok_or_else(|| "Server LAN belum dikonfigurasi".to_string())?;
-        Ok(format!("http://{ip}:{}", self.server_port))
+        let default_port = u16::try_from(self.server_port).ok().filter(|port| *port > 0);
+        normalize_endpoint_url(ip, default_port).map_err(|error| error.message)
     }
 
-    pub fn ws_url(&self) -> Result<String, String> {
-        let ip = self
+    /// Semua endpoint unik yang diketahui, diurutkan: active → tersimpan → fallback.
+    pub fn all_endpoints(&self) -> Vec<String> {
+        let mut result: Vec<String> = Vec::new();
+        let mut push = |raw: &str, default_port: Option<u16>| {
+            if let Ok(url) = normalize_endpoint_url(raw, default_port) {
+                if !result.contains(&url) {
+                    result.push(url);
+                }
+            }
+        };
+        if let Some(active) = self.active_endpoint_url.as_deref() {
+            push(active, None);
+        }
+        for endpoint in &self.server_endpoints {
+            push(endpoint, None);
+        }
+        if let Some(ip) = self
             .server_ip
             .as_deref()
             .map(str::trim)
             .filter(|ip| !ip.is_empty())
-            .ok_or_else(|| "Server LAN belum dikonfigurasi".to_string())?;
-        Ok(format!("ws://{ip}:{}/ws/events", self.server_port))
+        {
+            let default_port = u16::try_from(self.server_port).ok().filter(|port| *port > 0);
+            push(ip, default_port);
+        }
+        result
+    }
+
+    /// URL WebSocket events berdasarkan skema base URL (ws untuk HTTP, wss untuk HTTPS).
+    pub fn ws_url(&self) -> Result<String, String> {
+        http_to_ws_url(&self.base_url()?)
     }
 
     pub fn token(&self) -> Result<&str, String> {
@@ -456,6 +553,10 @@ pub struct PairingQrPayload {
     /// Kandidat IP tambahan dari Server (maksimal 4, fisik dulu).
     #[serde(default)]
     pub candidates: Vec<String>,
+    /// Endpoint penuh tambahan (LAN/HTTPS) dari QR generasi baru; kompatibel
+    /// dengan QR v4.0.x/v4.1 yang tidak memiliki field ini.
+    #[serde(default)]
+    pub endpoints: Vec<String>,
     /// Identitas stabil Server (UUID) untuk memastikan klien terhubung ke Server benar.
     #[serde(default)]
     pub server_id: Option<String>,
@@ -516,6 +617,222 @@ pub fn dedupe_candidate_ips(
     result
 }
 
+/// Gabungkan endpoint penuh + IP utama + kandidat IP menjadi daftar unik terurut.
+///
+/// Parameters:
+/// - `primary_ip`: alamat utama QR/manual (boleh IP mentah atau URL penuh).
+/// - `port`: port default untuk alamat tanpa skema; diabaikan untuk URL penuh.
+/// - `candidates`: kandidat IP tambahan dari QR.
+/// - `endpoints`: kandidat URL penuh dari QR generasi baru (boleh HTTPS).
+/// - `max_count`: batas jumlah endpoint (dibatasi keras [`MAX_ENDPOINT_CANDIDATES`]).
+///
+/// Returns:
+/// - `Vec<String>` URL tervalidasi, dedupe, LAN lebih dulu lalu external/HTTPS,
+///   masing-masing mempertahankan urutan asal, maksimal 6 entri.
+/// - Entri invalid dilewati (QR lama tetap kompatibel).
+///
+/// Side effects: tidak ada.
+pub fn dedupe_candidate_endpoints(
+    primary_ip: &str,
+    port: u16,
+    candidates: &[String],
+    endpoints: &[String],
+    max_count: usize,
+) -> Vec<String> {
+    let default_port = if port > 0 { Some(port) } else { None };
+    let mut lan = Vec::new();
+    let mut external = Vec::new();
+
+    let mut push = |raw: &str, use_default_port: bool| {
+        let port = if use_default_port { default_port } else { None };
+        if let Ok(url) = normalize_endpoint_url(raw, port) {
+            // Prioritas ditentukan dari URL hasil normalisasi, bukan teks mentah
+            // (IP tanpa skema tetap terdeteksi sebagai LAN).
+            let list = if is_local_lan_endpoint(&url) {
+                &mut lan
+            } else {
+                &mut external
+            };
+            if !list.contains(&url) {
+                list.push(url);
+            }
+        }
+    };
+
+    // Endpoint penuh dari QR lebih dulu, lalu primary/candidates legacy.
+    for raw in endpoints {
+        push(raw, false);
+    }
+    push(primary_ip, true);
+    for raw in candidates {
+        push(raw, true);
+    }
+
+    let mut result = lan;
+    result.extend(external);
+    result.truncate(max_count.min(MAX_ENDPOINT_CANDIDATES));
+    result
+}
+
+/// Batas keras jumlah endpoint unik yang diprobe (LAN + remote).
+///
+/// `MAX_CANDIDATE_IPS` sengaja dipertahankan pada 4 untuk kompatibilitas QR lama;
+/// endpoint baru memakai batas ini agar hingga 6 URL bisa diuji tanpa waiting lama.
+pub const MAX_ENDPOINT_CANDIDATES: usize = 6;
+
+/// Normalisasi satu URL endpoint atau host/IP mentah menjadi origin bersih.
+///
+/// Parameters:
+/// - `raw`: URL lengkap (`https://host[:port]`, `http://host[:port]`) atau host/IP
+///   tanpa skema. Spasi/karakter kontrol, path, query, dan fragment ditolak.
+/// - `default_port`: port yang dipakai HANYA untuk input tanpa skema; diabaikan
+///   untuk URL lengkap (port implisit tetap 80/443 sesuai skema).
+///
+/// Returns:
+/// - `Ok(String)` origin tanpa trailing slash, mis. `https://abc.trycloudflare.com`.
+/// - `Err(ClientError::invalid_payload)` bila input kosong/malformed/skema bukan HTTP.
+pub fn normalize_endpoint_url(raw: &str, default_port: Option<u16>) -> Result<String, ClientError> {
+    let invalid = || ClientError::invalid_payload(format!("Alamat endpoint tidak valid: {raw}"));
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(invalid());
+    }
+
+    let (scheme, authority) = match trimmed.split_once("://") {
+        Some((scheme, authority)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if scheme != "http" && scheme != "https" {
+                return Err(invalid());
+            }
+            (scheme, authority.to_string())
+        }
+        None => {
+            let port = default_port.filter(|port| *port > 0).ok_or_else(invalid)?;
+            ("http".to_string(), format!("{trimmed}:{port}"))
+        }
+    };
+
+    let authority = authority.trim_end_matches('/');
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(invalid());
+    }
+    if authority.starts_with('[') || authority.contains(']') {
+        // IPv6 literal tidak dipakai QR/UI; tolak daripada menghasilkan URL ambigu.
+        return Err(invalid());
+    }
+
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port_text)) => {
+            let port: u16 = port_text.parse().map_err(|_| invalid())?;
+            if port == 0 {
+                return Err(invalid());
+            }
+            (host, Some(port))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty() || host.contains(':') {
+        return Err(invalid());
+    }
+
+    match port {
+        Some(port) => Ok(format!("{scheme}://{host}:{port}")),
+        None => Ok(format!("{scheme}://{host}")),
+    }
+}
+
+/// Ubah origin HTTP(S) menjadi URL WebSocket events.
+///
+/// Parameters:
+/// - `base_url`: origin yang sudah dinormalisasi (atau host mentah + port implisit).
+///
+/// Returns:
+/// - `Ok(String)` `wss://host[:port]/ws/events` untuk HTTPS, `ws://...` untuk HTTP.
+/// - `Err(String)` bila `base_url` tidak valid.
+///
+/// Side effects: tidak ada; murni transformasi string.
+pub fn http_to_ws_url(base_url: &str) -> Result<String, String> {
+    let origin = normalize_endpoint_url(base_url, None)
+        .map_err(|error| error.message)?;
+    if let Some(rest) = origin.strip_prefix("https://") {
+        Ok(format!("wss://{rest}/ws/events"))
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        Ok(format!("ws://{rest}/ws/events"))
+    } else {
+        Err("Skema endpoint tidak didukung".to_string())
+    }
+}
+
+/// True bila endpoint adalah LAN lokal (HTTP + IP privat/CGNAT/localhost).
+///
+/// Dipakai untuk mengurutkan prioritas: LAN lebih cepat dan lebih murah daripada
+/// relay HTTPS, sehingga harus menang bila keduanya sehat.
+pub fn is_local_lan_endpoint(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some((scheme, authority)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let host = authority
+        .split_once('@')
+        .map(|(_, rest)| rest)
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    if host.eq_ignore_ascii_case("localhost") || host.starts_with("127.") || host == "::1" {
+        return true;
+    }
+    let octets: Vec<u16> = host.split('.').map(|part| part.parse().unwrap_or(999)).collect();
+    if octets.len() != 4 {
+        return false;
+    }
+    let [first, second, _, _] = [octets[0], octets[1], octets[2], octets[3]];
+    (first == 10)
+        || (first == 172 && (16..=31).contains(&second))
+        || (first == 192 && second == 168)
+        || (first == 100 && (64..=127).contains(&second))
+}
+
+/// Pisahkan host dan port efektif dari sebuah endpoint.
+///
+/// Parameters:
+/// - `url`: origin HTTP(S); port implisit 443 untuk HTTPS dan 80 untuk HTTP.
+///
+/// Returns:
+/// - `Ok((host, port))` untuk disimpan ke kolom legacy `server_ip`/`server_port`.
+/// - `Err(String)` bila URL tidak valid.
+pub fn endpoint_host_port(url: &str) -> Result<(String, u16), String> {
+    let origin = normalize_endpoint_url(url, None).map_err(|error| error.message)?;
+    let separator = origin.find("://").map(|index| index + 3).unwrap_or(0);
+    let (scheme, authority) = origin.split_at(separator);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port_text)) => {
+            let port: u16 = port_text
+                .parse()
+                .map_err(|_| format!("Port endpoint tidak valid: {url}"))?;
+            (host.to_string(), port)
+        }
+        None => {
+            let default = if scheme.starts_with("https") { 443 } else { 80 };
+            (authority.to_string(), default)
+        }
+    };
+    Ok((host, port))
+}
+
 /// Keputusan kecocokan `server_id` untuk satu kandidat health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerIdDecision {
@@ -560,60 +877,161 @@ pub fn evaluate_server_id(
     }
 }
 
-/// Probe kandidat IP secara paralel lalu pilih Server pertama yang sah.
+/// Health yang diterima beserta indeks prioritas endpoint-nya.
+#[derive(Debug, Clone)]
+struct AcceptedEndpoint {
+    index: usize,
+    url: String,
+    health: ServerHealthResponse,
+}
+
+/// Pilih health terbaik: LAN lebih diutamakan, lalu indeks terkecil (prioritas QR).
+fn choose_accepted(accepts: &[AcceptedEndpoint]) -> Option<AcceptedEndpoint> {
+    accepts
+        .iter()
+        .filter(|candidate| is_local_lan_endpoint(&candidate.url))
+        .min_by_key(|candidate| candidate.index)
+        .cloned()
+        .or_else(|| accepts.iter().min_by_key(|candidate| candidate.index).cloned())
+}
+
+/// Probe banyak endpoint secara paralel dengan short-circuit cepat.
 ///
 /// Parameters:
-/// - `primary_ip`: IP utama dari QR (prioritas pertama).
-/// - `candidates`: IP kandidat tambahan.
-/// - `expected_server_id`: `server_id` yang diharapkan (`None` = legacy/manual).
+/// - `endpoints`: URL origin (`http://`/`https://`) berurutan sesuai prioritas.
+/// - `expected_server_id`: `server_id` dari QR (`None` = legacy/manual).
 /// - `allow_unverified_server`: izinkan Server tanpa `server_id`.
-/// - `port`: port LAN Server.
 ///
 /// Returns:
-/// - `Ok((ip, health))` untuk kandidat pertama yang cocok menurut urutan prioritas.
-/// - `Err(ClientError)` berstruktur (`wrong_server`/`unverified_server`/
-///   `network_timeout`/`server_unreachable`) dengan `attempted_ips` terisi.
+/// - `Ok((url, health))` segera setelah winner sah ditemukan; probe lain di-abort.
+/// - `Err(ClientError)` berstruktur dengan prioritas `wrong_server` >
+///   `unverified_server` > `network_timeout` > `server_unreachable`, dan
+///   `attempted_ips` berisi semua endpoint yang dicoba.
 ///
-/// Side effects:
-/// - Hanya melakukan `GET /api/health`; tidak menulis database.
-pub async fn probe_candidates_and_select(
-    primary_ip: &str,
-    candidates: &[String],
+/// Aturan short-circuit:
+/// - index 0 yang `Accept` langsung menang.
+/// - LAN yang `Accept` menang setelah probe ber-indeks lebih rendah selesai
+///   atau setelah tungu 300ms.
+/// - Remote yang `Accept` memberi jendela kasih 1.2 detik agar LAN sempat menang;
+///   bila tidak ada LAN sehat dalam jendela itu, remote langsung dipilih.
+///
+/// Side effects: hanya `GET /api/health`; tidak menulis database.
+pub async fn probe_endpoints_and_select(
+    endpoints: &[String],
     expected_server_id: Option<&str>,
     allow_unverified_server: bool,
-    port: u16,
 ) -> Result<(String, ServerHealthResponse), ClientError> {
-    if port == 0 {
-        return Err(ClientError::invalid_payload("Port server tidak valid"));
-    }
-    let ips = dedupe_candidate_ips(primary_ip, candidates, MAX_CANDIDATE_IPS);
-    if ips.is_empty() {
+    let urls: Vec<String> = endpoints
+        .iter()
+        .filter_map(|raw| normalize_endpoint_url(raw, None).ok())
+        .collect();
+    if urls.is_empty() {
         return Err(ClientError::invalid_payload("Alamat server tidak valid"));
     }
 
-    // Probe semua kandidat sekaligus agar total waktu tunggu tetap ~4 detik,
-    // lalu pilih pemenang berdasarkan urutan prioritas (bukan urutan selesai).
+    // Probe semua kandidat sekaligas; QUEUE hasilnya dan ambil keputusan segera
+    // setelah satu health sah masuk (bukan menunggu 8 detik semua kandidat).
     let mut probes = tokio::task::JoinSet::new();
-    for (index, ip) in ips.iter().cloned().enumerate() {
+    for (index, url) in urls.iter().cloned().enumerate() {
         probes.spawn(async move {
-            let base_url = format!("http://{ip}:{port}");
-            let result = test_connection(&base_url).await;
-            (index, ip, result)
+            let result = test_connection(&url).await;
+            (index, url, result)
         });
     }
 
-    let mut results: Vec<Option<(String, Result<ServerHealthResponse, ClientError>)>> =
-        vec![None; ips.len()];
-    while let Some(joined) = probes.join_next().await {
-        if let Ok((index, ip, result)) = joined {
-            results[index] = Some((ip, result));
+    let mut results: Vec<Option<Result<ServerHealthResponse, ClientError>>> = vec![None; urls.len()];
+    let mut completed = vec![false; urls.len()];
+    let mut accepts: Vec<AcceptedEndpoint> = Vec::new();
+    let mut deadline: Option<Instant> = None;
+    let mut finalized: Option<AcceptedEndpoint> = None;
+
+    while !probes.is_empty() {
+        // Tanpa keputusan, tunggu maksimal sedikit lebih lama dari HEALTH_TIMEOUT;
+        // setiap task sendiri sudah punya timeout 8 detik.
+        let wait = deadline
+            .map(|limit| limit.saturating_duration_since(Instant::now()))
+            .unwrap_or(HEALTH_TIMEOUT + Duration::from_secs(2));
+        if wait.is_zero() {
+            break;
         }
+        match tokio::time::timeout(wait, probes.join_next()).await {
+            Ok(Some(joined)) => {
+                if let Ok((index, url, result)) = joined {
+                    completed[index] = true;
+                    if let Ok(health) = &result {
+                        if evaluate_server_id(
+                            expected_server_id,
+                            health.server_id.as_deref(),
+                            allow_unverified_server,
+                        ) == ServerIdDecision::Accept
+                        {
+                            accepts.push(AcceptedEndpoint {
+                                index,
+                                url: url.clone(),
+                                health: health.clone(),
+                            });
+                        }
+                    }
+                    results[index] = Some(result);
+                }
+            }
+            // deadline habis atau semua task selesai: keluar dan ambil keputusan terbaik.
+            Ok(None) | Err(_) => break,
+        }
+
+        let Some(winner) = choose_accepted(&accepts) else {
+            continue;
+        };
+        if winner.index == 0 {
+            finalized = Some(winner);
+            break;
+        }
+        let lan_winner = is_local_lan_endpoint(&winner.url);
+        let earlier_pending = (0..winner.index).any(|index| !completed[index]);
+        let lan_pending = !lan_winner
+            && urls
+                .iter()
+                .enumerate()
+                .any(|(index, url)| !completed[index] && is_local_lan_endpoint(url));
+
+        if !lan_winner && lan_pending {
+            // Semua LAN sudah selesai/gagal: tidak perlu memakai jendela kasih penuh.
+            let all_lan_done = urls
+                .iter()
+                .enumerate()
+                .all(|(index, url)| completed[index] || !is_local_lan_endpoint(url));
+            if all_lan_done {
+                finalized = Some(winner);
+                break;
+            }
+        }
+        if !earlier_pending && !lan_pending {
+            finalized = Some(winner);
+            break;
+        }
+
+        let window = if !lan_winner && lan_pending {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(300)
+        };
+        let next_deadline = Instant::now() + window;
+        deadline = Some(match deadline {
+            Some(existing) => existing.min(next_deadline),
+            None => next_deadline,
+        });
+    }
+
+    // Batalkan probe yang masih berjalan agar klien tidak menunggu sisa timeout.
+    probes.abort_all();
+    if let Some(winner) = finalized.or_else(|| choose_accepted(&accepts)) {
+        return Ok((winner.url, winner.health));
     }
 
     let mut saw_mismatch = false;
     let mut saw_unverified = false;
     let mut saw_timeout = false;
-    for (ip, result) in results.into_iter().flatten() {
+    for result in results.into_iter().flatten() {
         match result {
             Ok(health) => {
                 match evaluate_server_id(
@@ -621,7 +1039,7 @@ pub async fn probe_candidates_and_select(
                     health.server_id.as_deref(),
                     allow_unverified_server,
                 ) {
-                    ServerIdDecision::Accept => return Ok((ip, health)),
+                    ServerIdDecision::Accept => {}
                     ServerIdDecision::Mismatch => saw_mismatch = true,
                     ServerIdDecision::Unverified => saw_unverified = true,
                 }
@@ -643,11 +1061,29 @@ pub async fn probe_candidates_and_select(
             "Server tidak mengirim identitas. Periksa kembali alamat Server atau konfirmasi Server tanpa identitas.",
         )
     } else if saw_timeout {
-        ClientError::network_timeout("Server tidak merespons dalam batas waktu 4 detik.")
+        ClientError::network_timeout(format!(
+            "Server tidak merespons dalam batas waktu {} detik.",
+            HEALTH_TIMEOUT.as_secs()
+        ))
     } else {
         ClientError::server_unreachable("Server tidak dapat dihubungi pada semua kandidat IP.")
     };
-    Err(error.with_attempted_ips(ips))
+    Err(error.with_attempted_ips(urls))
+}
+
+/// Probe kandidat IP legacy (Tanpa field `endpoints`) memakai engine yang sama.
+///
+/// Parameters/returns mengikuti [`probe_endpoints_and_select`]; `port` dipakai
+/// sebagai default untuk kandidat berupa host/IP mentah.
+pub async fn probe_candidates_and_select(
+    primary_ip: &str,
+    candidates: &[String],
+    expected_server_id: Option<&str>,
+    allow_unverified_server: bool,
+    port: u16,
+) -> Result<(String, ServerHealthResponse), ClientError> {
+    let urls = dedupe_candidate_endpoints(primary_ip, port, candidates, &[], MAX_ENDPOINT_CANDIDATES);
+    probe_endpoints_and_select(&urls, expected_server_id, allow_unverified_server).await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -682,6 +1118,71 @@ pub async fn verify_pairing(
         .map_err(|e| ClientError::network(format!("Respons pairing tidak valid: {e}")))
 }
 
+/// Pastikan kolom endpoint tersedia pada DB minimal (idempotent).
+fn ensure_endpoint_columns(conn: &Connection) {
+    crate::db::ensure_column(conn, "app_runtime_config", "active_endpoint_url", "TEXT");
+    crate::db::ensure_column(conn, "app_runtime_config", "server_endpoints_json", "TEXT");
+}
+
+/// Simpan hasil pairing beserta seluruh kandidat endpoint.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+/// - `winner_url`: endpoint pemenang health probe (URL penuh).
+/// - `endpoints`: kandidat lain; otomatis di-dedupe dengan `winner_url` di urutan pertama.
+/// - `store_name` / `device_secret`: kredensial pairing dari Server.
+///
+/// Returns:
+/// - `Ok(())` bila UPDATE berhasil.
+/// - `Err(String)` bila `winner_url` tidak valid atau query gagal.
+///
+/// Side effects:
+/// - Menulis `active_endpoint_url`, `server_endpoints_json`, `server_ip`/`server_port`
+///   (extract host/port untuk UI legacy), `paired_server_name`, `device_secret`,
+///   `mode = 'client_mobile'`, `updated_at`. Tidak pernah mencatat secret ke log.
+pub fn save_pairing_with_endpoints(
+    conn: &Connection,
+    winner_url: &str,
+    endpoints: &[String],
+    store_name: &str,
+    device_secret: &str,
+) -> Result<(), String> {
+    let winner = normalize_endpoint_url(winner_url, None)
+        .map_err(|error| error.message)?;
+    let mut all: Vec<String> = vec![winner.clone()];
+    for endpoint in endpoints {
+        if let Ok(url) = normalize_endpoint_url(endpoint, None) {
+            if !all.contains(&url) {
+                all.push(url);
+            }
+        }
+    }
+    all.truncate(MAX_ENDPOINT_CANDIDATES);
+    let endpoints_json = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+    let (host, port) = endpoint_host_port(&winner)?;
+
+    ensure_endpoint_columns(conn);
+    crate::db::ensure_runtime_config(conn);
+    conn.execute(
+        "UPDATE app_runtime_config
+         SET server_ip = ?1, server_port = ?2, paired_server_name = ?3, device_secret = ?4,
+             mode = 'client_mobile', active_endpoint_url = ?5, server_endpoints_json = ?6,
+             updated_at = datetime('now')
+         WHERE id = 1",
+        params![
+            host,
+            port,
+            store_name,
+            device_secret,
+            winner,
+            endpoints_json
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// API pairing lama (IP + port) tetap didukung; diterjemahkan ke endpoint tunggal.
 pub fn save_pairing(
     conn: &Connection,
     server_ip: &str,
@@ -689,13 +1190,35 @@ pub fn save_pairing(
     store_name: &str,
     device_secret: &str,
 ) -> Result<(), String> {
-    crate::db::ensure_runtime_config(conn);
+    let default_port = u16::try_from(server_port).ok().filter(|port| *port > 0);
+    let winner = normalize_endpoint_url(server_ip, default_port)
+        .map_err(|error| error.message)?;
+    save_pairing_with_endpoints(conn, &winner, &[winner.clone()], store_name, device_secret)
+}
+
+/// Simpan endpoint pemenang failover tanpa mengubah kredensial pairing.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite terbuka.
+/// - `active_url`: URL endpoint baru yang sehat.
+///
+/// Returns:
+/// - `Ok(())` bila update berhasil.
+/// - `Err(String)` bila URL invalid atau query gagal.
+///
+/// Side effects:
+/// - Menulis `active_endpoint_url`, `server_ip`, `server_port`, `updated_at`.
+pub fn update_active_endpoint(conn: &Connection, active_url: &str) -> Result<(), String> {
+    let winner = normalize_endpoint_url(active_url, None)
+        .map_err(|error| error.message)?;
+    let (host, port) = endpoint_host_port(&winner)?;
+    ensure_endpoint_columns(conn);
     conn.execute(
         "UPDATE app_runtime_config
-         SET server_ip = ?1, server_port = ?2, paired_server_name = ?3, device_secret = ?4,
-             mode = 'client_mobile', updated_at = datetime('now')
+         SET active_endpoint_url = ?1, server_ip = ?2, server_port = ?3,
+             updated_at = datetime('now')
          WHERE id = 1",
-        params![server_ip, server_port, store_name, device_secret],
+        params![winner, host, port],
     )
     .map_err(|e| e.to_string())?;
     Ok(())

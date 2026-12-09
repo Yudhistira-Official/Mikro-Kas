@@ -1,5 +1,8 @@
 //! Listener WebSocket monitoring (`GET /ws/events`, header Bearer).
 //!
+//! Mendukung `ws://` (LAN) dan `wss://` (HTTPS/Tunnel) lewat
+//! `tokio_tungstenite::connect_async` dengan fitur `rustls-tls-webpki-roots`.
+//! Provider kripto rustls/ring sudah dipasang di `lib.rs::run()`.
 //! Dijalankan di thread + runtime Tokio sendiri agar tidak mengganggu runtime
 //! Tauri. Event diteruskan ke frontend lewat `lan-event`, status lewat
 //! `lan-ws-status`.
@@ -120,6 +123,10 @@ async fn run_loop(app: AppHandle, url: String, token: String, stop: Arc<AtomicBo
     let _ = app.emit("lan-ws-status", json!({ "status": "disconnected" }));
 }
 
+/// Handshake WS/WSS dengan header Bearer.
+///
+/// `connect_async` otomatis memilih TLS untuk skema `wss://` memakai rustls +
+/// webpki-roots (sama seperti `reqwest`); tidak ada stack TLS tambahan.
 async fn connect(url: &str, token: &str) -> Result<WsStream, ConnectError> {
     let mut request = url
         .into_client_request()
