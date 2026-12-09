@@ -7,6 +7,8 @@
 pub mod auth;
 pub mod events;
 pub mod routes;
+#[cfg(not(target_os = "android"))]
+pub mod tunnel;
 pub mod ws;
 
 #[cfg(test)]

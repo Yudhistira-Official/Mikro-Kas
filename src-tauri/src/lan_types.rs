@@ -54,9 +54,34 @@ pub struct InboundAttemptSummary {
     pub attempts_since_qr_generated: u64,
 }
 
+/// Ringkasan status Cloudflare Tunnel yang aman dikirim ke frontend.
+///
+/// DTO ini sengaja tidak memiliki field token mentah: klien hanya boleh tahu
+/// apakah token tersimpan lewat `has_tunnel_token`. Dipakai bersama desktop dan
+/// Android agar command IPC tidak perlu mengimpor modul `lan_server` (desktop-only).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TunnelStatusView {
+    /// True bila biner `cloudflared` ditemukan di app_data/bin maupun PATH.
+    pub installed: bool,
+    /// Path biner yang dipakai (None bila belum terpasang).
+    pub binary_path: Option<String>,
+    /// Status proses: `stopped` | `starting` | `running` | `error`.
+    pub status: String,
+    /// Mode tunnel: `off` | `quick` | `named` | `custom`.
+    pub mode: String,
+    /// URL eksternal aktif (quick/named/custom) saat tunnel berjalan.
+    pub public_url: Option<String>,
+    /// URL remote yang tersimpan di DB (bisa ada walau tunnel belum berjalan).
+    pub remote_url: Option<String>,
+    /// True bila token tunnel tersimpan; token mentah TIDAK pernah diekspos.
+    pub has_tunnel_token: bool,
+    /// Pesan kegagalan terakhir (tidak mengandung token).
+    pub last_error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{InboundAttemptEntry, InboundAttemptSummary, NetworkInterface};
+    use super::{InboundAttemptEntry, InboundAttemptSummary, NetworkInterface, TunnelStatusView};
 
     #[test]
     fn network_interface_round_trips_through_json() {
@@ -68,6 +93,19 @@ mod tests {
         };
         let json = serde_json::to_string(&iface).unwrap();
         assert_eq!(serde_json::from_str::<NetworkInterface>(&json).unwrap(), iface);
+    }
+
+    #[test]
+    fn tunnel_status_view_round_trips_without_raw_token_field() {
+        let view = TunnelStatusView {
+            status: "running".to_string(),
+            mode: "named".to_string(),
+            has_tunnel_token: true,
+            ..TunnelStatusView::default()
+        };
+        let json = serde_json::to_string(&view).unwrap();
+        assert_eq!(serde_json::from_str::<TunnelStatusView>(&json).unwrap(), view);
+        assert!(!json.contains("\"tunnel_token\""), "token mentah tidak boleh ada di DTO");
     }
 
     #[test]

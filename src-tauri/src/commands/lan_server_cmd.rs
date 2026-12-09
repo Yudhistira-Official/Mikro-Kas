@@ -6,7 +6,7 @@ use crate::commands::user_cmd::{
 use crate::db::{self, DbState};
 // DTO LAN dipakai bersama desktop & Android; jangan pernah merujuk `crate::lan_server` di sini
 // agar `lan_server_cmd.rs` tetap bisa dikompilasi untuk target Android.
-use crate::lan_types::{InboundAttemptSummary, NetworkInterface};
+use crate::lan_types::{InboundAttemptSummary, NetworkInterface, TunnelStatusView};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 // Validasi IP hanya dipakai jalur desktop; import digerbangi agar build Android bebas warning.
@@ -198,8 +198,12 @@ pub struct PairingQrResponse {
     pub port: i64,
     /// Token pairing sekali pakai (dimasukkan juga ke `payload_json`).
     pub pairing_token: String,
-    /// Kandidat IP Server (maksimal 4, fisik dulu) agar klien bisa mencoba berurutan.
+    /// Kandidat IP Server (maksimal 3, fisik dulu) agar klien bisa mencoba berurutan.
     pub candidate_ips: Vec<String>,
+    /// Semua endpoint yang dimasukkan ke QR (LAN dulu, lalu remote HTTPS), maksimal 6.
+    pub endpoints: Vec<String>,
+    /// URL remote aktif yang ikut dimasukkan ke QR (None bila tidak ada tunnel aktif).
+    pub remote_url: Option<String>,
     /// URL health check untuk QR uji konektivitas (`http://<ip>:<port>/api/health`).
     pub health_url: String,
     /// Identitas stabil Server (UUID) untuk verifikasi bahwa klien terhubung ke server yang benar.
@@ -220,6 +224,8 @@ pub struct LanServerStatusView {
     pub inbound_attempts: InboundAttemptSummary,
     /// Pesan kegagalan start LAN Server terakhir, bila ada.
     pub last_lan_error: Option<String>,
+    /// Status Cloudflare Tunnel (DTO aman tanpa token mentah).
+    pub tunnel: TunnelStatusView,
 }
 
 /// Baca konfigurasi runtime untuk frontend.
@@ -451,7 +457,7 @@ fn build_status(app: &AppHandle) -> LanServerStatusView {
         (interfaces, local_ips, primary_ip, inbound_attempts, last_lan_error)
     };
 
-    // Android: tidak ada LAN Server; kembalikan default aman.
+    // Android: tidak ada LAN Server/tunnel; kembalikan default aman eksplisit.
     #[cfg(target_os = "android")]
     let (interfaces, local_ips, primary_ip, inbound_attempts, last_lan_error) = (
         Vec::new(),
@@ -460,6 +466,27 @@ fn build_status(app: &AppHandle) -> LanServerStatusView {
         InboundAttemptSummary::default(),
         None,
     );
+    #[cfg(target_os = "android")]
+    let tunnel = {
+        let mut view = TunnelStatusView::default();
+        view.mode = "off".to_string();
+        view.status = "stopped".to_string();
+        view
+    };
+
+    #[cfg(not(target_os = "android"))]
+    let tunnel = {
+        let state = app.state::<DbState>();
+        let locked = state.0.lock();
+        match locked {
+            Ok(conn) => crate::lan_server::tunnel::build_tunnel_status(app, &conn),
+            Err(_) => TunnelStatusView {
+                mode: "off".to_string(),
+                status: "stopped".to_string(),
+                ..TunnelStatusView::default()
+            },
+        }
+    };
 
     LanServerStatusView {
         running: running_port.is_some(),
@@ -471,6 +498,7 @@ fn build_status(app: &AppHandle) -> LanServerStatusView {
         interfaces,
         inbound_attempts,
         last_lan_error,
+        tunnel,
     }
 }
 
@@ -552,8 +580,197 @@ pub fn stop_lan_server(app: AppHandle, auth: State<AuthState>) -> Result<LanServ
     #[cfg(not(target_os = "android"))]
     {
         crate::lan_server::stop_lan_server(&app);
+        // Menyalakan/mematikan Server juga mematikan tunnel aktif agar tidak
+        // ada cloudflared yang meneruskan ke port yang sudah tertutup.
+        crate::lan_server::tunnel::stop_tunnel(&app);
     }
     Ok(build_status(&app))
+}
+
+/// Simpan konfigurasi akses remote (mode, URL, token) ke DB baris id = 1.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+/// - `mode`: `off` | `quick` | `named` | `custom` (case-insensitive).
+/// - `remote_url`: URL origin HTTP(S) opsional; wajib untuk `named`/`custom`.
+/// - `tunnel_token`: token tunnel; hanya ditimpa bila non-kosong.
+/// - `clear_tunnel_token`: bila true (dan tidak ada token baru), token dihapus.
+///
+/// Returns:
+/// - `Ok(())` bila validasi dan UPDATE berhasil.
+/// - `Err(String)` bila mode/URL invalid atau penulisan DB gagal.
+///
+/// Side effects: menulis `tunnel_mode`, `remote_url`, dan mungkin `tunnel_token`.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn save_remote_access_config_db(
+    conn: &Connection,
+    mode: &str,
+    remote_url: Option<&str>,
+    tunnel_token: Option<&str>,
+    clear_tunnel_token: bool,
+) -> Result<(), String> {
+    let mode = mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "off" | "quick" | "named" | "custom") {
+        return Err(format!(
+            "Mode tunnel tidak valid: {mode}. Pilih off, quick, named, atau custom."
+        ));
+    }
+    let validated_url = match remote_url {
+        Some(raw) => Some(crate::lan_server::tunnel::validate_remote_url(raw)?),
+        None => None,
+    };
+    if matches!(mode.as_str(), "named" | "custom") && validated_url.is_none() {
+        return Err(format!("Mode {mode} memerlukan remote_url yang valid."));
+    }
+    db::ensure_runtime_config(conn);
+    // Token tidak pernah dikirim ke frontend; hanya status keberadaannya yang diekspos.
+    if let Some(token) = tunnel_token.map(str::trim).filter(|value| !value.is_empty()) {
+        conn.execute(
+            "UPDATE app_runtime_config
+             SET tunnel_mode = ?1, remote_url = ?2, tunnel_token = ?3,
+                 updated_at = datetime('now')
+             WHERE id = 1",
+            params![mode, validated_url, token],
+        )
+    } else if clear_tunnel_token {
+        conn.execute(
+            "UPDATE app_runtime_config
+             SET tunnel_mode = ?1, remote_url = ?2, tunnel_token = NULL,
+                 updated_at = datetime('now')
+             WHERE id = 1",
+            params![mode, validated_url],
+        )
+    } else {
+        // Tanpa token baru dan tanpa permintaan hapus, token lama dipertahankan.
+        conn.execute(
+            "UPDATE app_runtime_config
+             SET tunnel_mode = ?1, remote_url = ?2, updated_at = datetime('now')
+             WHERE id = 1",
+            params![mode, validated_url],
+        )
+    }
+    .map_err(|e| format!("Gagal menyimpan konfigurasi tunnel: {e}"))?;
+    Ok(())
+}
+
+/// Pasang biner cloudflared resmi ke direktori data aplikasi (admin only).
+#[tauri::command]
+pub async fn ensure_cloudflared_binary(
+    app: AppHandle,
+    auth: State<'_, AuthState>,
+) -> Result<TunnelStatusView, String> {
+    require_admin(&auth)?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _installed_path = crate::lan_server::tunnel::ensure_cloudflared_binary(&app).await?;
+        let state = app.state::<DbState>();
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        Ok(crate::lan_server::tunnel::build_tunnel_status(&app, &conn))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        Err("Cloudflare Tunnel hanya tersedia di desktop".to_string())
+    }
+}
+
+/// Jalankan remote tunnel pada port LAN Server yang sedang aktif (admin only).
+#[tauri::command]
+pub async fn start_remote_tunnel(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    auth: State<'_, AuthState>,
+    mode: Option<String>,
+) -> Result<TunnelStatusView, String> {
+    require_admin(&auth)?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let active_port = app
+            .try_state::<crate::lan_server::LanServerHandle>()
+            .and_then(|handle| handle.running_port())
+            .ok_or_else(|| "LAN Server belum berjalan. Nyalakan Server terlebih dahulu.".to_string())?;
+        let (configured_mode, remote_url, tunnel_token) = {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            let config = crate::lan_server::tunnel::read_tunnel_db_config(&conn)?;
+            (config.mode, config.remote_url, config.tunnel_token)
+        };
+        let requested_mode = mode
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or(configured_mode);
+        crate::lan_server::tunnel::start_tunnel(
+            &app,
+            &requested_mode,
+            active_port,
+            remote_url,
+            tunnel_token,
+        )
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, state, mode);
+        Err("Remote tunnel hanya tersedia di desktop".to_string())
+    }
+}
+
+/// Hentikan proses remote tunnel yang sedang berjalan (admin only).
+#[tauri::command]
+pub fn stop_remote_tunnel(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    auth: State<'_, AuthState>,
+) -> Result<TunnelStatusView, String> {
+    require_admin(&auth)?;
+    #[cfg(not(target_os = "android"))]
+    {
+        crate::lan_server::tunnel::stop_tunnel(&app);
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        Ok(crate::lan_server::tunnel::build_tunnel_status(&app, &conn))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, state);
+        Err("Remote tunnel hanya tersedia di desktop".to_string())
+    }
+}
+
+/// Simpan pengaturan akses remote tanpa mengirim token mentah ke frontend (admin only).
+#[tauri::command]
+pub fn save_remote_access_config(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    auth: State<'_, AuthState>,
+    mode: String,
+    remote_url: Option<String>,
+    tunnel_token: Option<String>,
+    clear_tunnel_token: Option<bool>,
+) -> Result<TunnelStatusView, String> {
+    require_admin(&auth)?;
+    #[cfg(not(target_os = "android"))]
+    {
+        {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            save_remote_access_config_db(
+                &conn,
+                &mode,
+                remote_url.as_deref(),
+                tunnel_token.as_deref(),
+                clear_tunnel_token.unwrap_or(false),
+            )?;
+        }
+        // Konfigurasi berubah: proses lama harus dimatikan sebelum status dibaca.
+        let normalized_mode = mode.trim().to_ascii_lowercase();
+        crate::lan_server::tunnel::stop_tunnel(&app);
+        crate::lan_server::tunnel::set_runtime_mode(&app, &normalized_mode);
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        Ok(crate::lan_server::tunnel::build_tunnel_status(&app, &conn))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, state, mode, remote_url, tunnel_token, clear_tunnel_token);
+        Err("Konfigurasi remote tunnel hanya tersedia di desktop".to_string())
+    }
 }
 
 #[tauri::command]
@@ -625,6 +842,49 @@ fn is_allowed_private_override(addr: Ipv4Addr) -> bool {
     rfc1918 || cgnat
 }
 
+/// Susun endpoint QR: maksimal 3 LAN URL lebih dulu, lalu URL remote sekali.
+///
+/// Parameters:
+/// - `lan_ips`: kandidat IP LAN hasil `select_candidate_ips`.
+/// - `port`: port LAN Server aktif.
+/// - `remote_url`: URL eksternal aktif bila ada (sudah tervalidasi).
+///
+/// Returns:
+/// - `Vec<String>` URL unik dengan LAN di depan, maksimal
+///   [`crate::lan_client::MAX_ENDPOINT_CANDIDATES`] entri.
+///
+/// Side effects: tidak ada; fungsi murni untuk unit test dan QR payload.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn build_qr_endpoints(
+    lan_ips: &[String],
+    port: i64,
+    remote_url: Option<&str>,
+) -> Vec<String> {
+    let cap = crate::lan_client::MAX_ENDPOINT_CANDIDATES;
+    let mut out: Vec<String> = Vec::new();
+    for ip in lan_ips {
+        let ip = ip.trim();
+        if ip.is_empty() {
+            continue;
+        }
+        let url = format!("http://{}:{}", ip, port);
+        if !out.contains(&url) {
+            out.push(url);
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if out.len() < cap {
+        if let Some(url) = remote_url.map(str::trim).map(|raw| raw.trim_end_matches('/')) {
+            if !url.is_empty() && !out.iter().any(|existing| existing == url) {
+                out.push(url.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(not(target_os = "android"))]
 fn generate_pairing_qr_desktop(
     app: &AppHandle,
@@ -665,10 +925,21 @@ fn generate_pairing_qr_desktop(
         crate::lan_server::auth::PAIRING_TTL_SECONDS,
     )
     .map_err(|e| e.message)?;
+    // URL eksternal aktif diambil dari status tunnel live; mode custom memakai
+    // remote_url tersimpan walaupun tidak ada child process cloudflared.
+    let tunnel_view = crate::lan_server::tunnel::build_tunnel_status(app, &conn);
+    let active_remote_url = if tunnel_view.status == "running" {
+        tunnel_view.public_url.clone()
+    } else if tunnel_view.mode == "custom" {
+        tunnel_view.remote_url.clone()
+    } else {
+        None
+    };
     drop(conn);
 
-    // Kandidat IP: pilihan pengguna lebih dulu, lalu fisik, lalu adapter virtual (maks 4).
-    let candidate_ips = crate::lan_server::select_candidate_ips(&interfaces, Some(&selected_ip), 4);
+    // Kandidat IP: pilihan pengguna lebih dulu, lalu fisik, lalu adapter virtual (maks 3).
+    let candidate_ips = crate::lan_server::select_candidate_ips(&interfaces, Some(&selected_ip), 3);
+    let endpoints = build_qr_endpoints(&candidate_ips, port, active_remote_url.as_deref());
     let health_url = format!("http://{}:{}/api/health", selected_ip, port);
 
     let payload = serde_json::json!({
@@ -677,6 +948,8 @@ fn generate_pairing_qr_desktop(
         "port": port,
         "pairing_token": pairing_token,
         "candidates": &candidate_ips,
+        "endpoints": &endpoints,
+        "remote_url": &active_remote_url,
         "server_id": &server_id,
     });
     let payload_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
@@ -697,6 +970,8 @@ fn generate_pairing_qr_desktop(
         port,
         pairing_token,
         candidate_ips,
+        endpoints,
+        remote_url: active_remote_url,
         health_url,
         server_id,
     })
