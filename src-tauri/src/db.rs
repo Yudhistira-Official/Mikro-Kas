@@ -240,6 +240,14 @@ pub fn init_db(app_dir: PathBuf) -> Result<Connection, String> {
     ensure_column(&conn, "app_runtime_config", "device_secret", "TEXT");
     ensure_column(&conn, "app_runtime_config", "cached_user_json", "TEXT");
     ensure_column(&conn, "app_runtime_config", "session_expires_at", "TEXT");
+    // R1: endpoint ganda & tunnel. Kolom ini aditif/idempotent agar DB desktop dan Android
+    // lama otomatis naik skema tanpa migrasi bertahap. `tunnel_token` rahasia: tidak pernah
+    // dikirim ke frontend sebagai plaintext, hanya status `has_tunnel_token`.
+    ensure_column(&conn, "app_runtime_config", "server_endpoints_json", "TEXT");
+    ensure_column(&conn, "app_runtime_config", "active_endpoint_url", "TEXT");
+    ensure_column(&conn, "app_runtime_config", "remote_url", "TEXT");
+    ensure_column(&conn, "app_runtime_config", "tunnel_mode", "TEXT");
+    ensure_column(&conn, "app_runtime_config", "tunnel_token", "TEXT");
     ensure_column(&conn, "lan_paired_devices", "device_secret_hash", "TEXT");
     ensure_setup_state(&conn);
 

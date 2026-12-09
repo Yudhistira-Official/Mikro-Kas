@@ -164,6 +164,16 @@ pub struct RuntimeConfig {
     pub onboarding_tutorial_completed: bool,
     /// True bila checklist setup di dashboard sudah disembunyikan pengguna.
     pub setup_checklist_dismissed: bool,
+    /// Endpoint aktif pemenang pairing/failover di perangkat Client.
+    pub active_endpoint_url: Option<String>,
+    /// Kandidat endpoint tersimpan (JSON array aslinya tidak diekspos mentah).
+    pub server_endpoints: Vec<String>,
+    /// URL remote custom/named yang disimpan di mode Server.
+    pub remote_url: Option<String>,
+    /// Mode tunnel: `off`/`quick`/`named`/`custom`.
+    pub tunnel_mode: String,
+    /// True bila token tunnel tersimpan; token mentah TIDAK pernah dikirim ke JS.
+    pub has_tunnel_token: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -212,16 +222,50 @@ pub struct LanServerStatusView {
     pub last_lan_error: Option<String>,
 }
 
+/// Baca konfigurasi runtime untuk frontend.
+///
+/// Kolom endpoint/tunnel bersifat opsional pada DB uji minimal; bila belum ada,
+/// dibaca sebagai `NULL` agar kompatibel dengan skema lama.
 pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, String> {
     db::ensure_runtime_config(conn);
-    conn.query_row(
+    let has_table = db::column_exists(conn, "app_runtime_config", "mode");
+    if !has_table {
+        return Err("Tabel app_runtime_config tidak ditemukan".to_string());
+    }
+    let column_or_null = |name: &str| {
+        if db::column_exists(conn, "app_runtime_config", name) {
+            name.to_string()
+        } else {
+            "NULL".to_string()
+        }
+    };
+    let active_url = column_or_null("active_endpoint_url");
+    let endpoints_json = column_or_null("server_endpoints_json");
+    let remote_url = column_or_null("remote_url");
+    let tunnel_mode = column_or_null("tunnel_mode");
+    let tunnel_token_flag = if db::column_exists(conn, "app_runtime_config", "tunnel_token") {
+        "tunnel_token IS NOT NULL AND TRIM(tunnel_token) <> ''"
+    } else {
+        "0"
+    };
+    let query = format!(
         "SELECT mode, server_port, server_ip, device_id, device_name, paired_server_name,
                 last_catalog_sync_at, session_expires_at,
-                device_secret IS NOT NULL, session_token IS NOT NULL, setup_completed,
-                onboarding_tutorial_completed, setup_checklist_dismissed
-         FROM app_runtime_config WHERE id = 1",
+                device_secret IS NOT NULL AND TRIM(device_secret) <> '',
+                session_token IS NOT NULL AND TRIM(session_token) <> '', setup_completed,
+                onboarding_tutorial_completed, setup_checklist_dismissed,
+                {active_url}, {endpoints_json}, {remote_url}, {tunnel_mode}, {tunnel_token_flag}
+         FROM app_runtime_config WHERE id = 1"
+    );
+    conn.query_row(
+        &query,
         [],
         |row| {
+            let raw_endpoints: Option<String> = row.get(14)?;
+            let server_endpoints = raw_endpoints
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default();
+            let tunnel_mode: Option<String> = row.get(16)?;
             Ok(RuntimeConfig {
                 mode: row.get(0)?,
                 // Identitas platform dihitung saat kompilasi: satu-satunya sumber kebenaran.
@@ -243,6 +287,14 @@ pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, St
                 setup_completed: row.get::<_, i64>(10)? != 0,
                 onboarding_tutorial_completed: row.get::<_, i64>(11)? != 0,
                 setup_checklist_dismissed: row.get::<_, i64>(12)? != 0,
+                active_endpoint_url: row.get(13)?,
+                server_endpoints,
+                remote_url: row.get(15)?,
+                tunnel_mode: tunnel_mode
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "off".to_string()),
+                has_tunnel_token: row.get::<_, i64>(17)? != 0,
             })
         },
     )
@@ -843,7 +895,12 @@ mod tests {
                 setup_completed INTEGER NOT NULL DEFAULT 0,
                 server_instance_id TEXT,
                 onboarding_tutorial_completed INTEGER NOT NULL DEFAULT 0,
-                setup_checklist_dismissed INTEGER NOT NULL DEFAULT 0
+                setup_checklist_dismissed INTEGER NOT NULL DEFAULT 0,
+                server_endpoints_json TEXT,
+                active_endpoint_url TEXT,
+                remote_url TEXT,
+                tunnel_mode TEXT,
+                tunnel_token TEXT
             );",
         )
         .unwrap();
@@ -1021,8 +1078,12 @@ mod tests {
         conn.execute(
             "INSERT INTO app_runtime_config
                 (id, mode, device_id, device_name, setup_completed,
-                 onboarding_tutorial_completed, setup_checklist_dismissed)
-             VALUES (1, 'standalone', 'dev-test', 'Perangkat Uji', 1, 0, 1)",
+                 onboarding_tutorial_completed, setup_checklist_dismissed,
+                 active_endpoint_url, server_endpoints_json, remote_url, tunnel_mode, tunnel_token)
+             VALUES (1, 'standalone', 'dev-test', 'Perangkat Uji', 1, 0, 1,
+                     'http://192.168.1.10:8080',
+                     '[\"http://192.168.1.10:8080\",\"https://toko.trycloudflare.com\"]',
+                     'https://kasir.toko.id', 'named', 'rahasia-tunnel')",
             [],
         )
         .unwrap();
@@ -1031,6 +1092,13 @@ mod tests {
         assert_eq!(config.platform_os, "desktop");
         assert!(!config.onboarding_tutorial_completed);
         assert!(config.setup_checklist_dismissed);
+        assert_eq!(config.active_endpoint_url.as_deref(), Some("http://192.168.1.10:8080"));
+        assert_eq!(config.server_endpoints.len(), 2);
+        assert_eq!(config.remote_url.as_deref(), Some("https://kasir.toko.id"));
+        assert_eq!(config.tunnel_mode, "named");
+        assert!(config.has_tunnel_token);
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized.get("tunnel_token").is_none(), "token tidak boleh bocor ke JS");
     }
 
     #[test]
