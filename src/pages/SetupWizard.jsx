@@ -29,6 +29,110 @@ const ALERT_STYLE = {
 /** Gaya tombol nonaktif yang tetap terlihat jelas. */
 const DISABLED_STYLE = { opacity: 0.45, cursor: "not-allowed" };
 
+/** Elemen yang dapat menerima fokus di dalam sheet informasi setup. */
+const SETUP_SHEET_FOCUSABLE = [
+  "button:not([disabled])",
+  "[href]",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+/**
+ * Sheet informasi setup dengan focus trap aksibel.
+ *
+ * @param {{
+ *   onClose: () => void,
+ *   children: React.ReactNode,
+ * }} props
+ * - `onClose`: dipanggil saat Tutup, Escape, atau backdrop ditekan.
+ * - `children`: konten informasi yang dapat di-scroll.
+ * @returns {JSX.Element} Sheet modal dengan focus trap.
+ *
+ * Side effects: memindahkan fokus ke tombol Tutup, menjebak Tab, menangani
+ * Escape, dan mengembalikan fokus ke elemen sebelumnya saat sheet ditutup.
+ */
+function SetupInfoSheet({ onClose, children }) {
+  const sheetRef = useRef(null);
+  const closeRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+
+  // Simpan callback terbaru tanpa mengulang efek focus trap saat induk render ulang.
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    const previousFocus = document.activeElement;
+    const timer = window.setTimeout(() => closeRef.current?.focus(), 0);
+
+    /** Tutup sheet pada Escape dan jebak fokus Tab di dalam sheet. */
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const root = sheetRef.current;
+      if (!root) return;
+      const nodes = Array.from(root.querySelectorAll(SETUP_SHEET_FOCUSABLE)).filter(
+        (node) => node.getClientRects().length > 0,
+      );
+      if (nodes.length === 0) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("keydown", handleKeyDown, true);
+      if (previousFocus instanceof HTMLElement && typeof previousFocus.focus === "function") {
+        previousFocus.focus();
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      className="pairing-sheet-backdrop"
+      onClick={(event) => event.target === event.currentTarget && onCloseRef.current()}
+    >
+      <div
+        ref={sheetRef}
+        className="pairing-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Informasi setup"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="pairing-sheet__header">
+          <h2>Informasi Setup</h2>
+          <button
+            ref={closeRef}
+            type="button"
+            className="pairing-help-btn"
+            aria-label="Tutup informasi"
+            onClick={() => onCloseRef.current()}
+          >
+            <span className="material-symbols-outlined" aria-hidden="true">close</span>
+          </button>
+        </div>
+        <div className="pairing-sheet__body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
   const navigate = useNavigate();
   const platformOs = runtimeConfig?.platform_os || "desktop";
@@ -996,37 +1100,12 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
         )}
 
         {showSetupInfo && (
-          <div
-            className="pairing-sheet-backdrop"
-            onClick={(event) => event.target === event.currentTarget && setShowSetupInfo(false)}
-          >
-            <div
-              className="pairing-sheet"
-              role="dialog"
-              aria-modal="true"
-              aria-label="Informasi setup"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <div className="pairing-sheet__header">
-                <h2>Informasi Setup</h2>
-                <button
-                  type="button"
-                  className="pairing-help-btn"
-                  aria-label="Tutup informasi"
-                  autoFocus
-                  onClick={() => setShowSetupInfo(false)}
-                >
-                  <span className="material-symbols-outlined">close</span>
-                </button>
-              </div>
-              <div className="pairing-sheet__body">
-                <p>
-                  Username admin tetap <strong>admin</strong>; password baru dipakai untuk
-                  login pertama. Nama toko kosong otomatis menjadi <strong>Toko Saya</strong>.
-                </p>
-              </div>
-            </div>
-          </div>
+          <SetupInfoSheet onClose={() => setShowSetupInfo(false)}>
+            <p>
+              Username admin tetap <strong>admin</strong>; password baru dipakai untuk
+              login pertama. Nama toko kosong otomatis menjadi <strong>Toko Saya</strong>.
+            </p>
+          </SetupInfoSheet>
         )}
       </div>
     </div>
