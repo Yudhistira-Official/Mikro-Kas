@@ -47,6 +47,78 @@ function formatCountdown(sec) {
   return `${m}:${s}`;
 }
 
+// Nilai default status tunnel saat status LAN Server belum selesai dimuat.
+// Hanya boolean `has_tunnel_token` yang pernah dikirim frontend; token mentah tidak ada.
+const DEFAULT_TUNNEL = {
+  installed: false,
+  binary_path: null,
+  status: "stopped",
+  mode: "off",
+  public_url: null,
+  remote_url: null,
+  has_tunnel_token: false,
+  last_error: null,
+};
+
+// Pilihan mode akses luar jaringan. Urutan ini dipakai sebagai radio group.
+const REMOTE_ACCESS_MODES = [
+  {
+    value: "off",
+    label: "Hanya LAN",
+    description: "Lokal WiFi saja, tanpa akses dari luar jaringan.",
+    icon: "lan",
+  },
+  {
+    value: "quick",
+    label: "Cloudflare Quick Tunnel",
+    description: "Gratis, 1-klik, tanpa akun, HTTPS otomatis (*.trycloudflare.com).",
+    icon: "bolt",
+  },
+  {
+    value: "named",
+    label: "Cloudflare Named Tunnel",
+    description: "Domain tetap memakai token Cloudflare Tunnel.",
+    icon: "public",
+  },
+  {
+    value: "custom",
+    label: "URL / Domain Kustom",
+    description: "Reverse proxy atau port forwarding yang sudah dikonfigurasi.",
+    icon: "route",
+  },
+];
+
+/**
+ * Terjemahkan status tunnel backend menjadi label + tone badge UI.
+ *
+ * Parameters:
+ * - `tunnelStatus`: nilai `tunnel.status` (`stopped` | `starting` | `running` | `error`).
+ *
+ * Returns:
+ * - Objek `{ label, tone }`; tone dipakai sebagai suffix class `.lan-badge--*`.
+ */
+function getRemoteStatusView(tunnelStatus) {
+  if (tunnelStatus === "running") return { label: "Aktif", tone: "success" };
+  if (tunnelStatus === "starting") return { label: "Menghubungkan", tone: "warning" };
+  if (tunnelStatus === "error") return { label: "Error", tone: "danger" };
+  return { label: "Nonaktif", tone: "neutral" };
+}
+
+/**
+ * Buat pesan error yang aman ditampilkan untuk user.
+ *
+ * Parameters:
+ * - `err`: error dari IPC (string atau objek dengan `message`).
+ * - `prefix`: konteks aksi, mis. "Gagal menyimpan konfigurasi".
+ *
+ * Returns:
+ * - String satu baris tanpa objek mentah dan tanpa data sensitif.
+ */
+function describeIpError(err, prefix) {
+  const detail = String(err?.message || err).replace(/^error:\s*/i, "").replace(/\s+/g, " ").trim();
+  return detail ? `${prefix}: ${detail}` : prefix;
+}
+
 /**
  * HealthQr — QR uji konektivitas `health_url` yang dapat dipindai dari HP.
  *
@@ -191,6 +263,29 @@ export default function LanNetwork() {
   const [confirmReset, setConfirmReset] = useState(false);
   const [stepError, setStepError] = useState("");
   const [identityResetNotice, setIdentityResetNotice] = useState(false);
+  // Mode tunnel yang dipilih user (boleh belum disimpan) vs mode tersimpan di backend.
+  const [remoteMode, setRemoteMode] = useState("off");
+  const [namedUrl, setNamedUrl] = useState("");
+  const [customUrl, setCustomUrl] = useState("");
+  // Token hanya ada di state input dan segera dikosongkan setelah disimpan.
+  const [tunnelToken, setTunnelToken] = useState("");
+  const [remoteBusy, setRemoteBusy] = useState(null);
+  const [remoteActionError, setRemoteActionError] = useState("");
+  const [qrRefreshNeeded, setQrRefreshNeeded] = useState(false);
+  const [qrRefreshing, setQrRefreshing] = useState(false);
+
+  // Sinkronkan pilihan radio dengan mode tunnel yang tersimpan setelah load/save.
+  useEffect(() => {
+    const savedMode = status?.tunnel?.mode;
+    if (savedMode) setRemoteMode(savedMode);
+  }, [status?.tunnel?.mode]);
+
+  // URL tersimpan dipakai sebagai nilai awal bila user belum mengetik manual.
+  useEffect(() => {
+    const savedUrl = status?.tunnel?.remote_url || "";
+    setNamedUrl(savedUrl);
+    setCustomUrl(savedUrl);
+  }, [status?.tunnel?.remote_url]);
 
   // Mode yang boleh tampil mengikuti platform Rust (`RuntimeConfig.platform_os`).
   const platformModes = useMemo(
@@ -203,12 +298,18 @@ export default function LanNetwork() {
   const activePort = status?.port || Number(serverPort) || 8080;
   const serverRunning = Boolean(status?.running);
   const isServerMode = config?.mode === "server";
+  const tunnel = status?.tunnel || DEFAULT_TUNNEL;
+  const remoteStatus = getRemoteStatusView(tunnel.status);
+  const activeRemoteUrl =
+    tunnel.mode === "custom" ? tunnel.remote_url || tunnel.public_url : tunnel.public_url;
 
   // Fokus/Escape/Tab-trap untuk dua dialog konfirmasi.
   const activateDialogRef = useModalA11y(confirmActivate, () => setConfirmActivate(false), busy);
   const resetDialogRef = useModalA11y(confirmReset, () => setConfirmReset(false), busy);
 
-  const netshCommand = `netsh advfirewall firewall add rule name="MikroKas LAN Server (TCP ${activePort})" dir=in action=allow protocol=TCP localport=${activePort} remoteip=localsubnet profile=private,public`;
+  // Aturan firewall tidak membatasi remoteip: klien dari subnet lain (Tailscale,
+  // hotspot, VLAN, atau router forwarding) harus tetap bisa masuk ke Server LAN.
+  const netshCommand = `netsh advfirewall firewall add rule name="MikroKas LAN Server (TCP ${activePort})" dir=in action=allow protocol=TCP localport=${activePort} profile=private,public`;
 
   const loadAll = useCallback(async () => {
     try {
@@ -374,6 +475,7 @@ export default function LanNetwork() {
       setQrData(qr);
       setCountdown(qr.ttl_seconds || 300);
       setIdentityResetNotice(false);
+      setQrRefreshNeeded(false);
       addToast("QR Pairing baru dibuat", "success");
       await loadAll();
     } catch (err) {
@@ -411,6 +513,192 @@ export default function LanNetwork() {
       addToast("Perintah netsh disalin", "success");
     } catch {
       addToast("Gagal menyalin perintah netsh", "error");
+    }
+  };
+
+  /**
+   * Perbarui QR Pairing setelah endpoint akses remote berubah.
+   *
+   * Hanya dijalankan bila QR sudah tampil. Bila regenerasi gagal, kartu QR
+   * menampilkan banner 1-klik agar user tetap bisa menyamakan payload QR.
+   *
+   * Side effects: mengganti token pairing, countdown, dan status banner QR.
+   */
+  const refreshQrAfterRemoteChange = async () => {
+    if (!qrData) return;
+    setQrRefreshing(true);
+    try {
+      const qr = await invoke("generate_pairing_qr", { serverIp: effectiveIp || null });
+      setQrData(qr);
+      setCountdown(qr.ttl_seconds || 300);
+      setQrRefreshNeeded(false);
+    } catch {
+      setQrRefreshNeeded(true);
+      addToast("QR belum diperbarui. Silakan buat ulang QR Pairing.", "error");
+    } finally {
+      setQrRefreshing(false);
+    }
+  };
+
+  /**
+   * Simpan mode/URL/token akses remote ke backend.
+   *
+   * Parameters:
+   * - `mode`: mode tunnel target (`off` | `quick` | `named` | `custom`).
+   * - `options.clearToken`: hapus token tersimpan (khusus tombol Hapus Token).
+   * - `options.refreshQr`: regenerate QR setelah konfigurasi berubah.
+   *
+   * Returns:
+   * - `TunnelStatusView` terbaru, atau `null` bila validasi/IPC gagal.
+   *
+   * Side effects: menulis DB, menghentikan tunnel lama, mengosongkan input token,
+   * dan memperbarui QR bila sedang ditampilkan.
+   */
+  const saveRemoteConfig = async (mode, { clearToken = false, refreshQr = true } = {}) => {
+    setRemoteActionError("");
+    let remoteUrl = null;
+    if (mode === "named" || mode === "custom") {
+      const typed = mode === "named" ? namedUrl : customUrl;
+      remoteUrl = (typed || tunnel.remote_url || "").trim();
+      if (!remoteUrl) {
+        const message =
+          mode === "named"
+            ? "Isi URL HTTPS Domain terlebih dahulu."
+            : "Isi URL Eksternal terlebih dahulu.";
+        setRemoteActionError(message);
+        addToast(message, "error");
+        return null;
+      }
+    }
+    const token = mode === "named" && !clearToken ? tunnelToken.trim() : "";
+    try {
+      const updated = await invoke("save_remote_access_config", {
+        mode,
+        remoteUrl,
+        tunnelToken: token || null,
+        clearTunnelToken: clearToken,
+      });
+      setStatus(updated);
+      setTunnelToken("");
+      if (refreshQr) await refreshQrAfterRemoteChange();
+      return updated;
+    } catch (err) {
+      const message = describeIpError(err, "Gagal menyimpan akses remote");
+      setRemoteActionError(message);
+      addToast(message, "error");
+      return null;
+    }
+  };
+
+  /** Simpan konfigurasi akses remote dari tombol Simpan. */
+  const handleSaveRemote = async () => {
+    setRemoteBusy("save");
+    try {
+      const updated = await saveRemoteConfig(remoteMode);
+      if (updated) {
+        addToast(
+          remoteMode === "off" ? "Akses remote dimatikan" : "Pengaturan akses remote disimpan",
+          "success",
+        );
+      }
+    } finally {
+      setRemoteBusy(null);
+    }
+  };
+
+  /** Pasang biner cloudflared resmi lewat command Rust satu-klik. */
+  const handleInstallTunnel = async () => {
+    setRemoteBusy("install");
+    setRemoteActionError("");
+    try {
+      const updated = await invoke("ensure_cloudflared_binary");
+      setStatus(updated);
+      addToast("cloudflared berhasil dipasang", "success");
+    } catch (err) {
+      const message = describeIpError(err, "Gagal memasang cloudflared");
+      setRemoteActionError(message);
+      addToast(message, "error");
+    } finally {
+      setRemoteBusy(null);
+    }
+  };
+
+  /**
+   * Simpan konfigurasi lalu jalankan Quick/Named Tunnel.
+   *
+   * Konfigurasi disimpan lebih dulu agar backend membaca mode dan token yang
+   * sama dengan mode yang dipilih di UI saat QR dihasilkan ulang.
+   */
+  const handleStartTunnel = async () => {
+    if (remoteMode !== "quick" && remoteMode !== "named") return;
+    if (!serverRunning) {
+      setRemoteActionError("Nyalakan Server LAN terlebih dahulu sebelum mengaktifkan tunnel.");
+      return;
+    }
+    if (remoteMode === "named" && !tunnel.has_tunnel_token && !tunnelToken.trim()) {
+      setRemoteActionError("Masukkan Token Cloudflare Tunnel terlebih dahulu.");
+      return;
+    }
+    setRemoteBusy("start");
+    setRemoteActionError("");
+    try {
+      const saved = await saveRemoteConfig(remoteMode, { refreshQr: false });
+      if (!saved) return;
+      const updated = await invoke("start_remote_tunnel", { mode: remoteMode });
+      setStatus(updated);
+      addToast(
+        updated.status === "running"
+          ? "Tunnel aktif. QR Pairing sedang disamakan..."
+          : "Tunnel sedang menghubungkan...",
+        "success",
+      );
+      await refreshQrAfterRemoteChange();
+    } catch (err) {
+      const message = describeIpError(err, "Gagal mengaktifkan tunnel");
+      setRemoteActionError(message);
+      addToast(message, "error");
+    } finally {
+      setRemoteBusy(null);
+    }
+  };
+
+  /** Hentikan tunnel dan samakan QR dengan endpoint LAN saja. */
+  const handleStopTunnel = async () => {
+    setRemoteBusy("stop");
+    setRemoteActionError("");
+    try {
+      const updated = await invoke("stop_remote_tunnel");
+      setStatus(updated);
+      addToast("Tunnel dihentikan", "success");
+      await refreshQrAfterRemoteChange();
+    } catch (err) {
+      const message = describeIpError(err, "Gagal menghentikan tunnel");
+      setRemoteActionError(message);
+      addToast(message, "error");
+    } finally {
+      setRemoteBusy(null);
+    }
+  };
+
+  /** Hapus token tersimpan tanpa pernah menampilkan atau mencatat token mentah. */
+  const handleClearTunnelToken = async () => {
+    setRemoteBusy("clear-token");
+    try {
+      const updated = await saveRemoteConfig(remoteMode, { clearToken: true });
+      if (updated) addToast("Token Cloudflare Tunnel dihapus", "success");
+    } finally {
+      setRemoteBusy(null);
+    }
+  };
+
+  /** Salin URL HTTPS aktif ke clipboard dengan konfirmasi toast. */
+  const handleCopyRemoteUrl = async () => {
+    if (!activeRemoteUrl) return;
+    try {
+      await navigator.clipboard.writeText(activeRemoteUrl);
+      addToast("URL online disalin", "success");
+    } catch {
+      addToast("Gagal menyalin URL online", "error");
     }
   };
 
@@ -581,6 +869,218 @@ export default function LanNetwork() {
               </div>
             </section>
 
+            <section className="lan-card lan-card--full lan-remote-card">
+              <div className="lan-card__header">
+                <h2 className="lan-card__title">Akses Luar Jaringan (Online / HTTPS)</h2>
+                <span
+                  className={`lan-badge lan-badge--${remoteStatus.tone}${
+                    remoteStatus.tone === "neutral" ? " lan-remote-badge--neutral" : ""
+                  }`}
+                >
+                  {remoteStatus.label}
+                </span>
+              </div>
+              <div className="lan-card__body">
+                <p className="text-body-md">
+                  Hubungkan HP kasir dari luar WiFi toko lewat HTTPS. Mode Hanya LAN tetap disarankan
+                  bila semua perangkat berada di jaringan yang sama.
+                </p>
+
+                <div className="lan-remote-modes" role="radiogroup" aria-label="Mode akses luar jaringan">
+                  {REMOTE_ACCESS_MODES.map((option) => (
+                    <label
+                      key={option.value}
+                      className={`lan-remote-mode${remoteMode === option.value ? " is-selected" : ""}`}
+                    >
+                      <input
+                        type="radio"
+                        name="lan-remote-mode"
+                        value={option.value}
+                        className="lan-remote-mode-radio"
+                        checked={remoteMode === option.value}
+                        onChange={() => setRemoteMode(option.value)}
+                        disabled={Boolean(remoteBusy)}
+                      />
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        {option.icon}
+                      </span>
+                      <span className="lan-remote-mode-copy">
+                        <strong>{option.label}</strong>
+                        <span>{option.description}</span>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+
+                {remoteMode === "quick" && (
+                  <InfoNote icon="info">
+                    URL Quick Tunnel (trycloudflare.com) berubah setiap Server/Tunnel dimulai ulang.
+                    Buat ulang QR Pairing setelah restart agar HP memakai URL terbaru.
+                  </InfoNote>
+                )}
+
+                {(remoteActionError || tunnel.last_error) && (
+                  <div className="lan-remote-alert" role="alert">
+                    {remoteActionError && <span>{remoteActionError}</span>}
+                    {tunnel.last_error && (
+                      <span>
+                        <strong>Gagal tunnel terakhir:</strong> {tunnel.last_error}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {remoteMode === "named" && (
+                  <div className="lan-remote-fields">
+                    <div className="lan-remote-field">
+                      <label className="input-label" htmlFor="lan-remote-named-url">
+                        URL HTTPS Domain
+                      </label>
+                      <input
+                        id="lan-remote-named-url"
+                        type="url"
+                        className="input-field lan-remote-input"
+                        value={namedUrl}
+                        onChange={(e) => setNamedUrl(e.target.value)}
+                        placeholder="https://kasir.toko.id"
+                        autoComplete="url"
+                        aria-describedby="lan-remote-named-help"
+                      />
+                      <p id="lan-remote-named-help" className="text-label-md lan-remote-field-help">
+                        Gunakan origin HTTPS tanpa path atau query. Contoh: https://kasir.toko.id
+                      </p>
+                    </div>
+                    <div className="lan-remote-field">
+                      <label className="input-label" htmlFor="lan-remote-token">
+                        Token Cloudflare Tunnel
+                      </label>
+                      <input
+                        id="lan-remote-token"
+                        type="password"
+                        className="input-field lan-remote-input"
+                        value={tunnelToken}
+                        onChange={(e) => setTunnelToken(e.target.value)}
+                        placeholder="Isi token baru hanya bila ingin mengganti"
+                        autoComplete="off"
+                        aria-describedby="lan-remote-token-help"
+                      />
+                      <p id="lan-remote-token-help" className="text-label-md lan-remote-field-help">
+                        Token disimpan di perangkat ini dan tidak pernah ditampilkan lagi.
+                      </p>
+                      {tunnel.has_tunnel_token && (
+                        <div className="lan-remote-token-status">
+                          <span className="lan-badge lan-badge--success">Token tersimpan</span>
+                          <button
+                            type="button"
+                            className="btn-secondary lan-remote-action"
+                            onClick={handleClearTunnelToken}
+                            disabled={busy || Boolean(remoteBusy)}
+                          >
+                            Hapus Token
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {remoteMode === "custom" && (
+                  <div className="lan-remote-fields">
+                    <div className="lan-remote-field">
+                      <label className="input-label" htmlFor="lan-remote-custom-url">
+                        URL Eksternal
+                      </label>
+                      <input
+                        id="lan-remote-custom-url"
+                        type="url"
+                        className="input-field lan-remote-input"
+                        value={customUrl}
+                        onChange={(e) => setCustomUrl(e.target.value)}
+                        placeholder="https://kasir.toko.id"
+                        autoComplete="url"
+                        aria-describedby="lan-remote-custom-help"
+                      />
+                      <p id="lan-remote-custom-help" className="text-label-md lan-remote-field-help">
+                        Isi URL reverse proxy/port forwarding. URL langsung masuk QR setelah disimpan
+                        dan Server LAN berjalan.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <div className="lan-btn-row lan-remote-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary lan-remote-action"
+                    onClick={handleSaveRemote}
+                    disabled={busy || Boolean(remoteBusy)}
+                  >
+                    <span className="material-symbols-outlined" aria-hidden="true">save</span>
+                    {remoteBusy === "save" ? "Menyimpan..." : "Simpan Pengaturan"}
+                  </button>
+
+                  {(remoteMode === "quick" || remoteMode === "named") &&
+                    (!tunnel.installed ? (
+                      <button
+                        type="button"
+                        className="btn-primary lan-remote-action"
+                        onClick={handleInstallTunnel}
+                        disabled={busy || Boolean(remoteBusy)}
+                      >
+                        <span className="material-symbols-outlined" aria-hidden="true">download</span>
+                        {remoteBusy === "install" ? "Mengunduh cloudflared..." : "Pasang Cloudflare Tunnel"}
+                      </button>
+                    ) : tunnel.status === "running" || tunnel.status === "starting" ? (
+                      <button
+                        type="button"
+                        className="btn-secondary lan-remote-action"
+                        onClick={handleStopTunnel}
+                        disabled={busy || Boolean(remoteBusy)}
+                      >
+                        <span className="material-symbols-outlined" aria-hidden="true">stop_circle</span>
+                        {remoteBusy === "stop" ? "Menghentikan Tunnel..." : "Hentikan Tunnel"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-primary lan-remote-action"
+                        onClick={handleStartTunnel}
+                        disabled={busy || Boolean(remoteBusy) || !serverRunning}
+                        title={!serverRunning ? "Nyalakan Server LAN terlebih dahulu" : undefined}
+                        aria-describedby={!serverRunning ? "lan-remote-server-required" : undefined}
+                      >
+                        <span className="material-symbols-outlined" aria-hidden="true">play_circle</span>
+                        {remoteBusy === "start" ? "Mengaktifkan Tunnel..." : "Aktifkan Tunnel"}
+                      </button>
+                    ))}
+                </div>
+
+                {(remoteMode === "quick" || remoteMode === "named") && !serverRunning && (
+                  <p id="lan-remote-server-required" className="text-label-md lan-remote-field-help">
+                    Tombol Aktifkan Tunnel nonaktif karena Server LAN belum berjalan.
+                  </p>
+                )}
+
+                {activeRemoteUrl && (
+                  <div className="lan-remote-url-box">
+                    <div className="lan-remote-url-copy">
+                      <span className="text-label-md">URL HTTPS aktif di QR Pairing</span>
+                      <code>{activeRemoteUrl}</code>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary lan-remote-action"
+                      onClick={handleCopyRemoteUrl}
+                      aria-label="Salin URL HTTPS aktif"
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">content_copy</span>
+                      Salin URL
+                    </button>
+                  </div>
+                )}
+              </div>
+            </section>
+
             {!serverRunning && (
               <section className="lan-card">
                 <div className="lan-card__header">
@@ -646,6 +1146,21 @@ export default function LanNetwork() {
 
                 <InfoNote>HP Admin tetap wajib login memakai akun Admin/Supervisor setelah memindai QR.</InfoNote>
 
+                {qrRefreshNeeded && qrData && (
+                  <div className="lan-remote-alert lan-remote-alert--refresh" role="status">
+                    <span>Konfigurasi akses berubah. QR masih memakai endpoint lama.</span>
+                    <button
+                      type="button"
+                      className="btn-secondary lan-remote-action"
+                      onClick={handleGenerateQr}
+                      disabled={busy || qrRefreshing || !serverRunning}
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">refresh</span>
+                      {qrRefreshing ? "Memperbarui QR..." : "Buat ulang QR"}
+                    </button>
+                  </div>
+                )}
+
                 {qrData?.candidate_ips?.length > 0 && (
                   <div style={{ textAlign: "left", width: "100%" }}>
                     <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
@@ -657,6 +1172,27 @@ export default function LanNetwork() {
                           {ip}
                         </li>
                       ))}
+                    </ul>
+                  </div>
+                )}
+
+                {qrData?.endpoints?.length > 0 && (
+                  <div className="lan-remote-endpoints">
+                    <p className="text-label-md">Endpoint yang tertanam di QR:</p>
+                    <ul className="lan-remote-endpoint-list">
+                      {qrData.endpoints.map((endpoint) => {
+                        const isOnline = endpoint.startsWith("https://");
+                        return (
+                          <li key={endpoint} className="lan-remote-endpoint">
+                            <span
+                              className={`lan-badge ${isOnline ? "lan-badge--success" : "lan-badge--info"}`}
+                            >
+                              {isOnline ? "Online (HTTPS)" : "LAN"}
+                            </span>
+                            <code>{endpoint}</code>
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}
@@ -845,9 +1381,9 @@ export default function LanNetwork() {
                 <p className="text-body-md">
                   Instalasi normal sudah menambahkan aturan firewall untuk port TCP {activePort}. Jika
                   memakai versi portable/dev, firewall pihak ketiga, atau aturan GPO menimpa, jalankan
-                  perintah berikut di Command Prompt sebagai Administrator:
+                  perintah berikut dari Command Prompt / PowerShell.
                 </p>
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <div className="lan-remote-firewall-row">
                   <code
                     style={{
                       fontSize: 12,
@@ -866,6 +1402,11 @@ export default function LanNetwork() {
                     Salin Perintah
                   </button>
                 </div>
+                <p className="text-label-md lan-remote-admin-note">
+                  <span className="material-symbols-outlined" aria-hidden="true">shield</span>
+                  Buka Command Prompt / PowerShell dengan <strong>Run as Administrator</strong> sebelum
+                  menjalankan perintah di atas.
+                </p>
 
                 <h3 className="text-body-md" style={{ fontWeight: 600, margin: 0 }}>
                   2. Firewall Linux / macOS
