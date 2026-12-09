@@ -11,7 +11,7 @@
 import { Routes, Route, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { ToastProvider } from "./hooks/useToast";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "./utils/ipc";
 import DesktopLayout from "./layouts/DesktopLayout";
 import MobileLayout from "./layouts/MobileLayout";
@@ -73,6 +73,7 @@ import MobilePairing from "./pages/MobilePairing";
 import MobileMonitoring from "./pages/MobileMonitoring";
 import SetupWizard from "./pages/SetupWizard";
 import ServerConfigModal from "./components/lan/ServerConfigModal";
+import AndroidOnboardingTutorial from "./components/lan/AndroidOnboardingTutorial";
 
 // ============================================================
 // Logger JS → Rust (fire-and-forget, tidak throw).
@@ -142,6 +143,100 @@ function RoleGuard({ currentUser, children }) {
   return <Navigate to={currentUser?.role === "kasir" ? "/transaksi" : "/"} replace />;
 }
 
+// ============================================================
+// Batas waktu gerbang boot `get_runtime_config` (milidetik).
+// Bila Rust tidak menjawab dalam 10 detik, aplikasi menampilkan panel
+// diagnosis dan tombol "Coba Lagi" alih-alih diam di layar memuat.
+// ============================================================
+const BOOT_TIMEOUT_MS = 10000;
+
+// ============================================================
+// BootGateScreen — layar blokir fail-closed saat konfigurasi perangkat
+// tidak dapat dibaca. Aplikasi tidak boleh menebak mode atau
+// `setup_completed`; Rust tetap sumber kebenaran tunggal.
+// ============================================================
+function BootGateScreen({ status, message, onRetry }) {
+  const isTimeout = status === "timeout";
+  const earlyErrors = isTimeout ? getEarlyErrors() : [];
+
+  return (
+    <div
+      role="alert"
+      style={{
+        minHeight: "100dvh",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        padding: 16,
+        background: "var(--color-surface)",
+        color: "var(--color-text-primary)",
+        fontFamily: "var(--font-family)",
+      }}
+    >
+      <div
+        className="card"
+        style={{
+          width: "100%",
+          maxWidth: 440,
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+          padding: 16,
+          border: "1px solid var(--color-error)",
+          background: "var(--color-error-container)",
+        }}
+      >
+        <h1 style={{ margin: 0, fontSize: 20, lineHeight: "28px", fontWeight: 700 }}>
+          Gagal membaca konfigurasi perangkat
+        </h1>
+        <p style={{ margin: 0, fontSize: 15, lineHeight: "22px" }}>
+          {message ||
+            "Aplikasi tidak dapat membaca konfigurasi perangkat dari penyimpanan lokal."}
+        </p>
+        {isTimeout && (
+          <p style={{ margin: 0, fontSize: 14, lineHeight: "20px" }}>
+            Pembacaan konfigurasi melewati batas {BOOT_TIMEOUT_MS / 1000} detik.
+            Tutup lalu buka kembali aplikasi bila masalah berlanjut.
+          </p>
+        )}
+        {earlyErrors.length > 0 && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <strong style={{ fontSize: 14 }}>Kesalahan awal aplikasi:</strong>
+            <pre
+              style={{
+                margin: 0,
+                padding: 8,
+                borderRadius: 6,
+                background: "var(--color-surface-container)",
+                color: "var(--color-on-surface-variant)",
+                fontFamily: "monospace",
+                fontSize: 12,
+                lineHeight: "18px",
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                maxHeight: 160,
+                overflowY: "auto",
+              }}
+            >
+              {earlyErrors.join("\n")}
+            </pre>
+          </div>
+        )}
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <button
+            type="button"
+            className="btn-primary"
+            style={{ minHeight: 44, padding: "10px 16px", fontSize: 15, flex: "1 1 140px" }}
+            onClick={onRetry}
+          >
+            Coba Lagi
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const platform = usePlatform();
   const navigate = useNavigate();
@@ -155,6 +250,11 @@ function App() {
   const [forcePairing, setForcePairing] = useState(false);
   const [clientPcOfflineMode, setClientPcOfflineMode] = useState(false);
   const [updateBanner, setUpdateBanner] = useState(null);
+  // Gerbang boot fail-closed: "loading" | "ready" | "error" | "timeout".
+  const [bootState, setBootState] = useState({ status: "loading", message: "" });
+  // Penghitung permintaan boot: hasil IPC terlambat dari percobaan lama diabaikan.
+  const bootRequestRef = useRef(0);
+  const bootTimerRef = useRef(null);
   
   const AppLayout = platform === "mobile" ? MobileLayout : DesktopLayout;
   const rolePath = (path, element) => canAccessPath(currentUser?.role, path) ? element : <Navigate to={currentUser?.role === "kasir" ? "/transaksi" : "/"} replace />;
@@ -173,36 +273,112 @@ function App() {
       });
   }, []);
 
+  /**
+   * Baca konfigurasi runtime perangkat dengan gerbang boot fail-closed.
+   *
+   * Kegagalan atau batas waktu 10 detik TIDAK lagi jatuh ke fallback
+   * `{ mode: "standalone", setup_completed: true }`. Aplikasi berhenti pada
+   * layar blokir dengan tombol "Coba Lagi" agar `RuntimeConfig.platform_os`
+   * dari Rust tetap menjadi sumber kebenaran tunggal.
+   *
+   * Returns:
+   * - Promise<void>
+   *
+   * Side effects:
+   * - Memperbarui `bootState`, `runtimeConfig`, dan `currentUser`.
+   * - Memasang timer 10 detik dan membersihkannya saat selesai.
+   */
   const refreshRuntimeAndUser = useCallback(async () => {
-    try {
-      const cfg = await invoke("get_runtime_config");
-      setRuntimeConfig(cfg);
-      const user = await invoke("get_current_user").catch(() => null);
-      setCurrentUser(user);
+    const requestId = bootRequestRef.current + 1;
+    bootRequestRef.current = requestId;
+    // Jangan berkedip ke layar memuat saat penyegaran ulang setelah siap.
+    setBootState((previous) =>
+      previous.status === "ready" ? previous : { status: "loading", message: "" },
+    );
 
-      if (cfg?.mode === "client_pc" && cfg?.server_ip) {
-        try {
-          await invoke("test_and_save_server_connection", {
-            serverIp: cfg.server_ip,
-            port: cfg.server_port || 8080,
-            mode: "client_pc",
-          });
-          setClientPcOfflineMode(false);
-          setShowServerConfig(false);
-        } catch {
-          if (user) {
-            setClientPcOfflineMode(true);
-          } else {
-            setShowServerConfig(true);
-          }
-        }
-      } else {
-        setClientPcOfflineMode(false);
+    if (bootTimerRef.current) clearTimeout(bootTimerRef.current);
+    bootTimerRef.current = setTimeout(() => {
+      // Abaikan bila sudah ada percobaan baru (Coba Lagi).
+      if (bootRequestRef.current !== requestId) return;
+      jslog(`APP: get_runtime_config timeout ${BOOT_TIMEOUT_MS}ms`);
+      setBootState({
+        status: "timeout",
+        message: `Konfigurasi perangkat tidak merespons dalam ${BOOT_TIMEOUT_MS / 1000} detik.`,
+      });
+    }, BOOT_TIMEOUT_MS);
+
+    let cfg;
+    try {
+      cfg = await invoke("get_runtime_config");
+    } catch (err) {
+      if (bootRequestRef.current !== requestId) return;
+      if (bootTimerRef.current) {
+        clearTimeout(bootTimerRef.current);
+        bootTimerRef.current = null;
       }
-    } catch {
-      // Kegagalan baca DB tidak boleh mengunci aplikasi di wizard (§6).
-      setRuntimeConfig({ mode: "standalone", setup_completed: true });
-      invoke("get_current_user").then(setCurrentUser).catch(() => setCurrentUser(null));
+      jslog(`APP: get_runtime_config gagal → ${err}`);
+      setRuntimeConfig(undefined);
+      setBootState({
+        status: "error",
+        message: `Penyimpanan konfigurasi tidak dapat dibaca: ${String(err?.message || err)}`,
+      });
+      return;
+    }
+
+    // Hasil terlambat dari percobaan yang sudah digantikan tidak boleh menulis state.
+    if (bootRequestRef.current !== requestId) return;
+    if (bootTimerRef.current) {
+      clearTimeout(bootTimerRef.current);
+      bootTimerRef.current = null;
+    }
+    setRuntimeConfig(cfg);
+    setBootState({ status: "ready", message: "" });
+
+    const user = await invoke("get_current_user").catch(() => null);
+    if (bootRequestRef.current !== requestId) return;
+    setCurrentUser(user);
+
+    if (cfg?.mode === "client_pc" && cfg?.server_ip) {
+      try {
+        await invoke("test_and_save_server_connection", {
+          serverIp: cfg.server_ip,
+          port: cfg.server_port || 8080,
+          mode: "client_pc",
+        });
+        setClientPcOfflineMode(false);
+        setShowServerConfig(false);
+      } catch {
+        if (user) {
+          setClientPcOfflineMode(true);
+        } else {
+          setShowServerConfig(true);
+        }
+      }
+    } else {
+      setClientPcOfflineMode(false);
+    }
+  }, []);
+
+  /**
+   * Sembunyikan checklist setup di Dashboard.
+   *
+   * State lokal diperbarui lebih dulu agar kartu langsung hilang, lalu
+   * `dismiss_setup_checklist` mempersist pilihan ke SQLite.
+   *
+   * Returns:
+   * - Promise<void>
+   *
+   * Side effects:
+   * - Mengubah `runtimeConfig.setup_checklist_dismissed` dan menulis database.
+   */
+  const handleDismissSetupChecklist = useCallback(async () => {
+    setRuntimeConfig((previous) =>
+      previous ? { ...previous, setup_checklist_dismissed: true } : previous,
+    );
+    try {
+      await invoke("dismiss_setup_checklist");
+    } catch (err) {
+      jslog(`APP: dismiss_setup_checklist gagal → ${err}`);
     }
   }, []);
 
@@ -270,6 +446,10 @@ function App() {
       document.removeEventListener("click", auditClick);
       window.removeEventListener("keydown", onF11, true);
       if (unlistenUpdate) unlistenUpdate();
+      if (bootTimerRef.current) {
+        clearTimeout(bootTimerRef.current);
+        bootTimerRef.current = null;
+      }
       jslog("APP: App unmount");
     };
   }, [fetchToko]);
@@ -299,26 +479,61 @@ function App() {
     }
   }, [runtimeConfig?.mode, navigate]);
 
-  if (tokoReady === null || currentUser === undefined || runtimeConfig === undefined) {
+  // ----------------------------------------------------------
+  // Gerbang boot fail-closed: konfigurasi perangkat gagal dibaca atau
+  // melewati 10 detik → layar blokir dengan tombol "Coba Lagi".
+  // ----------------------------------------------------------
+  if (bootState.status === "error" || bootState.status === "timeout") {
+    return (
+      <BootGateScreen
+        status={bootState.status}
+        message={bootState.message}
+        onRetry={refreshRuntimeAndUser}
+      />
+    );
+  }
+
+  if (
+    bootState.status === "loading" ||
+    tokoReady === null ||
+    currentUser === undefined ||
+    runtimeConfig === undefined
+  ) {
     return (
       <div className="loading-page" style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '16px' }}>
         <div className="spinner" />
         <span className="text-body-md">Memuat...</span>
-        {errorLog && <pre style={{ fontSize: '10px', color: 'red', wordBreak: 'break-all' }}>{errorLog}</pre>}
+        {errorLog && <pre style={{ fontSize: '10px', color: 'var(--color-error)', wordBreak: 'break-all' }}>{errorLog}</pre>}
       </div>
     );
   }
 
   const mode = runtimeConfig?.mode || "standalone";
+  // Sumber kebenaran platform: hasil kompilasi Rust, bukan viewport atau UA.
+  const platformOs = runtimeConfig?.platform_os;
+  const isAndroidOs = platformOs === "android";
 
-  if (
-    mode === "client_mobile" &&
-    platform === "mobile" &&
-    (!runtimeConfig.server_ip || !runtimeConfig.has_device_secret || forcePairing)
-  ) {
+  // ----------------------------------------------------------
+  // Android belum terpasang: panduan awal, lalu layar pairing.
+  // `SetupWizard` dan rute desktop tidak pernah dipasang di Android.
+  // ----------------------------------------------------------
+  if (isAndroidOs && (!runtimeConfig.has_device_secret || forcePairing)) {
+    if (
+      !forcePairing &&
+      !runtimeConfig.has_device_secret &&
+      !runtimeConfig.onboarding_tutorial_completed
+    ) {
+      return (
+        <ToastProvider>
+          <AndroidOnboardingTutorial onCompleted={refreshRuntimeAndUser} />
+        </ToastProvider>
+      );
+    }
+
     return (
       <ToastProvider>
         <MobilePairing
+          runtimeConfig={runtimeConfig}
           onPaired={() => {
             setForcePairing(false);
             refreshRuntimeAndUser();
@@ -351,11 +566,15 @@ function App() {
     );
   }
 
-  // Gate setup awal: hanya desktop (Android selalu client_mobile → layar pairing).
-  if (runtimeConfig?.setup_completed === false && mode !== "client_mobile") {
+  // Gate setup awal: hanya desktop. Android memakai panduan + pairing.
+  if (!isAndroidOs && runtimeConfig?.setup_completed === false) {
     return (
       <ToastProvider>
-        <SetupWizard runtimeConfig={runtimeConfig} onDone={refreshRuntimeAndUser} />
+        <SetupWizard
+          runtimeConfig={runtimeConfig}
+          onDone={refreshRuntimeAndUser}
+          onComplete={refreshRuntimeAndUser}
+        />
       </ToastProvider>
     );
   }
@@ -399,7 +618,10 @@ function App() {
     );
   }
 
-  if (mode === "client_mobile" && platform === "mobile") {
+  // ----------------------------------------------------------
+  // Android sudah terpasang: hanya MobileLayout + MobileMonitoring.
+  // ----------------------------------------------------------
+  if (isAndroidOs) {
     return (
       <ToastProvider>
         <RouteTracker />
@@ -407,6 +629,7 @@ function App() {
           <Route
             element={
               <MobileLayout
+                platformOs={platformOs}
                 currentUser={currentUser}
                 onLogout={handleLogout}
                 loggingOut={loggingOut}
@@ -476,7 +699,7 @@ function App() {
           </div>
         </div>
       )}
-      {currentUser.must_change_password && <div role="status" style={{ position: "fixed", top: 8, left: "50%", transform: "translateX(-50%)", zIndex: 20, padding: "8px 12px", borderRadius: "8px", background: "var(--color-warning, #fff3cd)", color: "var(--color-on-warning, #664d03)", fontSize: "13px" }}>Password default masih aktif. Segera ubah password melalui Pengaturan &gt; Data User.</div>}
+      {currentUser.must_change_password && <div role="status" style={{ position: "fixed", top: 8, left: "50%", transform: "translateX(-50%)", zIndex: 20, padding: "8px 12px", borderRadius: "8px", background: "var(--color-warning-amber)", color: "var(--color-text-primary)", fontSize: "13px" }}>Password default masih aktif. Segera ubah password melalui Pengaturan &gt; Data User.</div>}
       <Routes>
         <Route path="/customer-display" element={<CustomerDisplay />} />
         <Route path="/login" element={<Navigate to="/" replace />} />
@@ -484,6 +707,7 @@ function App() {
           element={
             <RoleGuard currentUser={currentUser}>
               <AppLayout
+                platformOs={platformOs}
                 currentUser={currentUser}
                 onLogout={handleLogout}
                 loggingOut={loggingOut}
@@ -494,7 +718,16 @@ function App() {
             </RoleGuard>
           }
         >
-          <Route path="/" element={<Dashboard />} />
+          <Route
+            path="/"
+            element={
+              <Dashboard
+                runtimeConfig={runtimeConfig}
+                currentUser={currentUser}
+                onDismissSetupChecklist={handleDismissSetupChecklist}
+              />
+            }
+          />
           <Route path="/produk" element={rolePath("/produk", <Produk />)} />
           <Route path="/transaksi" element={rolePath("/transaksi", <Transaksi />)} />
           <Route path="/kas" element={rolePath("/kas", <Kas />)} />
