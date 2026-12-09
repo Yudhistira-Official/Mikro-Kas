@@ -4,10 +4,23 @@ import { invoke } from "../utils/ipc";
 import { useToast } from "../hooks/useToast";
 import { PageShell, InfoNote } from "../components/PageKit";
 import DropZoneImport from "../components/DropZoneImport";
+import { ServerManagedBanner } from "../components/setup/SetupChecklistCard";
+
+// Batas ukuran logo perusahaan (200 KB). Nilai ini sama dengan
+// `crate::lan_client::LOGO_MAX_BYTES` di backend, sehingga unggahan yang
+// diterima UI tidak akan ditolak Server.
+const LOGO_MAX_BYTES = 200 * 1024;
+
+// Batas ukuran gambar QRIS statis (2 MB). Gambar ini hanya dipakai lokal
+// (tidak disinkronkan ke Server), jadi boleh lebih besar dari logo.
+const QRIS_FOTO_MAX_BYTES = 2 * 1024 * 1024;
 
 /**
  * Profile — Data Perusahaan / Informasi Toko.
  * Termasuk upload logo yang ditampilkan di layar login & struk.
+ *
+ * Pada perangkat Client PC (`mode === "client_pc"`) seluruh data toko
+ * dimiliki Server, sehingga halaman ini hanya-baca.
  */
 export default function Profile() {
   const { addToast } = useToast();
@@ -27,6 +40,8 @@ export default function Profile() {
   const [logoPreview, setLogoPreview] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  // True bila perangkat ini Client PC — data toko dikelola Server.
+  const [isClientPc, setIsClientPc] = useState(false);
 
   useEffect(() => {
     invoke("get_toko")
@@ -51,23 +66,80 @@ export default function Profile() {
       .finally(() => setLoading(false));
   }, [addToast]);
 
+  /**
+   * Deteksi mode Client PC sekali saat halaman dibuka.
+   *
+   * Side effects:
+   * - Tidak menulis apa pun; hanya state lokal `isClientPc`.
+   * - Gagal membaca config diperlakukan sebagai bukan Client PC agar
+   *   perilaku lama (standalone/server) tidak berubah.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    invoke("get_runtime_config")
+      .then((config) => {
+        if (!cancelled) setIsClientPc(config?.mode === "client_pc");
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  /**
+   * Pilih gambar QRIS statis (maks 2 MB, lokal saja).
+   *
+   * Parameters:
+   * - `file`: File gambar dari DropZoneImport.
+   *
+   * Returns:
+   * - `void` — hasil dibaca sebagai data URL ke `qrisPreview`.
+   *
+   * Side effects:
+   * - State `qrisPreview`; tidak ada IPC tulis.
+   * - Dibatalkan (dengan toast) pada Client PC.
+   */
   const handleQrisFoto = (file) => {
+    if (isClientPc) return addToast("Gambar QRIS dikelola oleh Server", "error");
     if (!file.type.startsWith("image/")) return addToast("File QRIS harus berupa gambar", "error");
-    if (file.size > 2 * 1024 * 1024) return addToast("Ukuran gambar QRIS maksimal 2MB", "error");
+    if (file.size > QRIS_FOTO_MAX_BYTES) return addToast("Ukuran gambar QRIS maksimal 2MB", "error");
     const reader = new FileReader();
     reader.onload = () => setQrisPreview(String(reader.result));
     reader.readAsDataURL(file);
   };
 
+  /**
+   * Pilih file logo perusahaan (maks 200 KB).
+   *
+   * Parameters:
+   * - `file`: File gambar dari DropZoneImport.
+   *
+   * Returns:
+   * - `void` — hasil dibaca sebagai data URL ke `logoPreview`.
+   *
+   * Side effects:
+   * - State `logoPreview`; tidak ada IPC tulis.
+   * - Dibatalkan (dengan toast) pada Client PC.
+   */
   const handleLogo = (file) => {
+    if (isClientPc) return addToast("Logo toko dikelola oleh Server", "error");
     if (!file.type.startsWith("image/")) return addToast("Logo harus berupa gambar", "error");
-    if (file.size > 2 * 1024 * 1024) return addToast("Ukuran logo maksimal 2MB", "error");
+    if (file.size > LOGO_MAX_BYTES) return addToast("Ukuran logo maksimal 200KB", "error");
     const reader = new FileReader();
     reader.onload = () => setLogoPreview(String(reader.result));
     reader.readAsDataURL(file);
   };
 
+  /**
+   * Hapus logo tersimpan lewat `clear_toko_logo`.
+   *
+   * Returns:
+   * - `Promise<void>`
+   *
+   * Side effects:
+   * - Menghapus file logo + mengosongkan `logo_path` di database.
+   * - Tidak melakukan apa pun pada Client PC.
+   */
   const removeLogo = async () => {
+    if (isClientPc) return;
     try {
       await invoke("clear_toko_logo");
       setForm((f) => ({ ...f, logo_path: "" }));
@@ -79,8 +151,26 @@ export default function Profile() {
     }
   };
 
+  /**
+   * Simpan identitas toko (termasuk logo & gambar QRIS baru).
+   *
+   * Parameters:
+   * - `event`: submit event form.
+   *
+   * Returns:
+   * - `Promise<void>`
+   *
+   * Side effects:
+   * - `save_toko_foto`, `save_toko_logo`, lalu `save_toko` di database.
+   * - Mengosongkan preview dan memicu event `toko-saved`.
+   * - Dibatalkan lebih awal pada Client PC: tidak ada IPC tulis sama sekali.
+   */
   const save = async (event) => {
     event.preventDefault();
+    if (isClientPc) {
+      addToast("Data toko dikelola oleh Server Kasir", "error");
+      return;
+    }
     if (!form.nama_toko.trim()) return addToast("Nama toko wajib diisi", "error");
     setSaving(true);
     try {
@@ -124,10 +214,24 @@ export default function Profile() {
     <PageShell
       eyebrow="PENGATURAN TOKO"
       title="Data Perusahaan"
-      description="Kelola identitas perusahaan dan informasi yang tampil pada struk serta layar login."
+      description={
+        isClientPc
+          ? "Data toko hanya-baca di perangkat ini karena dikelola oleh Server Kasir."
+          : "Kelola identitas perusahaan dan informasi yang tampil pada struk serta layar login."
+      }
       loading={loading}
     >
-      <InfoNote>Logo perusahaan tampil di layar login. Data lain tampil pada struk.</InfoNote>
+      {isClientPc && (
+        <ServerManagedBanner
+          icon="dns"
+          description="Profil toko, logo, dan gambar QRIS dikelola di Server Kasir. Perubahan di Server otomatis dipakai perangkat ini setelah sinkronisasi katalog. Kolom di bawah hanya untuk dilihat."
+        />
+      )}
+
+      <InfoNote>
+        Logo perusahaan tampil di layar login. Data lain tampil pada struk.
+        Batas unggah: logo maks 200KB, gambar QRIS maks 2MB.
+      </InfoNote>
 
       <form onSubmit={save} className="profile-form">
         <div className="profile-grid">
@@ -145,11 +249,15 @@ export default function Profile() {
               <div className="profile-card__body">
                 <div>
                   <label className="input-label">Logo Perusahaan</label>
-                  <p className="profile-hint">PNG / JPG / WEBP — maks 2MB. Ditampilkan di login.</p>
-                  <div className="dropzone-wrap">
+                  <p className="profile-hint">PNG / JPG / WEBP — maks 200KB. Ditampilkan di login.</p>
+                  <div
+                    className="dropzone-wrap"
+                    aria-disabled={isClientPc || undefined}
+                    style={isClientPc ? { pointerEvents: "none", opacity: 0.45 } : undefined}
+                  >
                     <DropZoneImport
                       title="Upload Logo"
-                      subtitle="PNG, JPG, WEBP — maks 2MB"
+                      subtitle="PNG, JPG, WEBP — maks 200KB"
                       icon="image"
                       accept="image/*"
                       onFile={handleLogo}
@@ -169,6 +277,9 @@ export default function Profile() {
                           if (logoPreview) setLogoPreview("");
                           else removeLogo();
                         }}
+                        disabled={isClientPc}
+                        title={isClientPc ? "Dikelola oleh Server (hanya baca)" : undefined}
+                        style={isClientPc ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
                       >
                         Hapus
                       </button>
@@ -183,6 +294,7 @@ export default function Profile() {
                     value={form.nama_toko}
                     onChange={(e) => setForm({ ...form, nama_toko: e.target.value })}
                     required
+                    disabled={isClientPc}
                   />
                 </label>
 
@@ -193,6 +305,7 @@ export default function Profile() {
                     rows={2}
                     value={form.deskripsi}
                     onChange={(e) => setForm({ ...form, deskripsi: e.target.value })}
+                    disabled={isClientPc}
                   />
                 </label>
               </div>
@@ -216,6 +329,7 @@ export default function Profile() {
                     rows={2}
                     value={form.alamat}
                     onChange={(e) => setForm({ ...form, alamat: e.target.value })}
+                    disabled={isClientPc}
                   />
                 </label>
 
@@ -226,6 +340,7 @@ export default function Profile() {
                       className="input-field profile-input"
                       value={form.telepon}
                       onChange={(e) => setForm({ ...form, telepon: e.target.value })}
+                      disabled={isClientPc}
                     />
                   </label>
                   <label className="input-label">
@@ -235,6 +350,7 @@ export default function Profile() {
                       type="email"
                       value={form.email}
                       onChange={(e) => setForm({ ...form, email: e.target.value })}
+                      disabled={isClientPc}
                     />
                   </label>
                 </div>
@@ -246,6 +362,7 @@ export default function Profile() {
                       className="input-field profile-input"
                       value={form.website}
                       onChange={(e) => setForm({ ...form, website: e.target.value })}
+                      disabled={isClientPc}
                     />
                   </label>
                   <label className="input-label">
@@ -254,6 +371,7 @@ export default function Profile() {
                       className="input-field profile-input"
                       value={form.npwp}
                       onChange={(e) => setForm({ ...form, npwp: e.target.value })}
+                      disabled={isClientPc}
                     />
                   </label>
                 </div>
@@ -281,15 +399,22 @@ export default function Profile() {
                     value={form.qris_statis}
                     onChange={(e) => setForm({ ...form, qris_statis: e.target.value })}
                     placeholder="Tempel payload QRIS statis (opsional)"
+                    disabled={isClientPc}
                   />
                 </label>
 
                 <div>
                   <label className="input-label">Gambar QRIS</label>
-                  <div className="dropzone-wrap" style={{ marginTop: 6 }}>
+                  <div
+                    className="dropzone-wrap"
+                    style={isClientPc
+                      ? { marginTop: 6, pointerEvents: "none", opacity: 0.45 }
+                      : { marginTop: 6 }}
+                    aria-disabled={isClientPc || undefined}
+                  >
                     <DropZoneImport
                       title="Upload Gambar QRIS"
-                      subtitle="PNG, JPG, WEBP — maks 2MB"
+                      subtitle="PNG, JPG, WEBP — maks 2MB (khusus QRIS)"
                       icon="qr_code_scanner"
                       accept="image/*"
                       onFile={handleQrisFoto}
@@ -303,6 +428,8 @@ export default function Profile() {
                           type="button"
                           className="dropzone-preview__remove material-symbols-outlined"
                           onClick={() => setQrisPreview("")}
+                          disabled={isClientPc}
+                          style={isClientPc ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
                         >
                           close
                         </button>
@@ -316,10 +443,20 @@ export default function Profile() {
         </div>
 
         <div className="profile-actions">
-          <button type="submit" className="btn-primary profile-save-btn" disabled={saving}>
+          <button
+            type="submit"
+            className="btn-primary profile-save-btn"
+            disabled={saving || isClientPc}
+            style={{ minHeight: 44 }}
+          >
             <span className="material-symbols-outlined">save</span>
             {saving ? "Menyimpan..." : "Simpan Identitas Toko"}
           </button>
+          {isClientPc && (
+            <p style={{ fontSize: 12, color: "var(--color-on-surface-variant)", margin: 0 }}>
+              Tombol simpan dinonaktifkan: data toko dikelola di Server Kasir.
+            </p>
+          )}
         </div>
       </form>
     </PageShell>

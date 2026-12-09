@@ -10,6 +10,7 @@ import SearchSelect from "../components/SearchSelect";
 import {
   PageShell, DataPanel, DataTable, FormModal, InfoNote, StatusBadge, useSearchFilter,
 } from "../components/PageKit";
+import { ServerManagedBanner } from "../components/setup/SetupChecklistCard";
 
 const resetLabels = { none: "Tidak reset", monthly: "Setiap bulan", yearly: "Setiap tahun" };
 
@@ -34,6 +35,8 @@ export default function NomorTransaksi() {
   const [editItem, setEditItem] = useState(null);
   const [form, setForm] = useState({ prefix: "", digit_run: 4, reset_period: "none" });
   const [result, setResult] = useState(null);
+  // True bila perangkat ini Client PC — format nomor dikelola Server.
+  const [isClientPc, setIsClientPc] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -49,13 +52,39 @@ export default function NomorTransaksi() {
 
   useEffect(() => { load(); }, [load]);
 
+  /**
+   * Deteksi mode Client PC sekali saat halaman dibuka.
+   *
+   * Side effects:
+   * - Hanya state lokal `isClientPc`; tidak menulis database.
+   * - Gagal membaca config dianggap bukan Client PC (perilaku lama aman).
+   */
+  useEffect(() => {
+    let cancelled = false;
+    invoke("get_runtime_config")
+      .then((config) => {
+        if (!cancelled) setIsClientPc(config?.mode === "client_pc");
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
   const { query, setQuery, filtered } = useSearchFilter(
     settings,
     (s) => `${s.tipe || ""} ${s.prefix || ""} ${s.reset_period || ""}`
   );
 
-  /** Buka modal edit format nomor. */
+  /**
+   * Buka modal edit format nomor.
+   *
+   * Parameters:
+   * - `item`: baris `nomor_settings` yang akan diubah.
+   *
+   * Side effects:
+   * - State modal/form lokal. Tidak melakukan apa pun pada Client PC.
+   */
   const openEdit = (item) => {
+    if (isClientPc) return;
     setEditItem(item);
     setForm({
       prefix: item.prefix || "",
@@ -64,10 +93,26 @@ export default function NomorTransaksi() {
     });
   };
 
-  /** Simpan format nomor via update_nomor_setting. */
+  /**
+   * Simpan format nomor via update_nomor_setting.
+   *
+   * Parameters:
+   * - `e`: submit event dari FormModal.
+   *
+   * Returns:
+   * - `Promise<void>`
+   *
+   * Side effects:
+   * - Menulis `nomor_settings` (prefix, digit, periode reset).
+   * - Dibatalkan lebih awal pada Client PC: tidak ada IPC tulis.
+   */
   const save = async (e) => {
     e.preventDefault();
     if (!editItem) return;
+    if (isClientPc) {
+      addToast("Format nomor dikelola oleh Server Kasir", "error");
+      return;
+    }
     const digitRun = Number(form.digit_run);
     if (!form.prefix.trim()) return addToast("Prefix wajib diisi", "error");
     if (!digitRun || digitRun < 1 || digitRun > 12) return addToast("Digit nomor harus 1-12", "error");
@@ -93,8 +138,19 @@ export default function NomorTransaksi() {
 
   /**
    * Generate nomor berikutnya (side-effect: increment counter di DB).
+   *
+   * Parameters:
+   * - `tipe`: tipe transaksi (mis. "jual").
+   *
+   * Returns:
+   * - `Promise<void>`
+   *
+   * Side effects:
+   * - `generate_nomor` menaikkan counter di database.
+   * - Dibatalkan lebih awal pada Client PC: tidak ada IPC tulis.
    */
   const generate = async (tipe) => {
+    if (isClientPc) return;
     setGenerating(tipe);
     try {
       const nomor = await invoke("generate_nomor", { tipe });
@@ -155,13 +211,26 @@ export default function NomorTransaksi() {
           <button
             type="button"
             className="btn-secondary"
-            style={{ fontSize: 12, padding: "4px 10px", minHeight: 0 }}
+            style={{
+              fontSize: 12,
+              padding: "4px 10px",
+              minHeight: 0,
+              ...(isClientPc ? { opacity: 0.45, cursor: "not-allowed" } : null),
+            }}
             onClick={() => generate(item.tipe)}
-            disabled={generating === item.tipe}
+            disabled={generating === item.tipe || isClientPc}
+            title={isClientPc ? "Dikelola oleh Server (hanya baca)" : undefined}
           >
             {generating === item.tipe ? "..." : "Generate"}
           </button>
-          <button type="button" className="btn-icon" onClick={() => openEdit(item)} title="Edit">
+          <button
+            type="button"
+            className="btn-icon"
+            onClick={() => openEdit(item)}
+            disabled={isClientPc}
+            title={isClientPc ? "Dikelola oleh Server (hanya baca)" : "Edit"}
+            style={isClientPc ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
+          >
             <span className="material-symbols-outlined">edit</span>
           </button>
         </div>
@@ -187,6 +256,13 @@ export default function NomorTransaksi() {
         Prefix + digit menentukan format (contoh INV0001). Generate mengambil nomor berikutnya dan menaikkan counter.
         Reset bulanan/tahunan mengembalikan counter ke 1 pada periode baru.
       </InfoNote>
+
+      {isClientPc && (
+        <ServerManagedBanner
+          icon="tag"
+          description="Format dan counter nomor transaksi diatur di Server Kasir supaya tidak bentrok antar perangkat. Tabel di bawah hanya untuk dilihat."
+        />
+      )}
 
       {result && (
         <div className="card" style={{ marginBottom: 12, background: "var(--color-primary-fixed)" }}>

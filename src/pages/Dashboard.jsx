@@ -8,6 +8,7 @@ import { invoke } from "../utils/ipc";
 import { PageShell, DataPanel, DataTable, InfoNote, StatusBadge, rupiah } from "../components/PageKit";
 import { formatDateTimeId } from "../utils/dateFormat";
 import DateField from "../components/DateField";
+import SetupChecklistCard from "../components/setup/SetupChecklistCard";
 
 const today = () => new Date().toISOString().slice(0, 10);
 const daysAgo = (d) => {
@@ -71,8 +72,15 @@ const txTime = (t) => {
 
 /**
  * Dashboard: omzet, laba, chart harian, terlaris, transaksi terbaru.
+ *
+ * Parameters:
+ * - `runtimeConfig`: konfigurasi runtime dari `get_runtime_config`
+ *   (dipakai untuk memutuskan apakah checklist setup ditampilkan).
+ * - `currentUser`: user yang sedang login (checklist hanya untuk admin).
+ * - `onDismissSetupChecklist`: callback App.jsx setelah checklist ditutup
+ *   (memperbarui `runtimeConfig.setup_checklist_dismissed`).
  */
-export default function Dashboard() {
+export default function Dashboard({ runtimeConfig, currentUser, onDismissSetupChecklist }) {
   const navigate = useNavigate();
   const [rangeIdx, setRangeIdx] = useState(0);
   const [ringkasan, setRingkasan] = useState(null);
@@ -312,6 +320,25 @@ export default function Dashboard() {
     });
   }, []);
 
+  /**
+   * Checklist setup Phase 2 hanya tampil untuk admin di desktop yang
+   * mengelola datanya sendiri.
+   *
+   * Alasan setiap syarat:
+   * - `runtimeConfig` belum ada → konfigurasi runtime belum termuat.
+   * - `platform_os === "android"` → HP hanya monitoring, tanpa halaman Pengaturan.
+   * - `setup_checklist_dismissed` → pengguna sudah menutup checklist.
+   * - `mode === "client_pc"` → pengaturan toko/pajak/nomor/user milik Server.
+   * - role bukan admin → halaman tujuan tautan akan menolak akses.
+   */
+  const showSetupChecklist = Boolean(
+    runtimeConfig
+    && runtimeConfig.platform_os !== "android"
+    && !runtimeConfig.setup_checklist_dismissed
+    && runtimeConfig.mode !== "client_pc"
+    && currentUser?.role === "admin",
+  );
+
   return (
     <PageShell
       eyebrow="OVERVIEW"
@@ -370,6 +397,8 @@ export default function Dashboard() {
         Data dihitung ulang saat ganti rentang. Margin = laba kotor ÷ penjualan bersih.
         {profitPct > 0 ? ` Margin kotor periode: +${profitPct}%.` : ""}
       </InfoNote>
+
+      {showSetupChecklist && <SetupChecklistCard onDismissed={onDismissSetupChecklist} />}
 
       {loading ? (
         <div className="loading-page">

@@ -24,6 +24,14 @@ const SECTION_ICONS = {
   Pengaturan: "settings",
 };
 
+/**
+ * Rute Pengaturan yang datanya dimiliki Server pada mode `client_pc`.
+ *
+ * `/sistem` sengaja TIDAK ada di sini: printer, scanner, dan tampilan
+ * bersifat per-PC sehingga tetap bisa diubah dari Client PC.
+ */
+const SERVER_OWNED_SETTINGS_PATHS = new Set(["/toko", "/pajak", "/nomor-transaksi", "/users"]);
+
 const menuSections = [
   {
     label: "Utama",
@@ -129,6 +137,10 @@ export default function Sidebar({ collapsed, onToggle, currentUser, onLogout, lo
   const [expandedSections, setExpandedSections] = useState(["Utama"]);
   const [allExpanded, setAllExpanded] = useState(false);
   const [search, setSearch] = useState("");
+  // Mode runtime perangkat (`standalone`/`server`/`client_pc`).
+  // Diisi dari `get_runtime_config` karena Sidebar tidak menerima prop runtime.
+  const [runtimeMode, setRuntimeMode] = useState(null);
+  const isClientPc = runtimeMode === "client_pc";
 
   const filteredSections = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -174,6 +186,22 @@ export default function Sidebar({ collapsed, onToggle, currentUser, onLogout, lo
     invoke("get_toko")
       .then((t) => { if (t?.nama_toko) setNamaTokoDisplay(t.nama_toko); })
       .catch(() => {});
+  }, []);
+
+  /**
+   * Muat mode runtime sekali agar menu Pengaturan bisa menandai
+   * halaman yang hanya-baca pada Client PC.
+   *
+   * Side effects:
+   * - Hanya state lokal `runtimeMode`; tidak menulis database.
+   * - Gagal membaca config → `runtimeMode` tetap null (tanpa badge).
+   */
+  useEffect(() => {
+    let cancelled = false;
+    invoke("get_runtime_config")
+      .then((config) => { if (!cancelled) setRuntimeMode(config?.mode || null); })
+      .catch(() => {});
+    return () => { cancelled = true; };
   }, []);
 
   const toggleSection = (label) => {
@@ -251,7 +279,25 @@ export default function Sidebar({ collapsed, onToggle, currentUser, onLogout, lo
                       <span className="material-symbols-outlined">{item.icon}</span>
                       {!collapsed && (
                         <span className="sidebar-item-text">
-                          <span className="sidebar-item-label">{item.label}</span>
+                          <span
+                            className="sidebar-item-label"
+                            style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
+                          >
+                            <span>{item.label}</span>
+                            {isClientPc && SERVER_OWNED_SETTINGS_PATHS.has(item.path) && (
+                              <span
+                                className="badge"
+                                title="Dikelola oleh Server (hanya baca)"
+                                style={{
+                                  background: "var(--color-surface-container)",
+                                  color: "var(--color-on-surface-variant)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                Server
+                              </span>
+                            )}
+                          </span>
                           {search.trim() && (
                             <span className="sidebar-item-snippet">
                               {pageSnippet(item.path, item.desc)}

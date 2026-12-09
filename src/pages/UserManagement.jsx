@@ -16,6 +16,7 @@ import SearchSelect from "../components/SearchSelect";
 import {
   PageShell, DataPanel, DataTable, FormModal, InfoNote, StatusBadge, useSearchFilter,
 } from "../components/PageKit";
+import { ServerManagedBanner } from "../components/setup/SetupChecklistCard";
 
 /**
  * Filters and normalizes security question entries from form state
@@ -69,6 +70,8 @@ export default function UserManagement() {
   const [editMode, setEditMode] = useState(false);
   const [editUserId, setEditUserId] = useState(null);
   const [securityQuestions, setSecurityQuestions] = useState([]);
+  // True bila perangkat ini Client PC — akun pengguna dikelola Server.
+  const [isClientPc, setIsClientPc] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -87,6 +90,23 @@ export default function UserManagement() {
     invoke("get_current_user").then(setCurrentUser).catch(() => {});
   }, [load]);
 
+  /**
+   * Deteksi mode Client PC sekali saat halaman dibuka.
+   *
+   * Side effects:
+   * - Hanya state lokal `isClientPc`; tidak menulis database.
+   * - Gagal membaca config dianggap bukan Client PC (perilaku lama aman).
+   */
+  useEffect(() => {
+    let cancelled = false;
+    invoke("get_runtime_config")
+      .then((config) => {
+        if (!cancelled) setIsClientPc(config?.mode === "client_pc");
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
   const { query, setQuery, filtered } = useSearchFilter(
     users,
     (u) => `${u.username || ""} ${u.nama_lengkap || ""} ${u.role || ""}`
@@ -95,7 +115,14 @@ export default function UserManagement() {
   const aktif = users.filter((u) => u.is_active).length;
   const nonaktif = users.length - aktif;
 
+  /**
+   * Buka modal tambah user baru.
+   *
+   * Side effects:
+   * - State modal/form lokal. Tidak melakukan apa pun pada Client PC.
+   */
   const openNew = () => {
+    if (isClientPc) return;
     setForm({ username: "", password: "", namaLengkap: "", role: "kasir" });
     setErrors({});
     setEditMode(false);
@@ -103,7 +130,18 @@ export default function UserManagement() {
     setShowModal(true);
   };
 
+  /**
+   * Buka modal edit user dan muat pertanyaan keamanannya.
+   *
+   * Parameters:
+   * - `user`: baris user yang akan diubah.
+   *
+   * Side effects:
+   * - `get_security_questions_admin` (baca saja) + state modal lokal.
+   * - Tidak melakukan apa pun pada Client PC.
+   */
   const openEdit = (user) => {
+    if (isClientPc) return;
     setForm({
       username: user.username,
       password: "",
@@ -142,9 +180,25 @@ export default function UserManagement() {
     return e;
   };
 
-  /** Buat user baru atau update user via create_user/update_user. */
+  /**
+   * Buat user baru atau update user via create_user/update_user.
+   *
+   * Parameters:
+   * - `evt`: submit event dari FormModal.
+   *
+   * Returns:
+   * - `Promise<void>`
+   *
+   * Side effects:
+   * - `update_user`/`create_user` + `set_security_questions` menulis `users`.
+   * - Dibatalkan lebih awal pada Client PC: tidak ada IPC tulis.
+   */
   const save = async (evt) => {
     evt.preventDefault();
+    if (isClientPc) {
+      addToast("Akun pengguna dikelola oleh Server Kasir", "error");
+      return;
+    }
     const e = validate();
     if (Object.keys(e).length) {
       setErrors(e);
@@ -194,8 +248,21 @@ export default function UserManagement() {
     }
   };
 
-  /** Nonaktifkan user via deactivate_user. */
+  /**
+   * Nonaktifkan user via deactivate_user.
+   *
+   * Parameters:
+   * - `user`: baris user yang dinonaktifkan.
+   *
+   * Returns:
+   * - `Promise<void>`
+   *
+   * Side effects:
+   * - `deactivate_user` menulis `users.is_active = 0`.
+   * - Dibatalkan lebih awal pada Client PC: tidak ada IPC tulis.
+   */
   const deactivate = async (user) => {
+    if (isClientPc) return;
     if (!confirm(`Nonaktifkan user "${user.username}"? User tidak bisa login setelah ini.`)) return;
     setDeactivatingId(user.id);
     try {
@@ -281,8 +348,10 @@ export default function UserManagement() {
               type="button"
               className="btn-icon"
               onClick={() => openEdit(u)}
-              title="Edit user"
+              disabled={isClientPc}
+              title={isClientPc ? "Dikelola oleh Server (hanya baca)" : "Edit user"}
               aria-label={`Edit ${u.username}`}
+              style={isClientPc ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
             >
               <span className="material-symbols-outlined" style={{ color: "#2563EB" }}>edit</span>
             </button>
@@ -292,9 +361,10 @@ export default function UserManagement() {
               type="button"
               className="btn-icon"
               onClick={() => deactivate(u)}
-              disabled={deactivatingId === u.id}
-              title="Nonaktifkan user"
+              disabled={deactivatingId === u.id || isClientPc}
+              title={isClientPc ? "Dikelola oleh Server (hanya baca)" : "Nonaktifkan user"}
               aria-label={`Nonaktifkan ${u.username}`}
+              style={isClientPc ? { opacity: 0.45, cursor: "not-allowed" } : undefined}
             >
               {deactivatingId === u.id
                 ? <span className="spinner" style={{ width: 16, height: 16 }} />
@@ -313,7 +383,14 @@ export default function UserManagement() {
       description="Kelola pengguna dan hak akses. Kasir = POS saja; Supervisor = semua kecuali user; Admin = penuh."
       actions={
         currentUser?.role === "admin" && (
-          <button type="button" className="btn-primary" onClick={openNew}>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={openNew}
+            disabled={isClientPc}
+            title={isClientPc ? "Dikelola oleh Server (hanya baca)" : undefined}
+            style={{ minHeight: 44 }}
+          >
             <span className="material-symbols-outlined">person_add</span> Tambah User
           </button>
         )
@@ -327,6 +404,13 @@ export default function UserManagement() {
       <InfoNote>
         Username min 3 karakter, password min 6. User nonaktif tidak bisa login. Hanya admin yang mengelola user.
       </InfoNote>
+
+      {isClientPc && (
+        <ServerManagedBanner
+          icon="manage_accounts"
+          description="Akun pengguna dan hak akses dikelola di Server Kasir agar satu login berlaku untuk semua perangkat. Daftar di bawah hanya untuk dilihat."
+        />
+      )}
 
       <DataPanel
         searchValue={query}
