@@ -152,6 +152,126 @@ jobs:
           prerelease: false
           args: --target ${{ matrix.target }}
 
+  build-android-apk:
+    needs: build-and-release
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Tentukan tag rilis
+        id: release_tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          case "$TAG" in
+            v*) echo "tag=$TAG" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Tag '$TAG' harus berawalan v (mis. v4.0.1)."; exit 1 ;;
+          esac
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release_tag.outputs.tag }}
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libudev-dev \
+            libusb-1.0-0-dev \
+            pkg-config
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages and NDK
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+      - name: Install Rust stable (Android target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build release APK (arm64-v8a)
+        shell: bash
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          CC_aarch64_linux_android: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android27-clang
+          CXX_aarch64_linux_android: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android27-clang++
+        run: |
+          npx tauri android init --ci --skip-targets-install
+          # Pulihkan konfigurasi Android yang tracked di repo (minify + shrinkResources,
+          # aturan cleartext jaringan, kelas Kotlin kustom) yang ditimpa android init.
+          git checkout -- src-tauri/gen/android
+          npx tauri android build --apk --target aarch64
+
+      - name: Rename APK artifact
+        shell: bash
+        run: cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk mikrokas-android-arm64-v8a.apk
+
+      # Penandatanganan CI: app/build.gradle.kts hanya menandatangani APK bila
+      # keystore.properties maintainer ada (tidak ada di CI), sehingga APK rilis
+      # datang tanpa tanda tangan — dan Android menolak memasang APK tanpa
+      # tanda tangan. Langkah ini menandatanganinya dengan keystore debug sekali
+      # pakai yang dibuat di job ini. Tanda tangan CI ini berbeda dari keystore
+      # uji lokal maintainer, jadi pengguna yang sebelumnya memasang APK build
+      # lokal harus mencopotnya dulu sebelum memasang APK rilis ini.
+      - name: Sign APK if unsigned
+        shell: bash
+        run: |
+          if ! "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify mikrokas-android-arm64-v8a.apk 2>/dev/null; then
+            keytool -genkeypair -v -keystore ci-release.keystore -storepass mikrokas-ci -keypass mikrokas-ci \
+              -alias ci -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MikroKas CI, O=MikroKas, C=ID"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks ci-release.keystore --ks-pass pass:mikrokas-ci \
+              --key-pass pass:mikrokas-ci --ks-key-alias ci mikrokas-android-arm64-v8a.apk
+          fi
+
+      - name: Guard APK size (< 20 MB)
+        shell: bash
+        run: |
+          SIZE=$(stat -c%s mikrokas-android-arm64-v8a.apk)
+          if [ "$SIZE" -ge 20971520 ]; then echo "::error::APK terlalu besar: $SIZE bytes (batas 20 MB)"; exit 1; fi
+
+      - name: Upload APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-and-release.outputs.tag }}
+          files: mikrokas-android-arm64-v8a.apk
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   verify-latest-json:
     needs: build-and-release
     # always(): verifikasi tetap jalan saat satu leg matrix dibatalkan
