@@ -10,11 +10,12 @@ MikroKas adalah aplikasi kasir dan pembukuan UMKM berbasis Tauri v2, React, Vite
 
 ## Download
 
-**Latest Release: v4.0.0**
+**Latest Release: v4.1.0**
 
 - [Windows Installer (.msi)](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
 - [Linux AppImage](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
 - [macOS Universal (.dmg)](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
+- **Android Client (APK arm64-v8a)**: tersedia di halaman rilis yang sama sebagai `app-universal-release.apk` (build bertanda tangan, klien monitoring).
 
 **Auto-update**: Aplikasi akan otomatis memeriksa dan mengunduh update terbaru dari GitHub Releases.
 
@@ -35,13 +36,13 @@ MikroKas adalah aplikasi kasir dan pembukuan UMKM berbasis Tauri v2, React, Vite
 
 2. **Atau extract manual** (tanpa FUSE):
    ```bash
-   chmod +x mikrokas_4.0.0_amd64.AppImage
-   ./mikrokas_4.0.0_amd64.AppImage --appimage-extract-and-run
+   chmod +x mikrokas_4.1.0_amd64.AppImage
+   ./mikrokas_4.1.0_amd64.AppImage --appimage-extract-and-run
    ```
 
 3. **Atau gunakan DEB/RPM** (native package):
-   - DEB: `sudo dpkg -i mikrokas_4.0.0_amd64.deb`
-   - RPM: `sudo rpm -i mikrokas-4.0.0-1.x86_64.rpm`
+   - DEB: `sudo dpkg -i mikrokas_4.1.0_amd64.deb`
+   - RPM: `sudo rpm -i mikrokas-4.1.0-1.x86_64.rpm`
 
 ### Windows EXE diblokir SmartScreen
 
@@ -73,7 +74,8 @@ xattr -cr /Applications/mikrokas.app
 - Backend: Tauri v2 + Rust
 - Database: SQLite lokal pada `app_data_dir`
 - Desktop: Tauri desktop layout dengan sidebar
-- Android: Tauri Android layout dengan empat tab bawah (Ringkasan, Riwayat, Stok, Server) untuk monitoring hanya-baca
+- Server LAN: axum (Rust) dengan WebSocket pada PC Server Kasir, melayani Client PC dan klien Android
+- Android: Tauri Android layout (klien Android) dengan empat tab bawah (Ringkasan, Riwayat, Stok, Server) untuk monitoring hanya-baca
 - PDF: jsPDF + native viewer/share handoff
 - Barcode/QR: ZXing, jsQR, QRIS TLV/CRC parser
 - Printer: ESC/POS thermal printer melalui device USB/COM yang tersedia
@@ -158,6 +160,17 @@ xattr -cr /Applications/mikrokas.app
 - Backup/restore database melalui native file picker.
 - Maintenance database SQLite.
 - Log sistem dengan viewer, refresh, copy, dan export.
+
+## Server Kasir & Klien Android
+
+Satu PC dapat menjadi **Server Kasir**, sementara PC lain atau HP Android menjadi klien yang membaca data toko.
+
+1. **Nyalakan Server** di PC: buka **Pengaturan → Jaringan & Perangkat**, lalu tekan **Aktifkan Mode Server & Buat QR**.
+2. **Hubungkan HP**: buka aplikasi Android, pindai Kode QR, atau isi alamat server secara manual.
+3. **Akses dari luar jaringan**: pada kartu **Akses Luar Jaringan**, pilih **Cloudflare Quick Tunnel** (gratis, sekali klik) atau isi URL/domain sendiri, lalu buat ulang Kode QR agar memuat alamat HTTPS.
+4. **Jika HP tidak bisa tersambung**: tekan **Perbaiki Otomatis** pada kartu Bantuan. Windows akan meminta izin administrator untuk menambahkan aturan firewall.
+
+Kode QR memuat alamat lokal dan alamat online sekaligus, sehingga HP tetap tersambung saat berpindah antara Wi-Fi toko dan data seluler tanpa pairing ulang.
 
 ## UX dan Navigasi
 

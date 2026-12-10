@@ -135,13 +135,18 @@ jobs:
             ## MikroKas ${{ steps.release_tag.outputs.tag }} — Desktop
 
             ### Fitur Baru
-            - Isi manual per rilis.
+            - Akses dari luar jaringan lewat Cloudflare Tunnel (Quick/Named/URL kustom).
+            - Kode QR memuat alamat LAN + HTTPS, dengan perpindahan alamat otomatis.
+            - Perbaikan Windows Firewall sekali klik dengan izin administrator.
+            - Halaman Jaringan & Perangkat ditata ulang dan lebih mudah dipahami.
 
             ### Perbaikan
-            - Isi manual per rilis.
+            - HP tidak lagi tertahan "terlalu lama" saat tersambung dari jaringan berbeda.
+            - Angka Rata-rata dan Margin Android sama dengan Dashboard PC.
 
             ### Catatan
             - Auto update tersedia untuk Windows, Linux, dan macOS.
+            - Klien Android (APK arm64-v8a) tersedia di halaman rilis yang sama.
             - Lihat `docs/RELEASING.md` untuk prosedur rilis.
           releaseDraft: false
           prerelease: false
