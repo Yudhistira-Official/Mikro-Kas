@@ -267,4 +267,36 @@ When working on this codebase:
 
 ---
 
-**Last Updated**: 2026-07-25
+## Android Release Signing (WAJIB — jangan diubah tanpa alasan kuat)
+
+Android hanya melakukan **update di tempat** bila APK baru ditandatangani dengan
+keystore yang **sama persis** dengan APK yang sudah terpasang. Keystore yang
+berbeda membuat instalasi gagal (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`) dan
+memaksa pengguna meng-uninstall aplikasi (data hilang).
+
+Karena itu:
+
+- **Satu keystore rilis untuk selamanya.** Keystore resmi (`mikrokas-test`,
+  SHA-256 `AF:DB:09:F3:E2:31:B5:93:23:47:64:6A:B9:5B:DB:1F:4C:C7:9B:5D:59:9E:E9:28:D7:22:44:9D:C9:4C:5E:AC`)
+  disimpan sebagai GitHub Secrets: `ANDROID_KEYSTORE_BASE64`,
+  `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`, `ANDROID_KEY_ALIAS`.
+- **CI wajib memakai keystore tersebut.** Job `build-android-apk` menulis
+  `src-tauri/gen/android/keystore.properties` dari secret sebelum build, lalu
+  memverifikasi fingerprint APK lewat `apksigner`. Build GAGAL bila tanda
+  tangan kosong atau berbeda dari fingerprint resmi.
+- **Dilarang** membuat keystore baru, "keystore sekali pakai", atau menandatangani
+  APK dengan kunci berbeda di CI. Jangan pernah menghapus atau mengganti secret
+  tersebut. Bila keystore hilang, semua pengguna harus uninstall sekali dan
+  angka versi baru harus dinaikkan (`applicationId` tidak boleh berubah).
+- **`applicationId` juga harus tetap** `com.yudhis.mikrokas`; menggantinya
+  dianggap aplikasi berbeda dan memutus rantai update.
+- `versionCode` wajib **naik** setiap rilis (`tauri.android.versionCode` pada
+  `tauri.conf.json` / `tauri.properties`), karena Android menolak update ke
+  `versionCode` yang sama atau lebih kecil.
+- Uji cepat sebelum rilis: bandingkan
+  `apksigner verify --print-certs` dari APK lama dan APK baru; keduanya harus
+  menunjukkan fingerprint SHA-256 yang sama.
+
+---
+
+**Last Updated**: 2026-12-10
