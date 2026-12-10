@@ -718,15 +718,19 @@ pub(crate) fn monitoring_summary_payload(
     )?;
     let pengeluaran = pembelian + kas_pengeluaran;
     let laba_bersih = laba_kotor - pengeluaran;
+    // Rata-rata dan margin memakai basis PENJUALAN BERSIH agar identik dengan
+    // Dashboard desktop: Dashboard.jsx:203-208 memakai `netSales` untuk
+    // `avgOrderValue` dan `profitMargin`, bukan penjualan kotor.
     let rata_rata_transaksi = if jumlah_transaksi > 0 {
-        penjualan_kotor / jumlah_transaksi
+        // Math.round ala Dashboard.jsx:208 (pembulatan ke rupiah terdekat).
+        (penjualan_bersih as f64 / jumlah_transaksi as f64).round() as i64
     } else {
         0
     };
-    let margin_persen = if penjualan_kotor == 0 {
+    let margin_persen = if penjualan_bersih == 0 {
         0.0
     } else {
-        ((laba_kotor as f64 / penjualan_kotor as f64) * 1000.0).round() / 10.0
+        ((laba_kotor as f64 / penjualan_bersih as f64) * 1000.0).round() / 10.0
     };
 
     Ok(json!({

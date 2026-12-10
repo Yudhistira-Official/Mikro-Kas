@@ -1134,9 +1134,11 @@ fn monitoring_summary_payload_computes_dashboard_metrics_for_date() {
     assert_eq!(payload["laba_kotor"].as_i64(), Some(119_000));
     assert_eq!(payload["pengeluaran"].as_i64(), Some(39_000));
     assert_eq!(payload["laba_bersih"].as_i64(), Some(80_000));
-    assert_eq!(payload["rata_rata_transaksi"].as_i64(), Some(75_000));
+    // Basis Dashboard.jsx:203-208 = penjualan BERSIH (140rb), bukan kotor:
+    // rata-rata = 140rb / 2 transaksi = 70rb; margin = 119rb / 140rb * 100 = 85.0.
+    assert_eq!(payload["rata_rata_transaksi"].as_i64(), Some(70_000));
     let margin = payload["margin_persen"].as_f64().expect("margin numerik");
-    assert!((margin - 79.3).abs() < 0.001, "margin 1 desimal, dapat {margin}");
+    assert!((margin - 85.0).abs() < 0.001, "margin 1 desimal, dapat {margin}");
 
     // Tanggal kosong: rata-rata dan margin harus 0, bukan bagi-nol.
     let kosong =

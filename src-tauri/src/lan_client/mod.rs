@@ -1794,10 +1794,10 @@ pub struct MonitoringSummary {
     /// Pengeluaran dashboard: total pembelian + kas pengeluaran tanggal itu.
     #[serde(default)]
     pub pengeluaran: i64,
-    /// Rata-rata transaksi: `penjualan_kotor / jumlah_transaksi` (0 bila kosong).
+    /// Rata-rata transaksi ala Dashboard: `penjualan_bersih / jumlah_transaksi` (0 bila kosong).
     #[serde(default)]
     pub rata_rata_transaksi: i64,
-    /// Margin persen: `laba_kotor / penjualan_kotor * 100`, 1 desimal (0.0 bila kotor 0).
+    /// Margin persen ala Dashboard: `laba_kotor / penjualan_bersih * 100`, 1 desimal (0.0 bila bersih 0).
     #[serde(default)]
     pub margin_persen: f64,
 }
