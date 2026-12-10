@@ -222,43 +222,41 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Siapkan keystore rilis Android
-        # Keystore TETAP (sama dengan build lokal maintainer) wajib dipakai di
-        # setiap rilis: Android hanya mau melakukan update di tempat bila
-        # signature APK baru identik dengan yang terpasang. Keystore sekali
-        # pakai = pengguna harus uninstall setiap rilis. Jangan pernah
-        # mengganti keystore atau membuat keystore baru di CI.
-        shell: bash
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-        run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "::error::Secret ANDROID_KEYSTORE_BASE64 kosong. APK tidak boleh ditandatangani dengan kunci berbeda — set seluruh secret signing Android."
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/android-signing"
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/android-signing/mikrokas-release.keystore"
-          cat > src-tauri/gen/android/keystore.properties <<EOF
-          storeFile=$RUNNER_TEMP/android-signing/mikrokas-release.keystore
-          storePassword=$STORE_PASSWORD
-          keyAlias=$KEY_ALIAS
-          keyPassword=$KEY_PASSWORD
-          EOF
-
+      # Keystore TETAP (sama dengan build lokal maintainer) wajib dipakai di
+      # setiap rilis: Android hanya mau melakukan update di tempat bila
+      # signature APK baru identik dengan yang terpasang. Keystore sekali
+      # pakai = pengguna harus uninstall setiap rilis. Jangan pernah
+      # mengganti keystore atau membuat keystore baru di CI.
+      # keystore.properties ditulis SETELAH `tauri android init` + checkout ulang
+      # konfigurasi tracked, agar tidak tertimpa regenerasi proyek Gradle.
       - name: Build release APK (arm64-v8a)
         shell: bash
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
           CC_aarch64_linux_android: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android27-clang
           CXX_aarch64_linux_android: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android27-clang++
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
+          set -euo pipefail
           npx tauri android init --ci --skip-targets-install
           # Pulihkan konfigurasi Android yang tracked di repo (minify + shrinkResources,
           # aturan cleartext jaringan, kelas Kotlin kustom) yang ditimpa android init.
           git checkout -- src-tauri/gen/android
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Secret ANDROID_KEYSTORE_BASE64 kosong. APK tidak boleh ditandatangani dengan kunci berbeda — set seluruh secret signing Android."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/android-signing"
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/android-signing/mikrokas-release.keystore"
+          {
+            echo "storeFile=$RUNNER_TEMP/android-signing/mikrokas-release.keystore"
+            echo "storePassword=$STORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > src-tauri/gen/android/keystore.properties
           npx tauri android build --apk --target aarch64
 
       - name: Rename APK artifact
