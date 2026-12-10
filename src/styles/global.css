@@ -5698,7 +5698,7 @@ select optgroup {
     font-size: 11px;
     line-height: 15px;
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .monitoring-alert-grid { gap: 8px; }

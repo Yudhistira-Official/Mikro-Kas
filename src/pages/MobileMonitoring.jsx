@@ -245,20 +245,24 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
 
   const totalPenjualan = summary?.total_penjualan || 0;
   const jumlahTransaksi = summary?.jumlah_transaksi || 0;
-  const rataRata = jumlahTransaksi > 0 ? Math.round(totalPenjualan / jumlahTransaksi) : 0;
   const metodeBayar = summary?.metode_bayar || [];
 
   // --- Sembilan metrik Dashboard PC (Task S3) ---
   // Server lama belum mengirim field baru, jadi `||` jatuh ke hitungan lokal
   // supaya tab Ringkasan tetap utuh saat terhubung ke Server versi sebelumnya.
+  // Fallback rata-rata dan margin memakai basis PENJUALAN BERSIH (`penjualanBersih`
+  // yang sama dengan kartu metrik di bawah), paritas Dashboard.jsx:207-208.
   const penjualanKotor = summary?.penjualan_kotor || totalPenjualan;
   const returHariIni = summary?.retur || 0;
   const penjualanBersih = summary?.penjualan_bersih || Math.max(0, penjualanKotor - returHariIni);
+  const rataRata = jumlahTransaksi > 0 ? Math.round(penjualanBersih / jumlahTransaksi) : 0;
   const labaKotor = summary?.laba_kotor || 0;
   const labaBersih = summary?.laba_bersih || 0;
   const pengeluaran = summary?.pengeluaran || 0;
-  const marginPersen = Number(summary?.margin_persen || 0);
-  const rataRataTransaksi = summary?.rata_rata_transaksi || rataRata;
+  const marginPersen = summary?.margin_persen != null
+    ? Number(summary.margin_persen)
+    : (penjualanBersih > 0 ? (labaKotor / penjualanBersih) * 100 : 0);
+  const rataRataTransaksi = summary?.rata_rata_transaksi != null ? summary.rata_rata_transaksi : rataRata;
 
   // Label dan urutan mengikuti kartu statistik Dashboard PC agar artinya sama.
   // Penjualan Kotor sudah tampil di hero, jadi grid berisi delapan metrik sisanya.
@@ -452,12 +456,18 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
           aria-busy="true"
           aria-label="Memuat data monitoring"
         >
+          {/* Skeleton mengikuti layout Ringkasan baru: hero + grid 8 metrik (2 kolom) + dua daftar. */}
           <div className="monitoring-skeleton__card monitoring-skeleton__card--hero" />
           <div className="monitoring-skeleton__grid">
             <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
             <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
+            <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
+            <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
+            <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
+            <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
+            <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
+            <div className="monitoring-skeleton__card monitoring-skeleton__card--stat" />
           </div>
-          <div className="monitoring-skeleton__card monitoring-skeleton__card--row" />
           <div className="monitoring-skeleton__card monitoring-skeleton__card--row" />
           <div className="monitoring-skeleton__card monitoring-skeleton__card--row" />
         </div>
