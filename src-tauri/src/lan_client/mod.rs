@@ -1760,6 +1760,13 @@ pub struct MonitoringMetode {
     pub total: i64,
 }
 
+/// Ringkasan monitoring satu tanggal seperti Dashboard desktop.
+///
+/// Field lama (`total_penjualan`, `jumlah_transaksi`, `metode_bayar`,
+/// `low_stock_count`, `out_of_stock_count`) dipertahankan persis untuk
+/// kompatibilitas mundur. Field baru bersifat aditif dengan
+/// `#[serde(default)]` sehingga respons server lama tetap ter-parse
+/// (field baru menjadi 0).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitoringSummary {
     pub tanggal: String,
@@ -1769,6 +1776,58 @@ pub struct MonitoringSummary {
     pub metode_bayar: Vec<MonitoringMetode>,
     pub low_stock_count: i64,
     pub out_of_stock_count: i64,
+    /// Penjualan kotor: SUM(total) transaksi `penjualan` tanggal itu.
+    #[serde(default)]
+    pub penjualan_kotor: i64,
+    /// Penjualan bersih: `penjualan_kotor` dikurangi `retur`.
+    #[serde(default)]
+    pub penjualan_bersih: i64,
+    /// Laba kotor: kotor dikurangi modal (harga_beli saat ini x qty terjual).
+    #[serde(default)]
+    pub laba_kotor: i64,
+    /// Laba bersih: `laba_kotor` dikurangi `pengeluaran` (semantik Dashboard).
+    #[serde(default)]
+    pub laba_bersih: i64,
+    /// Total refund retur pada tanggal itu.
+    #[serde(default)]
+    pub retur: i64,
+    /// Pengeluaran dashboard: total pembelian + kas pengeluaran tanggal itu.
+    #[serde(default)]
+    pub pengeluaran: i64,
+    /// Rata-rata transaksi: `penjualan_kotor / jumlah_transaksi` (0 bila kosong).
+    #[serde(default)]
+    pub rata_rata_transaksi: i64,
+    /// Margin persen: `laba_kotor / penjualan_kotor * 100`, 1 desimal (0.0 bila kotor 0).
+    #[serde(default)]
+    pub margin_persen: f64,
+}
+
+/// Satu produk terlaris untuk tab Ringkasan monitoring.
+///
+/// Returns dari endpoint `GET /api/monitoring/top-products` (cermin
+/// `get_produk_terlaris` desktop): `qty` dan `total` adalah agregat
+/// transaksi penjualan pada tanggal yang diminta.
+///
+/// Side effects:
+/// - Tipe data polos; tidak menyentuh jaringan atau DB.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitoringTopProduct {
+    /// Id produk di database server.
+    pub produk_id: i64,
+    /// Nama produk.
+    pub nama: String,
+    /// Total qty terjual pada tanggal itu.
+    pub qty: i64,
+    /// Total revenue (SUM subtotal) pada tanggal itu.
+    pub total: i64,
+}
+
+/// Pembungkus respons `{"items": [...]}` dari endpoint top-products.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MonitoringTopProductsPage {
+    /// Daftar produk terlaris, terurut qty tertinggi lebih dulu.
+    #[serde(default)]
+    items: Vec<MonitoringTopProduct>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1816,6 +1875,44 @@ pub async fn fetch_monitoring_summary(
     let value = get_json(base_url, Some(token), &path).await?;
     serde_json::from_value(value)
         .map_err(|e| ClientError::network(format!("Respons ringkasan tidak valid: {e}")))
+}
+
+/// Ambil produk terlaris dari endpoint monitoring server.
+///
+/// Parameters:
+/// - `base_url`: alamat dasar server LAN.
+/// - `token`: bearer token sesi (role admin/supervisor di server).
+/// - `tanggal`: tanggal `YYYY-MM-DD`; `None`/kosong berarti hari ini di server.
+/// - `limit`: jumlah item maksimum; `None` berarti default server (5).
+///
+/// Returns:
+/// - `Ok(Vec<MonitoringTopProduct>)` terurut qty DESC.
+/// - `Err(ClientError)` bila jaringan/HTTP/respons tidak valid.
+///
+/// Side effects:
+/// - Satu request GET; tidak mengubah state lokal mana pun.
+pub async fn fetch_top_products(
+    base_url: &str,
+    token: &str,
+    tanggal: Option<&str>,
+    limit: Option<u32>,
+) -> Result<Vec<MonitoringTopProduct>, ClientError> {
+    let mut query = Vec::new();
+    if let Some(tanggal) = tanggal.map(str::trim).filter(|value| !value.is_empty()) {
+        query.push(format!("tanggal={tanggal}"));
+    }
+    if let Some(limit) = limit {
+        query.push(format!("limit={limit}"));
+    }
+    let path = if query.is_empty() {
+        "/api/monitoring/top-products".to_string()
+    } else {
+        format!("/api/monitoring/top-products?{}", query.join("&"))
+    };
+    let value = get_json(base_url, Some(token), &path).await?;
+    let page: MonitoringTopProductsPage = serde_json::from_value(value)
+        .map_err(|e| ClientError::network(format!("Respons produk terlaris tidak valid: {e}")))?;
+    Ok(page.items)
 }
 
 pub async fn fetch_monitoring_transactions(

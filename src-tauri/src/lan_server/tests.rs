@@ -1040,3 +1040,135 @@ fn save_remote_access_config_db_preserves_and_clears_token_without_leaking_it() 
     assert!(!json.contains(token), "token mentah tidak boleh bocor ke JSON");
     assert!(json.contains("\"has_tunnel_token\":true"));
 }
+
+/// Seed data monitoring pada tanggal tetap `2026-01-15`.
+///
+/// Returns:
+/// - Tuple `(produk_a, produk_b, produk_c)` berisi id produk yang di-seed.
+///
+/// Side effects:
+/// - Menulis baris `produk`, `transaksi`, `transaksi_item`, `retur`, dan `kas`
+///   pada DB uji. Satu transaksi penjualan di tanggal lain ikut di-seed sebagai
+///   kontrol negatif: data itu tidak boleh masuk hitungan tanggal `2026-01-15`.
+fn seed_monitoring_data(conn: &Connection) -> (i64, i64, i64) {
+    let seed_produk = |nama: &str, harga_beli: i64, harga_jual: i64| -> i64 {
+        conn.execute(
+            "INSERT INTO produk (nama, satuan, harga_beli, harga_jual, stok, stok_minimum, is_active)
+             VALUES (?1, 'pcs', ?2, ?3, 100, 0, 1)",
+            params![nama, harga_beli, harga_jual],
+        )
+        .expect("seed produk monitoring");
+        conn.last_insert_rowid()
+    };
+    let produk_a = seed_produk("Produk A", 4_000, 20_000);
+    let produk_b = seed_produk("Produk B", 2_000, 15_000);
+    let produk_c = seed_produk("Produk C", 1_000, 20_000);
+
+    let seed_transaksi = |tipe: &str, total: i64, metode: &str, tanggal: &str| -> i64 {
+        conn.execute(
+            "INSERT INTO transaksi (tipe, total, metode_bayar, tanggal) VALUES (?1, ?2, ?3, ?4)",
+            params![tipe, total, metode, tanggal],
+        )
+        .expect("seed transaksi monitoring");
+        conn.last_insert_rowid()
+    };
+    let seed_item = |transaksi_id: i64, produk_id: i64, qty: i64, subtotal: i64| {
+        conn.execute(
+            "INSERT INTO transaksi_item (transaksi_id, produk_id, qty, harga_satuan, subtotal)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                transaksi_id,
+                produk_id,
+                qty,
+                if qty == 0 { 0 } else { subtotal / qty },
+                subtotal
+            ],
+        )
+        .expect("seed transaksi_item monitoring");
+    };
+
+    // 2026-01-15: kotor 150.000 dari 2 transaksi; modal 31.000 (A 4x4rb + B 7x2rb + C 1x1rb).
+    let t1 = seed_transaksi("penjualan", 100_000, "tunai", "2026-01-15 10:00:00");
+    seed_item(t1, produk_a, 4, 70_000);
+    seed_item(t1, produk_b, 2, 30_000);
+    let t2 = seed_transaksi("penjualan", 50_000, "qris", "2026-01-15 12:00:00");
+    seed_item(t2, produk_b, 5, 30_000);
+    seed_item(t2, produk_c, 1, 20_000);
+    // Kontrol negatif: tanggal lain tidak boleh terhitung.
+    let t_lain = seed_transaksi("penjualan", 999_999, "tunai", "2026-01-16 10:00:00");
+    seed_item(t_lain, produk_a, 99, 999_999);
+
+    conn.execute(
+        "INSERT INTO retur (transaksi_id, total_refund, created_at)
+         VALUES (?1, 10000, '2026-01-15 11:00:00')",
+        params![t1],
+    )
+    .expect("seed retur monitoring");
+    // Pengeluaran semantik Dashboard: pembelian 30.000 + kas pengeluaran 9.000.
+    seed_transaksi("pembelian", 30_000, "tunai", "2026-01-15 09:00:00");
+    conn.execute(
+        "INSERT INTO kas (tipe, kategori, jumlah, tanggal)
+         VALUES ('pengeluaran', 'Operasional', 9000, '2026-01-15 09:30:00')",
+        [],
+    )
+    .expect("seed kas pengeluaran monitoring");
+
+    (produk_a, produk_b, produk_c)
+}
+
+#[test]
+fn monitoring_summary_payload_computes_dashboard_metrics_for_date() {
+    let conn = test_db("monsummary");
+    seed_monitoring_data(&conn);
+
+    let payload =
+        super::routes::monitoring_summary_payload(&conn, "2026-01-15").expect("payload summary");
+    // Field lama tetap untuk kompatibilitas mundur.
+    assert_eq!(payload["total_penjualan"].as_i64(), Some(150_000));
+    assert_eq!(payload["jumlah_transaksi"].as_i64(), Some(2));
+    // Field baru: bersih = 150rb - retur 10rb; laba kotor = 150rb - modal 31rb;
+    // pengeluaran = pembelian 30rb + kas 9rb; laba bersih = 119rb - 39rb.
+    assert_eq!(payload["penjualan_kotor"].as_i64(), Some(150_000));
+    assert_eq!(payload["retur"].as_i64(), Some(10_000));
+    assert_eq!(payload["penjualan_bersih"].as_i64(), Some(140_000));
+    assert_eq!(payload["laba_kotor"].as_i64(), Some(119_000));
+    assert_eq!(payload["pengeluaran"].as_i64(), Some(39_000));
+    assert_eq!(payload["laba_bersih"].as_i64(), Some(80_000));
+    assert_eq!(payload["rata_rata_transaksi"].as_i64(), Some(75_000));
+    let margin = payload["margin_persen"].as_f64().expect("margin numerik");
+    assert!((margin - 79.3).abs() < 0.001, "margin 1 desimal, dapat {margin}");
+
+    // Tanggal kosong: rata-rata dan margin harus 0, bukan bagi-nol.
+    let kosong =
+        super::routes::monitoring_summary_payload(&conn, "2026-01-20").expect("payload kosong");
+    assert_eq!(kosong["rata_rata_transaksi"].as_i64(), Some(0));
+    assert_eq!(kosong["margin_persen"].as_f64(), Some(0.0));
+    assert_eq!(kosong["laba_bersih"].as_i64(), Some(0));
+}
+
+#[test]
+fn monitoring_top_products_payload_orders_by_qty_and_respects_limit() {
+    let conn = test_db("montop");
+    let (produk_a, produk_b, produk_c) = seed_monitoring_data(&conn);
+
+    let payload = super::routes::monitoring_top_products_payload(&conn, "2026-01-15", 5)
+        .expect("payload top products");
+    let items = payload["items"].as_array().expect("items larik");
+    assert_eq!(items.len(), 3);
+    // Urutan qty DESC: B (7) > A (4) > C (1); kontrol tanggal lain (qty 99) terfilter.
+    assert_eq!(items[0]["produk_id"].as_i64(), Some(produk_b));
+    assert_eq!(items[0]["nama"].as_str(), Some("Produk B"));
+    assert_eq!(items[0]["qty"].as_i64(), Some(7));
+    assert_eq!(items[0]["total"].as_i64(), Some(60_000));
+    assert_eq!(items[1]["produk_id"].as_i64(), Some(produk_a));
+    assert_eq!(items[1]["qty"].as_i64(), Some(4));
+    assert_eq!(items[2]["produk_id"].as_i64(), Some(produk_c));
+    assert_eq!(items[2]["qty"].as_i64(), Some(1));
+
+    let terbatas = super::routes::monitoring_top_products_payload(&conn, "2026-01-15", 2)
+        .expect("payload top products limit");
+    let items2 = terbatas["items"].as_array().expect("items larik limit");
+    assert_eq!(items2.len(), 2);
+    assert_eq!(items2[0]["produk_id"].as_i64(), Some(produk_b));
+    assert_eq!(items2[1]["produk_id"].as_i64(), Some(produk_a));
+}

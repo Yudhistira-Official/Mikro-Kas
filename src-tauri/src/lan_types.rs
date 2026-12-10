@@ -79,6 +79,29 @@ pub struct TunnelStatusView {
     pub last_error: Option<String>,
 }
 
+/// Hasil percobaan perbaikan aturan Windows Firewall untuk port LAN Server.
+///
+/// Dipakai command `apply_firewall_rule` agar desktop Windows bisa membuat
+/// aturan inbound port servernya dengan satu klik (prompt UAC muncul dari
+/// proses yang ditinggikan). Di luar Windows desktop, `supported` selalu
+/// `false` dan `message` berisi panduan manual berbahasa Indonesia.
+///
+/// Side effects:
+/// - Tipe ini data polos saja; tidak menyentuh OS, DB, atau jaringan.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct FirewallFixResult {
+    /// true only on Windows desktop where we can act.
+    pub supported: bool,
+    /// "windows" | "linux" | "macos" | "android"
+    pub platform: String,
+    /// true when the inbound rule for this port already exists.
+    pub rule_exists: bool,
+    /// true when the elevated fix was actually executed and succeeded.
+    pub applied: bool,
+    /// Plain Indonesian message for the user (no technical jargon).
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{InboundAttemptEntry, InboundAttemptSummary, NetworkInterface, TunnelStatusView};
