@@ -1718,7 +1718,7 @@ export default function LanNetwork() {
                     </div>
                   )}
 
-                  {firewallFix?.message && (
+                  {firewallFix?.message && firewallFix.supported !== false && (
                     <p
                       className={`lan-firewall-status lan-firewall-status--${
                         firewallFix.rule_exists || firewallFix.applied ? "success" : "warning"
@@ -1728,9 +1728,7 @@ export default function LanNetwork() {
                       <span className="material-symbols-outlined" aria-hidden="true">
                         {firewallFix.rule_exists || firewallFix.applied ? "check_circle" : "info"}
                       </span>
-                      {firewallFix.rule_exists
-                        ? "Jaringan sudah siap — aturan firewall aktif."
-                        : firewallFix.message}
+                      {firewallFix.message}
                     </p>
                   )}
 
