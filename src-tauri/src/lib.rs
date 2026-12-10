@@ -391,6 +391,7 @@ pub fn run() {
             commands::lan_server_cmd::start_remote_tunnel,
             commands::lan_server_cmd::stop_remote_tunnel,
             commands::lan_server_cmd::save_remote_access_config,
+            commands::lan_server_cmd::apply_firewall_rule,
             // Setup awal (first-run wizard)
             commands::setup_cmd::complete_initial_setup,
             commands::setup_cmd::mark_onboarding_tutorial_completed,
@@ -409,6 +410,7 @@ pub fn run() {
             commands::lan_client_cmd::get_offline_queue_status,
             commands::lan_client_cmd::trigger_offline_sync,
             commands::lan_client_cmd::fetch_monitoring_summary,
+            commands::lan_client_cmd::fetch_monitoring_top_products,
             commands::lan_client_cmd::fetch_monitoring_transactions,
             commands::lan_client_cmd::fetch_monitoring_transaction_detail,
             commands::lan_client_cmd::fetch_monitoring_low_stock,

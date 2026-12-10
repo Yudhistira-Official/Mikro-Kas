@@ -80,6 +80,7 @@ pub fn build_router(state: LanServerState) -> Router {
         .route("/api/catalog/sync", get(catalog_sync))
         .route("/api/transactions", post(create_transaction))
         .route("/api/monitoring/summary", get(monitoring_summary))
+        .route("/api/monitoring/top-products", get(monitoring_top_products))
         .route("/api/monitoring/transactions", get(monitoring_transactions))
         .route(
             "/api/monitoring/transactions/:id",
@@ -579,6 +580,16 @@ fn tanggal_or_today(value: Option<String>) -> String {
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string())
 }
 
+/// Handler `GET /api/monitoring/summary` (admin/supervisor saja).
+///
+/// Parameters:
+/// - Query `tanggal` (default hari ini di server).
+///
+/// Returns:
+/// - JSON ringkasan lengkap dari `monitoring_summary_payload`.
+///
+/// Side effects:
+/// - Hanya autentikasi sesi + SELECT; tidak mengubah DB.
 async fn monitoring_summary(
     State(state): State<LanServerState>,
     headers: HeaderMap,
@@ -587,65 +598,240 @@ async fn monitoring_summary(
     let session = authenticate_headers(&state, &headers).await?;
     require_role(&session, &["admin", "supervisor"])?;
     let tanggal = tanggal_or_today(query.tanggal);
-
     let payload = with_db(&state.app, move |conn| {
-        let (total_penjualan, jumlah_transaksi): (i64, i64) = conn
-            .query_row(
-                "SELECT COALESCE(SUM(total),0), COUNT(*) FROM transaksi
-                 WHERE tipe = 'penjualan' AND date(tanggal) = ?1",
-                params![tanggal],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT metode_bayar, COUNT(*), COALESCE(SUM(total),0) FROM transaksi
-                 WHERE tipe = 'penjualan' AND date(tanggal) = ?1
-                 GROUP BY metode_bayar ORDER BY metode_bayar",
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![tanggal], |row| {
-                Ok(json!({
-                    "metode": row.get::<_, String>(0)?,
-                    "jumlah": row.get::<_, i64>(1)?,
-                    "total": row.get::<_, i64>(2)?,
-                }))
-            })
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        let mut metode = Vec::new();
-        for row in rows {
-            metode.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
-        }
-
-        let low_stock_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM produk
-                 WHERE is_active = 1 AND stok > 0 AND stok <= COALESCE(stok_minimum,0)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        let out_of_stock_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM produk WHERE is_active = 1 AND stok <= 0",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-
-        Ok(json!({
-            "tanggal": tanggal,
-            "total_penjualan": total_penjualan,
-            "jumlah_transaksi": jumlah_transaksi,
-            "metode_bayar": metode,
-            "low_stock_count": low_stock_count,
-            "out_of_stock_count": out_of_stock_count,
-        }))
+        monitoring_summary_payload(conn, &tanggal)
     })
     .await?;
     Ok(Json(payload))
+}
+
+/// Query agregat satu nilai i64 untuk tanggal tertentu (helper internal).
+fn sum_i64_for_date(conn: &Connection, sql: &str, tanggal: &str) -> Result<i64, ApiError> {
+    conn.query_row(sql, params![tanggal], |row| row.get(0))
+        .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Bangun payload ringkasan monitoring murni dari koneksi (tanpa Axum/State).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite server.
+/// - `tanggal`: tanggal `YYYY-MM-DD`.
+///
+/// Returns:
+/// - `Ok(Value)` payload berisi field lama (`total_penjualan`,
+///   `jumlah_transaksi`, `metode_bayar`, `low_stock_count`,
+///   `out_of_stock_count`) plus `penjualan_kotor`, `penjualan_bersih`,
+///   `laba_kotor`, `laba_bersih`, `retur`, `pengeluaran`,
+///   `rata_rata_transaksi`, `margin_persen`.
+///
+/// Side effects:
+/// - Hanya SELECT terparameterisasi; tidak mengubah DB.
+///
+/// Catatan semantik (cermin `commands/dashboard_cmd.rs` satu tanggal):
+/// - `retur` = SUM(total_refund) (`get_total_retur`); modal memakai
+///   `harga_beli` produk saat ini (`get_keuntungan_penjualan`).
+/// - `pengeluaran` = `total_pengeluaran_kas` (`get_ringkasan`): pembelian
+///   + kas pengeluaran, persis variabel "Pengeluaran" Dashboard desktop.
+pub(crate) fn monitoring_summary_payload(
+    conn: &Connection,
+    tanggal: &str,
+) -> Result<Value, ApiError> {
+    let (total_penjualan, jumlah_transaksi): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(total),0), COUNT(*) FROM transaksi
+             WHERE tipe = 'penjualan' AND date(tanggal) = ?1",
+            params![tanggal],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT metode_bayar, COUNT(*), COALESCE(SUM(total),0) FROM transaksi
+             WHERE tipe = 'penjualan' AND date(tanggal) = ?1
+             GROUP BY metode_bayar ORDER BY metode_bayar",
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![tanggal], |row| {
+            Ok(json!({
+                "metode": row.get::<_, String>(0)?,
+                "jumlah": row.get::<_, i64>(1)?,
+                "total": row.get::<_, i64>(2)?,
+            }))
+        })
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut metode = Vec::new();
+    for row in rows {
+        metode.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+    }
+    drop(stmt);
+
+    let low_stock_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM produk
+             WHERE is_active = 1 AND stok > 0 AND stok <= COALESCE(stok_minimum,0)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let out_of_stock_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM produk WHERE is_active = 1 AND stok <= 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+
+    // Metrik turunan ala Dashboard desktop (satu tanggal memakai date(...) = ?1
+    // setara rentang [tanggal 00:00:00, tanggal 23:59:59] pada command desktop).
+    let penjualan_kotor = total_penjualan;
+    let retur = sum_i64_for_date(
+        conn,
+        "SELECT COALESCE(SUM(total_refund),0) FROM retur WHERE date(created_at) = ?1",
+        tanggal,
+    )?;
+    let penjualan_bersih = penjualan_kotor - retur;
+    let total_modal = sum_i64_for_date(
+        conn,
+        "SELECT COALESCE(SUM(p.harga_beli * ti.qty),0)
+         FROM transaksi_item ti
+         JOIN transaksi t ON t.id = ti.transaksi_id
+         JOIN produk p ON p.id = ti.produk_id
+         WHERE t.tipe = 'penjualan' AND date(t.tanggal) = ?1",
+        tanggal,
+    )?;
+    let laba_kotor = penjualan_kotor - total_modal;
+    // "Pengeluaran" Dashboard = total_pengeluaran_kas (get_ringkasan):
+    // pembelian/kulakan + pengeluaran kas manual.
+    let pembelian = sum_i64_for_date(
+        conn,
+        "SELECT COALESCE(SUM(total),0) FROM transaksi
+         WHERE tipe = 'pembelian' AND date(tanggal) = ?1",
+        tanggal,
+    )?;
+    let kas_pengeluaran = sum_i64_for_date(
+        conn,
+        "SELECT COALESCE(SUM(jumlah),0) FROM kas
+         WHERE tipe = 'pengeluaran' AND date(tanggal) = ?1",
+        tanggal,
+    )?;
+    let pengeluaran = pembelian + kas_pengeluaran;
+    let laba_bersih = laba_kotor - pengeluaran;
+    // Rata-rata dan margin memakai basis PENJUALAN BERSIH agar identik dengan
+    // Dashboard desktop: Dashboard.jsx:203-208 memakai `netSales` untuk
+    // `avgOrderValue` dan `profitMargin`, bukan penjualan kotor.
+    let rata_rata_transaksi = if jumlah_transaksi > 0 {
+        // Math.round ala Dashboard.jsx:208 (pembulatan ke rupiah terdekat).
+        (penjualan_bersih as f64 / jumlah_transaksi as f64).round() as i64
+    } else {
+        0
+    };
+    let margin_persen = if penjualan_bersih == 0 {
+        0.0
+    } else {
+        ((laba_kotor as f64 / penjualan_bersih as f64) * 1000.0).round() / 10.0
+    };
+
+    Ok(json!({
+        "tanggal": tanggal,
+        "total_penjualan": total_penjualan,
+        "jumlah_transaksi": jumlah_transaksi,
+        "metode_bayar": metode,
+        "low_stock_count": low_stock_count,
+        "out_of_stock_count": out_of_stock_count,
+        "penjualan_kotor": penjualan_kotor,
+        "penjualan_bersih": penjualan_bersih,
+        "laba_kotor": laba_kotor,
+        "laba_bersih": laba_bersih,
+        "retur": retur,
+        "pengeluaran": pengeluaran,
+        "rata_rata_transaksi": rata_rata_transaksi,
+        "margin_persen": margin_persen,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct TopProductsQuery {
+    #[serde(default)]
+    tanggal: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// Handler `GET /api/monitoring/top-products` (admin/supervisor saja).
+///
+/// Parameters:
+/// - Query `tanggal` (default hari ini di server) dan `limit` (default 5).
+///
+/// Returns:
+/// - JSON `{"items":[{"produk_id","nama","qty","total"}]}` terurut qty DESC.
+///
+/// Side effects:
+/// - Hanya autentikasi sesi + SELECT; tidak mengubah DB.
+async fn monitoring_top_products(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<TopProductsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let session = authenticate_headers(&state, &headers).await?;
+    require_role(&session, &["admin", "supervisor"])?;
+    let tanggal = tanggal_or_today(query.tanggal);
+    let limit = query.limit.unwrap_or(5).clamp(1, 500);
+    let payload = with_db(&state.app, move |conn| {
+        monitoring_top_products_payload(conn, &tanggal, limit)
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+/// Bangun payload produk terlaris murni dari koneksi (tanpa Axum/State).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite server.
+/// - `tanggal`: tanggal `YYYY-MM-DD`.
+/// - `limit`: jumlah maksimum item (pemanggil sudah me-clamp ke rentang aman).
+///
+/// Returns:
+/// - `Ok(Value)` berbentuk `{"items":[...]}` cermin `get_produk_terlaris`
+///   desktop untuk satu tanggal, terurut total qty DESC.
+///
+/// Side effects:
+/// - Hanya SELECT terparameterisasi; tidak mengubah DB.
+pub(crate) fn monitoring_top_products_payload(
+    conn: &Connection,
+    tanggal: &str,
+    limit: i64,
+) -> Result<Value, ApiError> {
+    // LIMIT diinterpolasi hanya setelah clamp numerik oleh handler/test pemanggil
+    // (pola yang sama dengan monitoring_transactions/low_stock di file ini).
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT p.id, p.nama, SUM(ti.qty) AS total_qty, SUM(ti.subtotal) AS total_revenue
+             FROM transaksi_item ti
+             JOIN produk p ON p.id = ti.produk_id
+             JOIN transaksi t ON t.id = ti.transaksi_id
+             WHERE t.tipe = 'penjualan' AND date(t.tanggal) = ?1
+             GROUP BY p.id
+             ORDER BY total_qty DESC, p.nama ASC
+             LIMIT {limit}"
+        ))
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![tanggal], |row| {
+            Ok(json!({
+                "produk_id": row.get::<_, i64>(0)?,
+                "nama": row.get::<_, String>(1)?,
+                "qty": row.get::<_, i64>(2)?,
+                "total": row.get::<_, i64>(3)?,
+            }))
+        })
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+    }
+    Ok(json!({ "items": items }))
 }
 
 #[derive(Debug, Deserialize)]

@@ -6,7 +6,8 @@ use crate::lan_client::sync::{self, OfflineQueueStatus, SyncBatchResult};
 use crate::lan_client::{
     self, normalize_endpoint_url, CachedSessionVerdict, CatalogSyncSummary, ClientError,
     ClientErrorCode, ClientTransactionInput, ClientTransactionResult, LanLoginResponse, LowStockItem,
-    MonitoringSummary, MonitoringTransactionDetail, MonitoringTransactionsPage,
+    MonitoringSummary, MonitoringTopProduct, MonitoringTransactionDetail,
+    MonitoringTransactionsPage,
     PairingVerifyResult, RuntimeSnapshot, ServerHealthResponse, ServerPairingResponse,
     ServerSessionUser, MAX_ENDPOINT_CANDIDATES,
 };
@@ -626,6 +627,39 @@ pub async fn fetch_monitoring_summary(
         let token = token.clone();
         let tanggal = tanggal.clone();
         async move { lan_client::fetch_monitoring_summary(&base_url, &token, tanggal.as_deref()).await }
+    })
+    .await
+    .map_err(|error| error.message)
+}
+
+/// Ambil produk terlaris untuk tab Ringkasan monitoring.
+///
+/// Parameters:
+/// - `tanggal`: tanggal `YYYY-MM-DD`; `None` berarti hari ini di server.
+/// - `limit`: jumlah item maksimum; `None` berarti default server (5).
+///
+/// Returns:
+/// - `Ok(Vec<MonitoringTopProduct>)` terurut qty DESC.
+/// - `Err(String)` pesan kesalahan ramah dari client LAN.
+///
+/// Side effects:
+/// - HTTP GET ke server LAN (dengan failover endpoint seperti monitoring lain);
+///   dapat memperbarui endpoint aktif bila failover berhasil.
+#[tauri::command]
+pub async fn fetch_monitoring_top_products(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    tanggal: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<MonitoringTopProduct>, String> {
+    let runtime = snapshot(&state)?;
+    let token = runtime.token()?.to_string();
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        let tanggal = tanggal.clone();
+        async move {
+            lan_client::fetch_top_products(&base_url, &token, tanggal.as_deref(), limit).await
+        }
     })
     .await
     .map_err(|error| error.message)

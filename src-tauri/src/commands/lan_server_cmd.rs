@@ -6,7 +6,9 @@ use crate::commands::user_cmd::{
 use crate::db::{self, DbState};
 // DTO LAN dipakai bersama desktop & Android; jangan pernah merujuk `crate::lan_server` di sini
 // agar `lan_server_cmd.rs` tetap bisa dikompilasi untuk target Android.
-use crate::lan_types::{InboundAttemptSummary, NetworkInterface, TunnelStatusView};
+use crate::lan_types::{
+    FirewallFixResult, InboundAttemptSummary, NetworkInterface, TunnelStatusView,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 // Validasi IP hanya dipakai jalur desktop; import digerbangi agar build Android bebas warning.
@@ -31,6 +33,178 @@ pub(crate) fn mode_error(mode: &str) -> String {
         "Mode tidak valid di platform ini: {mode}. Mode yang diizinkan: {}",
         MODE_VALID.join(", ")
     )
+}
+
+/// Nama platform target kompilasi untuk kontrak `FirewallFixResult`.
+///
+/// Returns:
+/// - `"windows"` | `"linux"` | `"macos"` | `"android"` (target lain dipetakan "linux").
+///
+/// Side effects:
+/// - Tidak ada; murni pembacaan konstanta target compile-time.
+pub(crate) fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "windows",
+        "android" => "android",
+        "macos" => "macos",
+        _ => "linux",
+    }
+}
+
+/// Hasil standar untuk platform yang tidak mendukung perbaikan otomatis.
+///
+/// Parameters:
+/// - `_port`: port yang diminta (tidak dipakai; hanya menjaga keseragaman call site).
+///
+/// Returns:
+/// - `FirewallFixResult` dengan `supported = false` dan pesan manual Bahasa Indonesia.
+///
+/// Side effects:
+/// - Tidak ada; tidak menjalankan proses atau menyentuh state.
+#[cfg(not(target_os = "windows"))]
+fn unsupported_firewall_result(_port: u16) -> FirewallFixResult {
+    FirewallFixResult {
+        supported: false,
+        platform: platform_name().to_string(),
+        rule_exists: false,
+        applied: false,
+        message: "Perbaikan otomatis hanya tersedia di Windows. Di Linux/macOS, izinkan port lewat firewall sistem Anda.".to_string(),
+    }
+}
+
+/// Periksa apakah aturan firewall MikroKas untuk `port` sudah ada (Windows saja).
+///
+/// Parameters:
+/// - `port`: port TCP LAN Server yang diperiksa.
+///
+/// Returns:
+/// - `Ok(true)` bila `netsh ... show rule` sukses dan output menyebut aturan.
+/// - `Ok(false)` bila perintah sukses tetapi aturan tidak ada.
+/// - `Err(String)` bila `netsh` gagal dijalankan atau keluar non-nol (mis. netsh
+///   rusak/terblokir). Pemanggil memperlakukan ini sebagai "status tidak pasti"
+///   agar tidak memicu penambahan aturan duplikat yang tidak perlu.
+///
+/// Side effects:
+/// - Menjalankan `netsh.exe` tanpa elevasi (hanya baca); tidak mengubah apa pun.
+#[cfg(target_os = "windows")]
+fn firewall_rule_exists(port: u16) -> Result<bool, String> {
+    let rule_name = format!("name=MikroKas LAN Server (TCP {port})");
+    let output = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", &rule_name])
+        .output()
+        .map_err(|e| format!("Gagal memeriksa aturan firewall: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Pemeriksaan aturan firewall gagal (kode {:?})",
+            output.status.code()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(!stdout.trim().is_empty() && !stdout.contains("No rules match"))
+}
+
+/// Jalur blocking perbaikan firewall Windows (dipanggil dari `spawn_blocking`).
+///
+/// Parameters:
+/// - `port`: port TCP LAN Server milik perangkat ini (sudah divalidasi bukan 0).
+///
+/// Returns:
+/// - `Ok(FirewallFixResult)` dengan status akhir aturan dan pesan pengguna.
+/// - `Err(String)` bila proses elevasi tidak bisa dijalankan.
+///
+/// Side effects:
+/// - Menjalankan `netsh show rule` (baca), lalu bila aturan belum ada menjalankan
+///   PowerShell `Start-Process ... -Verb RunAs` sehingga prompt UAC muncul;
+///   pengguna yang membatalkan UAC menghasilkan exit non-nol.
+#[cfg(target_os = "windows")]
+fn apply_firewall_rule_blocking(port: u16) -> Result<FirewallFixResult, String> {
+    let platform = platform_name().to_string();
+    let exists = match firewall_rule_exists(port) {
+        Ok(exists) => exists,
+        // Status tidak pasti: jangan langsung jalankan jalur elevasi (bisa
+        // menghasilkan aturan duplikat); minta pengguna mencoba lagi.
+        Err(_) => {
+            return Ok(FirewallFixResult {
+                supported: true,
+                platform,
+                rule_exists: false,
+                applied: false,
+                message: "Status aturan firewall belum bisa diperiksa. Silakan coba lagi sebentar lagi.".to_string(),
+            })
+        }
+    };
+    if exists {
+        return Ok(FirewallFixResult {
+            supported: true,
+            platform,
+            rule_exists: true,
+            applied: false,
+            message: format!(
+                "Aturan firewall untuk port {port} sudah aktif. Perangkat lain di jaringan bisa terhubung."
+            ),
+        });
+    }
+    // Elevasi lewat PowerShell: Start-Process -Verb RunAs memicu prompt UAC.
+    let ps_script = format!(
+        "$p = Start-Process -FilePath 'netsh.exe' -ArgumentList 'advfirewall firewall add rule name=\"MikroKas LAN Server (TCP {port})\" dir=in action=allow protocol=TCP localport={port} profile=private,public' -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+    );
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .status()
+        .map_err(|e| format!("Gagal menjalankan perbaikan firewall: {e}"))?;
+    // Status baca pasca-aksi tidak menentukan pesan: kegagalan baca cukup berarti
+    // `rule_exists = false` dan `applied` mengikuti exit proses elevasi.
+    let rule_exists_after = firewall_rule_exists(port).unwrap_or(false);
+    if status.success() {
+        Ok(FirewallFixResult {
+            supported: true,
+            platform,
+            rule_exists: rule_exists_after,
+            applied: true,
+            message: "Aturan firewall berhasil ditambahkan. Sekarang perangkat lain di jaringan bisa terhubung.".to_string(),
+        })
+    } else {
+        // Umumnya pengguna membatalkan prompt UAC (semua exit non-nol ditafsirkan sama).
+        Ok(FirewallFixResult {
+            supported: true,
+            platform,
+            rule_exists: rule_exists_after,
+            applied: false,
+            message: "Izin administrator dibatalkan. Aturan firewall belum ditambahkan.".to_string(),
+        })
+    }
+}
+
+/// Tambahkan aturan inbound firewall untuk port LAN Server dengan satu klik.
+///
+/// Parameters:
+/// - `port`: port TCP LAN Server milik perangkat ini.
+///
+/// Returns:
+/// - `Ok(FirewallFixResult)` berisi `supported`/`rule_exists`/`applied` dan
+///   pesan Bahasa Indonesia siap tampil ke pengguna awam.
+/// - `Err(String)` bila `port == 0` atau proses elevasi gagal dijalankan.
+///
+/// Side effects:
+/// - Windows: pekerjaan blocking (netsh + prompt UAC) dijalankan di
+///   `tokio::task::spawn_blocking` agar thread utama Tauri tidak macet selama
+///   prompt UAC terbuka.
+/// - Non-Windows/Android: tidak menjalankan proses apa pun.
+#[tauri::command]
+pub async fn apply_firewall_rule(port: u16) -> Result<FirewallFixResult, String> {
+    if port == 0 {
+        return Err("Port tidak valid".to_string());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(unsupported_firewall_result(port))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(move || apply_firewall_rule_blocking(port))
+            .await
+            .map_err(|e| format!("Perbaikan firewall gagal dijalankan: {e}"))?
+    }
 }
 
 /// Batas port TCP yang boleh dipakai LAN Server (port istimewa < 1024 ditolak).
@@ -1142,8 +1316,8 @@ pub fn revoke_paired_device(
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::{
-        apply_mode_db, is_client_mode, read_runtime_config, regenerate_server_instance_id_db,
-        reject_client_write, validate_selected_server_ip,
+        apply_firewall_rule, apply_mode_db, is_client_mode, platform_name, read_runtime_config,
+        regenerate_server_instance_id_db, reject_client_write, validate_selected_server_ip,
     };
     use crate::lan_types::NetworkInterface;
     use rusqlite::{params, Connection};
@@ -1400,5 +1574,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(persisted, new_id, "nilai baru harus tersimpan");
+    }
+
+    /// `platform_name()` harus menyebut OS target kompilasi saat ini persis
+    /// seperti kontrak DTO (`windows`/`linux`/`macos`/`android`).
+    #[test]
+    fn platform_name_matches_current_target() {
+        let expected = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "android") {
+            "android"
+        } else if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
+        assert_eq!(platform_name(), expected);
+        assert!(["windows", "linux", "macos", "android"].contains(&platform_name()));
+    }
+
+    /// Di luar Windows perbaikan otomatis tidak didukung: hasil harus jujur
+    /// (`supported=false`, belum diterapkan) dengan pesan Bahasa Indonesia ramah.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn apply_firewall_rule_unsupported_outside_windows() {
+        // Aman di test: jalur non-Windows tidak menjalankan proses/IO apa pun,
+        // sehingga tidak butuh runtime Tokio aktif.
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime uji")
+            .block_on(apply_firewall_rule(39281))
+            .expect("hasil firewall non-Windows");
+        assert!(!result.supported);
+        assert!(!result.applied);
+        assert!(!result.rule_exists);
+        assert_eq!(result.platform, platform_name());
+        assert!(
+            result.message.contains("hanya tersedia di Windows"),
+            "pesan ramah untuk pengguna awam: {}",
+            result.message
+        );
     }
 }
