@@ -16,18 +16,18 @@ import { getRuntimeModesForPlatform } from "../constants/runtimeModes";
  * - `iface`: objek `NetworkInterface` dari Rust (`name`, `ip`, `is_virtual`, `is_primary`).
  *
  * Returns:
- * - String label, contoh `Wi-Fi — 192.168.1.12 (Direkomendasikan)` atau
- *   `vEthernet — 172.24.0.1 (Adapter Virtual)`.
+ * - String label, contoh `Wi-Fi — 192.168.1.12 (Disarankan)` atau
+ *   `vEthernet — 172.24.0.1 (Jaringan virtual)`.
  */
 function formatInterfaceLabel(iface) {
   const base = `${iface.name} — ${iface.ip}`;
   if (iface.is_virtual) {
     return iface.is_primary
-      ? `${base} (Adapter Virtual — cadangan utama)`
-      : `${base} (Adapter Virtual)`;
+      ? `${base} (Jaringan virtual — cadangan)`
+      : `${base} (Jaringan virtual)`;
   }
   if (iface.is_primary) {
-    return `${base} (Direkomendasikan)`;
+    return `${base} (Disarankan)`;
   }
   return base;
 }
@@ -61,29 +61,30 @@ const DEFAULT_TUNNEL = {
 };
 
 // Pilihan mode akses luar jaringan. Urutan ini dipakai sebagai radio group.
+// Deskripsi ditulis untuk pengguna awam: tanpa istilah reverse proxy/port forwarding.
 const REMOTE_ACCESS_MODES = [
   {
     value: "off",
     label: "Hanya LAN",
-    description: "Lokal WiFi saja, tanpa akses dari luar jaringan.",
+    description: "HP kasir hanya bisa terhubung dari WiFi toko yang sama.",
     icon: "lan",
   },
   {
     value: "quick",
-    label: "Cloudflare Quick Tunnel",
-    description: "Gratis, 1-klik, tanpa akun, HTTPS otomatis (*.trycloudflare.com).",
+    label: "Quick Tunnel (gratis)",
+    description: "Tanpa akun. Alamatnya berganti setiap kali dinyalakan ulang.",
     icon: "bolt",
   },
   {
     value: "named",
-    label: "Cloudflare Named Tunnel",
-    description: "Domain tetap memakai token Cloudflare Tunnel.",
+    label: "Named Tunnel (domain tetap)",
+    description: "Alamat tetap memakai domain milik Anda dan token Cloudflare.",
     icon: "public",
   },
   {
     value: "custom",
-    label: "URL / Domain Kustom",
-    description: "Reverse proxy atau port forwarding yang sudah dikonfigurasi.",
+    label: "Alamat Sendiri",
+    description: "Pakai alamat online yang sudah Anda siapkan sendiri.",
     icon: "route",
   },
 ];
@@ -100,7 +101,7 @@ const REMOTE_ACCESS_MODES = [
 function getRemoteStatusView(tunnelStatus) {
   if (tunnelStatus === "running") return { label: "Aktif", tone: "success" };
   if (tunnelStatus === "starting") return { label: "Menghubungkan", tone: "warning" };
-  if (tunnelStatus === "error") return { label: "Error", tone: "danger" };
+  if (tunnelStatus === "error") return { label: "Gangguan", tone: "danger" };
   return { label: "Nonaktif", tone: "neutral" };
 }
 
@@ -246,6 +247,53 @@ function useModalA11y(open, onClose, locked) {
   return dialogRef;
 }
 
+/**
+ * ServerOffCard — kartu ajakan menyalakan Server Kasir saat server belum aktif.
+ *
+ * Dipakai pada mode Standalone (perangkat belum menjadi server) dan pada mode
+ * Server yang servernya sedang berhenti. Semua teks memakai bahasa sehari-hari.
+ *
+ * Parameters:
+ * - `port`: port TCP yang akan dibuka (angka).
+ * - `busy`: true saat proses aktivasi berjalan; tombol dinonaktifkan.
+ * - `onActivate`: dipanggil saat user menekan tombol aktivasi.
+ *
+ * Returns:
+ * - Elemen `<section>` bergaya `.lan-card` (selalu selebar grid).
+ */
+function ServerOffCard({ port, busy, onActivate }) {
+  return (
+    <section className="lan-card lan-card--full" aria-labelledby="lan-server-off-title">
+      <div className="lan-card__header">
+        <h2 id="lan-server-off-title" className="lan-card__title">
+          Nyalakan Server Kasir
+        </h2>
+        <span className="lan-badge lan-badge--warning">Belum menyala</span>
+      </div>
+      <div className="lan-card__body">
+        <p className="lan-card__hint">
+          Supaya HP atau komputer lain bisa terhubung, nyalakan Server Kasir di komputer ini.
+        </p>
+        <p className="text-body-md">
+          Server Kasir memakai port <strong>{port}</strong> di jaringan toko. Setelah menyala,
+          MikroKas langsung membuat QR Pairing baru.
+        </p>
+        <div className="lan-btn-row">
+          <button type="button" className="btn-primary" onClick={onActivate} disabled={busy}>
+            <span className="material-symbols-outlined" aria-hidden="true">
+              power_settings_new
+            </span>
+            Nyalakan Server &amp; Buat QR
+          </button>
+        </div>
+        {busy && (
+          <p className="text-label-md lan-card__hint">Tombol nonaktif selama proses berjalan.</p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export default function LanNetwork() {
   const { addToast } = useToast();
   const [config, setConfig] = useState(null);
@@ -273,6 +321,10 @@ export default function LanNetwork() {
   const [remoteActionError, setRemoteActionError] = useState("");
   const [qrRefreshNeeded, setQrRefreshNeeded] = useState(false);
   const [qrRefreshing, setQrRefreshing] = useState(false);
+  // Hasil `apply_firewall_rule`: { supported, platform, rule_exists, applied, message }.
+  // `null` berarti perbaikan otomatis belum dicoba pada sesi ini.
+  const [firewallFix, setFirewallFix] = useState(null);
+  const [firewallBusy, setFirewallBusy] = useState(false);
 
   // Sinkronkan pilihan radio dengan mode tunnel yang tersimpan setelah load/save.
   useEffect(() => {
@@ -298,10 +350,18 @@ export default function LanNetwork() {
   const activePort = status?.port || Number(serverPort) || 8080;
   const serverRunning = Boolean(status?.running);
   const isServerMode = config?.mode === "server";
+  // Label peran yang sedang tersimpan, dipakai badge "Aktif: ..." pada kartu peran.
+  const activeModeLabel =
+    platformModes.find((m) => m.value === config?.mode)?.label || config?.mode || "Standalone";
   const tunnel = status?.tunnel || DEFAULT_TUNNEL;
   const remoteStatus = getRemoteStatusView(tunnel.status);
   const activeRemoteUrl =
     tunnel.mode === "custom" ? tunnel.remote_url || tunnel.public_url : tunnel.public_url;
+
+  // Hasil perbaikan firewall terikat ke port aktif; port berganti berarti hasil lama gugur.
+  useEffect(() => {
+    setFirewallFix(null);
+  }, [activePort]);
 
   // Fokus/Escape/Tab-trap untuk dua dialog konfirmasi.
   const activateDialogRef = useModalA11y(confirmActivate, () => setConfirmActivate(false), busy);
@@ -513,6 +573,48 @@ export default function LanNetwork() {
       addToast("Perintah netsh disalin", "success");
     } catch {
       addToast("Gagal menyalin perintah netsh", "error");
+    }
+  };
+
+  /**
+   * Minta Windows menambahkan aturan firewall untuk port Server Kasir.
+   *
+   * Memanggil IPC `apply_firewall_rule`; di Windows proses ini memunculkan
+   * prompt izin administrator (UAC), sehingga tombol menampilkan status
+   * "Menunggu izin administrator…" selama menunggu.
+   *
+   * Parameters:
+   * - Tidak ada (memakai `activePort` dari status server).
+   *
+   * Returns:
+   * - Promise<void>.
+   *
+   * Side effects:
+   * - Menulis state `firewallFix` (hasil untuk pesan inline) dan `firewallBusy`.
+   * - Menampilkan toast sukses/gagal; tidak pernah mencatat data sensitif.
+   */
+  const handleFixFirewall = async () => {
+    setFirewallBusy(true);
+    try {
+      const result = await invoke("apply_firewall_rule", { port: activePort });
+      setFirewallFix(result);
+      if (result?.applied) {
+        addToast("Izin diberikan. Aturan firewall ditambahkan.", "success");
+      } else if (result?.rule_exists) {
+        addToast("Jaringan sudah siap.", "success");
+      }
+    } catch (err) {
+      const message = describeIpError(err, "Gagal memperbaiki firewall otomatis");
+      setFirewallFix({
+        supported: true,
+        platform: "",
+        rule_exists: false,
+        applied: false,
+        message,
+      });
+      addToast(message, "error");
+    } finally {
+      setFirewallBusy(false);
     }
   };
 
@@ -748,65 +850,107 @@ export default function LanNetwork() {
   return (
     <PageShell
       eyebrow="PENGATURAN JARINGAN"
-      title="Jaringan &amp; Perangkat LAN"
-      description="Atur mode runtime aplikasi, aktifkan Server LAN, buat QR Pairing untuk HP/PC client, dan pantau koneksi masuk."
+      title="Jaringan &amp; Perangkat"
+      description="Tentukan peran komputer ini, nyalakan Server Kasir, lalu hubungkan HP kasir lewat QR."
       loading={loading}
     >
-      <div className="lan-stack">
-        <section className="lan-card">
+      <div className="lan-grid">
+        {/* 1. Peran perangkat */}
+        <section
+          className={`lan-card${isServerMode ? "" : " lan-card--full"}`}
+          aria-labelledby="lan-role-title"
+        >
           <div className="lan-card__header">
-            <h2 className="lan-card__title">Mode Runtime Terminal</h2>
-            <span className="lan-badge lan-badge--info">Aktif: {config?.mode || "standalone"}</span>
+            <h2 id="lan-role-title" className="lan-card__title">
+              Peran Perangkat
+            </h2>
+            <span className="lan-badge lan-badge--info">Aktif: {activeModeLabel}</span>
           </div>
-          <div className="lan-mode-grid">
-            {platformModes.map((m) => (
-              <button
-                key={m.value}
-                type="button"
-                className={`lan-mode-option${selectedMode === m.value ? " is-selected" : ""}`}
-                aria-pressed={selectedMode === m.value}
-                onClick={() => setSelectedMode(m.value)}
-              >
-                <span className="material-symbols-outlined">{m.icon}</span>
-                <strong>{m.label}</strong>
-                <span>{m.shortDesc}</span>
+          <div className="lan-card__body">
+            <p className="lan-card__hint">
+              Server Kasir melayani HP dan komputer lain. Standalone hanya untuk satu komputer.
+            </p>
+            <div className="lan-mode-grid" role="group" aria-label="Peran perangkat">
+              {platformModes.map((m) => (
+                <button
+                  key={m.value}
+                  type="button"
+                  className={`lan-mode-option${selectedMode === m.value ? " is-selected" : ""}`}
+                  aria-pressed={selectedMode === m.value}
+                  onClick={() => setSelectedMode(m.value)}
+                >
+                  <span className="material-symbols-outlined" aria-hidden="true">
+                    {m.icon}
+                  </span>
+                  <strong>{m.label}</strong>
+                  <span>{m.shortDesc}</span>
+                </button>
+              ))}
+            </div>
+            <div className="lan-mode-footer">
+              <label className="input-label" style={{ maxWidth: 160 }}>
+                Port Server
+                <input
+                  type="number"
+                  className="input-field"
+                  value={serverPort}
+                  onChange={(e) => setServerPort(e.target.value)}
+                  min={1024}
+                  max={65535}
+                />
+              </label>
+              <button type="button" className="btn-primary" onClick={handleSaveMode} disabled={busy}>
+                <span className="material-symbols-outlined" aria-hidden="true">
+                  save
+                </span>
+                Simpan Peran
               </button>
-            ))}
+            </div>
+            {busy && busyReason}
+            <details className="lan-details">
+              <summary>
+                Pelajari lebih lanjut
+                <span className="material-symbols-outlined lan-details__chevron" aria-hidden="true">
+                  expand_more
+                </span>
+              </summary>
+              <div className="lan-details__body">
+                <p className="text-body-md">
+                  {platformModes.find((m) => m.value === selectedMode)?.detailDesc}
+                </p>
+                <p className="text-label-md lan-card__hint">
+                  Port bawaan 8080 sudah cocok untuk hampir semua kasir. Ubah hanya bila port itu
+                  dipakai aplikasi lain.
+                </p>
+              </div>
+            </details>
           </div>
-          <InfoNote>{platformModes.find((m) => m.value === selectedMode)?.detailDesc}</InfoNote>
-          <div className="lan-mode-footer">
-            <label className="input-label" style={{ maxWidth: 160 }}>
-              Port Server
-              <input
-                type="number"
-                className="input-field"
-                value={serverPort}
-                onChange={(e) => setServerPort(e.target.value)}
-                min={1024}
-                max={65535}
-              />
-            </label>
-            <button type="button" className="btn-primary" onClick={handleSaveMode} disabled={busy}>
-              <span className="material-symbols-outlined">save</span>
-              Simpan Mode
-            </button>
-          </div>
-          {busy && busyReason}
         </section>
 
         {isServerMode ? (
-          <div className="lan-server-grid">
-            <section className="lan-card">
+          <>
+            {/* 2. Server kasir */}
+            <section className="lan-card" aria-labelledby="lan-server-title">
               <div className="lan-card__header">
-                <h2 className="lan-card__title">Status Server LAN</h2>
-                <span className={`lan-badge ${serverRunning ? "lan-badge--success" : "lan-badge--danger"}`}>
-                  {serverRunning ? "Aktif" : "Berhenti"}
+                <h2 id="lan-server-title" className="lan-card__title">
+                  Server Kasir
+                </h2>
+                <span
+                  className={`lan-badge ${serverRunning ? "lan-badge--success" : "lan-badge--danger"}`}
+                >
+                  {serverRunning ? "Menyala" : "Berhenti"}
                 </span>
               </div>
               <div className="lan-card__body">
+                <p className="lan-card__hint">
+                  {serverRunning
+                    ? "Server menyala. HP dan komputer lain di jaringan ini bisa terhubung."
+                    : "Server berhenti. Nyalakan agar perangkat lain bisa terhubung."}
+                </p>
+
                 {status?.interfaces?.length ? (
                   <label className="input-label">
-                    Adapter &amp; Alamat IPv4 LAN
+                    Jaringan yang dipakai
                     <select
                       className="input-field"
                       value={selectedIp}
@@ -820,37 +964,25 @@ export default function LanNetwork() {
                     </select>
                   </label>
                 ) : (
-                  <InfoNote icon="lan">Tidak ada adapter IPv4 LAN yang terdeteksi.</InfoNote>
+                  <InfoNote icon="lan">
+                    Belum ada jaringan yang terdeteksi. Sambungkan komputer ke WiFi atau kabel LAN.
+                  </InfoNote>
                 )}
 
-                <label className="input-label">
-                  IP Privat Kustom (opsional)
-                  <input
-                    type="text"
-                    className="input-field"
-                    value={customIp}
-                    onChange={(e) => setCustomIp(e.target.value)}
-                    placeholder="Contoh: 192.168.1.10"
-                    inputMode="decimal"
-                  />
-                </label>
-                <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                  Isi hanya jika IP server tidak muncul pada daftar adapter. Kosongkan untuk memakai
-                  pilihan adapter di atas.
-                </p>
-
                 <div className="lan-kv-row">
-                  <span>Port Layanan</span>
+                  <span>Port layanan</span>
                   <strong>{activePort}</strong>
                 </div>
                 <div className="lan-kv-row">
-                  <span>Client WS Terhubung</span>
+                  <span>Perangkat sedang terhubung</span>
                   <strong>{status?.connected_ws_clients ?? 0}</strong>
                 </div>
 
                 <div className="lan-btn-row">
                   <button type="button" className="btn-secondary" onClick={handleCopyAddress}>
-                    <span className="material-symbols-outlined">content_copy</span>
+                    <span className="material-symbols-outlined" aria-hidden="true">
+                      content_copy
+                    </span>
                     Salin Alamat
                   </button>
                   <button
@@ -859,19 +991,217 @@ export default function LanNetwork() {
                     onClick={handleToggleServer}
                     disabled={busy}
                   >
-                    <span className="material-symbols-outlined">
+                    <span className="material-symbols-outlined" aria-hidden="true">
                       {serverRunning ? "stop_circle" : "play_circle"}
                     </span>
-                    {serverRunning ? "Hentikan Server" : "Mulai Server"}
+                    {serverRunning ? "Hentikan Server" : "Nyalakan Server"}
                   </button>
                 </div>
                 {busy && busyReason}
+
+                <details className="lan-details">
+                  <summary>
+                    Alamat jaringan lanjutan
+                    <span className="material-symbols-outlined lan-details__chevron" aria-hidden="true">
+                      expand_more
+                    </span>
+                  </summary>
+                  <div className="lan-details__body">
+                    <label className="input-label" htmlFor="lan-custom-ip">
+                      Alamat jaringan khusus (opsional)
+                    </label>
+                    <input
+                      id="lan-custom-ip"
+                      type="text"
+                      className="input-field"
+                      value={customIp}
+                      onChange={(e) => setCustomIp(e.target.value)}
+                      placeholder="Contoh: 192.168.1.10"
+                      inputMode="decimal"
+                    />
+                    <p className="text-label-md lan-card__hint">
+                      Isi hanya bila alamat komputer ini tidak muncul di daftar di atas.
+                    </p>
+                  </div>
+                </details>
               </div>
             </section>
 
-            <section className="lan-card lan-card--full lan-remote-card">
+            {/* 3. QR pairing */}
+            <section className="lan-card" aria-labelledby="lan-qr-title">
               <div className="lan-card__header">
-                <h2 className="lan-card__title">Akses Luar Jaringan (Online / HTTPS)</h2>
+                <h2 id="lan-qr-title" className="lan-card__title">
+                  QR Pairing
+                </h2>
+                {countdown > 0 ? (
+                  <span
+                    className="lan-badge"
+                    style={{
+                      color: "var(--color-text-primary)",
+                      background: "var(--color-surface-container)",
+                      border: "1px solid var(--color-surface-border)",
+                      fontWeight: 700,
+                    }}
+                  >
+                    {formatCountdown(countdown)}
+                  </span>
+                ) : qrData ? (
+                  <span className="lan-badge lan-badge--danger">Kedaluwarsa</span>
+                ) : null}
+              </div>
+              <div className="lan-card__body qr-pairing-box">
+                {qrData?.qr_png_base64 ? (
+                  <img
+                    src={`data:image/png;base64,${qrData.qr_png_base64}`}
+                    alt="QR Pairing MikroKas"
+                    className="qr-pairing-img"
+                  />
+                ) : (
+                  <div className="qr-pairing-placeholder">
+                    <span className="material-symbols-outlined" aria-hidden="true">
+                      qr_code_2
+                    </span>
+                    <span>
+                      {serverRunning
+                        ? "Tekan tombol di bawah untuk membuat QR Pairing"
+                        : "Nyalakan Server Kasir untuk membuat QR Pairing"}
+                    </span>
+                  </div>
+                )}
+
+                <p className="lan-card__hint">Pindai QR ini dari aplikasi MikroKas di HP kasir.</p>
+                <InfoNote>
+                  HP Admin tetap wajib login memakai akun Admin/Supervisor setelah memindai QR.
+                </InfoNote>
+
+                {qrRefreshNeeded && qrData && (
+                  <div className="lan-remote-alert lan-remote-alert--refresh" role="status">
+                    <span>Pengaturan akses berubah. QR masih memakai alamat lama.</span>
+                    <button
+                      type="button"
+                      className="btn-secondary lan-remote-action"
+                      onClick={handleGenerateQr}
+                      disabled={busy || qrRefreshing || !serverRunning}
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        refresh
+                      </span>
+                      {qrRefreshing ? "Memperbarui QR..." : "Buat ulang QR"}
+                    </button>
+                  </div>
+                )}
+
+                {qrData?.pairing_token && (
+                  <div className="lan-token-block">
+                    <label className="input-label" htmlFor="lan-pairing-token">
+                      Token Pairing (sekali pakai)
+                    </label>
+                    {countdown > 0 ? (
+                      <>
+                        <div className="lan-token-row">
+                          <input
+                            id="lan-pairing-token"
+                            type="text"
+                            className="input-field"
+                            readOnly
+                            value={qrData.pairing_token}
+                            onFocus={(e) => e.target.select()}
+                            aria-label="Token pairing sekali pakai"
+                          />
+                          <button type="button" className="btn-secondary" onClick={handleCopyToken}>
+                            <span className="material-symbols-outlined" aria-hidden="true">
+                              content_copy
+                            </span>
+                            Salin
+                          </button>
+                        </div>
+                        <p className="text-label-md lan-card__hint">
+                          Berlaku {formatCountdown(countdown)} lagi. QR baru membatalkan token ini.
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-label-md" style={{ color: "var(--color-text-primary)" }}>
+                        Token kedaluwarsa. Buat QR baru.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="lan-btn-row">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={handleGenerateQr}
+                    disabled={busy || !serverRunning}
+                  >
+                    <span className="material-symbols-outlined" aria-hidden="true">
+                      refresh
+                    </span>
+                    Buat / Perbarui QR
+                  </button>
+                </div>
+                {!serverRunning && (
+                  <p className="text-label-md lan-card__hint">
+                    Nyalakan Server Kasir lebih dulu untuk membuat QR.
+                  </p>
+                )}
+
+                <details className="lan-details">
+                  <summary>
+                    Detail teknis QR
+                    <span className="material-symbols-outlined lan-details__chevron" aria-hidden="true">
+                      expand_more
+                    </span>
+                  </summary>
+                  <div className="lan-details__body">
+                    <InfoNote icon="warning">
+                      Membuat QR baru akan membatalkan QR dan token sebelumnya.
+                    </InfoNote>
+
+                    {qrData?.candidate_ips?.length > 0 && (
+                      <div>
+                        <p className="text-label-md lan-card__hint">Alamat jaringan di dalam QR:</p>
+                        <ul className="lan-ip-list">
+                          {qrData.candidate_ips.map((ip) => (
+                            <li key={ip} className="text-body-md">
+                              {ip}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {qrData?.endpoints?.length > 0 && (
+                      <div className="lan-remote-endpoints">
+                        <p className="text-label-md">Alamat yang tertanam di QR:</p>
+                        <ul className="lan-remote-endpoint-list">
+                          {qrData.endpoints.map((endpoint) => {
+                            const isOnline = endpoint.startsWith("https://");
+                            return (
+                              <li key={endpoint} className="lan-remote-endpoint">
+                                <span
+                                  className={`lan-badge ${isOnline ? "lan-badge--success" : "lan-badge--info"}`}
+                                >
+                                  {isOnline ? "Online" : "LAN"}
+                                </span>
+                                <code>{endpoint}</code>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </details>
+              </div>
+            </section>
+
+            {/* 4. Akses luar jaringan */}
+            <section className="lan-card lan-remote-card" aria-labelledby="lan-remote-title">
+              <div className="lan-card__header">
+                <h2 id="lan-remote-title" className="lan-card__title">
+                  Akses Luar Jaringan
+                </h2>
                 <span
                   className={`lan-badge lan-badge--${remoteStatus.tone}${
                     remoteStatus.tone === "neutral" ? " lan-remote-badge--neutral" : ""
@@ -881,12 +1211,15 @@ export default function LanNetwork() {
                 </span>
               </div>
               <div className="lan-card__body">
-                <p className="text-body-md">
-                  Hubungkan HP kasir dari luar WiFi toko lewat HTTPS. Mode Hanya LAN tetap disarankan
-                  bila semua perangkat berada di jaringan yang sama.
+                <p className="lan-card__hint">
+                  Pakai bila HP kasir perlu terhubung dari luar WiFi toko.
                 </p>
 
-                <div className="lan-remote-modes" role="radiogroup" aria-label="Mode akses luar jaringan">
+                <div
+                  className="lan-remote-modes"
+                  role="radiogroup"
+                  aria-label="Mode akses luar jaringan"
+                >
                   {REMOTE_ACCESS_MODES.map((option) => (
                     <label
                       key={option.value}
@@ -912,19 +1245,12 @@ export default function LanNetwork() {
                   ))}
                 </div>
 
-                {remoteMode === "quick" && (
-                  <InfoNote icon="info">
-                    URL Quick Tunnel (trycloudflare.com) berubah setiap Server/Tunnel dimulai ulang.
-                    Buat ulang QR Pairing setelah restart agar HP memakai URL terbaru.
-                  </InfoNote>
-                )}
-
                 {(remoteActionError || tunnel.last_error) && (
                   <div className="lan-remote-alert" role="alert">
                     {remoteActionError && <span>{remoteActionError}</span>}
                     {tunnel.last_error && (
                       <span>
-                        <strong>Gagal tunnel terakhir:</strong> {tunnel.last_error}
+                        <strong>Kegagalan terakhir:</strong> {tunnel.last_error}
                       </span>
                     )}
                   </div>
@@ -934,7 +1260,7 @@ export default function LanNetwork() {
                   <div className="lan-remote-fields">
                     <div className="lan-remote-field">
                       <label className="input-label" htmlFor="lan-remote-named-url">
-                        URL HTTPS Domain
+                        Alamat HTTPS domain
                       </label>
                       <input
                         id="lan-remote-named-url"
@@ -947,7 +1273,7 @@ export default function LanNetwork() {
                         aria-describedby="lan-remote-named-help"
                       />
                       <p id="lan-remote-named-help" className="text-label-md lan-remote-field-help">
-                        Gunakan origin HTTPS tanpa path atau query. Contoh: https://kasir.toko.id
+                        Tulis alamat lengkap tanpa tambahan path. Contoh: https://kasir.toko.id
                       </p>
                     </div>
                     <div className="lan-remote-field">
@@ -988,7 +1314,7 @@ export default function LanNetwork() {
                   <div className="lan-remote-fields">
                     <div className="lan-remote-field">
                       <label className="input-label" htmlFor="lan-remote-custom-url">
-                        URL Eksternal
+                        Alamat online
                       </label>
                       <input
                         id="lan-remote-custom-url"
@@ -1001,8 +1327,8 @@ export default function LanNetwork() {
                         aria-describedby="lan-remote-custom-help"
                       />
                       <p id="lan-remote-custom-help" className="text-label-md lan-remote-field-help">
-                        Isi URL reverse proxy/port forwarding. URL langsung masuk QR setelah disimpan
-                        dan Server LAN berjalan.
+                        Isi alamat yang sudah Anda siapkan. Alamat ini langsung masuk ke QR setelah
+                        disimpan dan Server Kasir menyala.
                       </p>
                     </div>
                   </div>
@@ -1015,258 +1341,216 @@ export default function LanNetwork() {
                     onClick={handleSaveRemote}
                     disabled={busy || Boolean(remoteBusy)}
                   >
-                    <span className="material-symbols-outlined" aria-hidden="true">save</span>
+                    <span className="material-symbols-outlined" aria-hidden="true">
+                      save
+                    </span>
                     {remoteBusy === "save" ? "Menyimpan..." : "Simpan Pengaturan"}
                   </button>
 
-                  {(remoteMode === "quick" || remoteMode === "named") &&
-                    (!tunnel.installed ? (
-                      <button
-                        type="button"
-                        className="btn-primary lan-remote-action"
-                        onClick={handleInstallTunnel}
-                        disabled={busy || Boolean(remoteBusy)}
-                      >
-                        <span className="material-symbols-outlined" aria-hidden="true">download</span>
-                        {remoteBusy === "install" ? "Mengunduh cloudflared..." : "Pasang Cloudflare Tunnel"}
-                      </button>
-                    ) : tunnel.status === "running" || tunnel.status === "starting" ? (
-                      <button
-                        type="button"
-                        className="btn-secondary lan-remote-action"
-                        onClick={handleStopTunnel}
-                        disabled={busy || Boolean(remoteBusy)}
-                      >
-                        <span className="material-symbols-outlined" aria-hidden="true">stop_circle</span>
-                        {remoteBusy === "stop" ? "Menghentikan Tunnel..." : "Hentikan Tunnel"}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn-primary lan-remote-action"
-                        onClick={handleStartTunnel}
-                        disabled={busy || Boolean(remoteBusy) || !serverRunning}
-                        title={!serverRunning ? "Nyalakan Server LAN terlebih dahulu" : undefined}
-                        aria-describedby={!serverRunning ? "lan-remote-server-required" : undefined}
-                      >
-                        <span className="material-symbols-outlined" aria-hidden="true">play_circle</span>
-                        {remoteBusy === "start" ? "Mengaktifkan Tunnel..." : "Aktifkan Tunnel"}
-                      </button>
-                    ))}
+                  {(remoteMode === "quick" || remoteMode === "named") && (
+                    <>
+                      {!tunnel.installed ? (
+                        <button
+                          type="button"
+                          className="btn-primary lan-remote-action"
+                          onClick={handleInstallTunnel}
+                          disabled={busy || Boolean(remoteBusy)}
+                        >
+                          <span className="material-symbols-outlined" aria-hidden="true">
+                            download
+                          </span>
+                          {remoteBusy === "install"
+                            ? "Memasang Cloudflare Tunnel..."
+                            : "Pasang Cloudflare Tunnel"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="lan-installed-state"
+                          disabled
+                          aria-disabled="true"
+                        >
+                          <span className="material-symbols-outlined" aria-hidden="true">
+                            check_circle
+                          </span>
+                          Sudah Terpasang
+                        </button>
+                      )}
+
+                      {tunnel.status === "running" || tunnel.status === "starting" ? (
+                        <button
+                          type="button"
+                          className="btn-secondary lan-remote-action"
+                          onClick={handleStopTunnel}
+                          disabled={busy || Boolean(remoteBusy)}
+                        >
+                          <span className="material-symbols-outlined" aria-hidden="true">
+                            stop_circle
+                          </span>
+                          {remoteBusy === "stop" ? "Menghentikan..." : "Hentikan Tunnel"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-primary lan-remote-action"
+                          onClick={handleStartTunnel}
+                          disabled={busy || Boolean(remoteBusy) || !serverRunning || !tunnel.installed}
+                          title={!serverRunning ? "Nyalakan Server Kasir terlebih dahulu" : undefined}
+                          aria-describedby={
+                            !serverRunning ? "lan-remote-server-required" : undefined
+                          }
+                        >
+                          <span className="material-symbols-outlined" aria-hidden="true">
+                            play_circle
+                          </span>
+                          {remoteBusy === "start" ? "Mengaktifkan..." : "Aktifkan Tunnel"}
+                        </button>
+                      )}
+                    </>
+                  )}
                 </div>
 
                 {(remoteMode === "quick" || remoteMode === "named") && !serverRunning && (
                   <p id="lan-remote-server-required" className="text-label-md lan-remote-field-help">
-                    Tombol Aktifkan Tunnel nonaktif karena Server LAN belum berjalan.
+                    Nyalakan Server Kasir lebih dulu agar tunnel bisa aktif.
                   </p>
                 )}
 
                 {activeRemoteUrl && (
                   <div className="lan-remote-url-box">
                     <div className="lan-remote-url-copy">
-                      <span className="text-label-md">URL HTTPS aktif di QR Pairing</span>
+                      <span className="text-label-md">Alamat online yang dipakai QR</span>
                       <code>{activeRemoteUrl}</code>
                     </div>
                     <button
                       type="button"
                       className="btn-secondary lan-remote-action"
                       onClick={handleCopyRemoteUrl}
-                      aria-label="Salin URL HTTPS aktif"
+                      aria-label="Salin alamat online"
                     >
-                      <span className="material-symbols-outlined" aria-hidden="true">content_copy</span>
-                      Salin URL
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        content_copy
+                      </span>
+                      Salin
                     </button>
                   </div>
                 )}
-              </div>
-            </section>
 
-            {!serverRunning && (
-              <section className="lan-card">
-                <div className="lan-card__header">
-                  <h2 className="lan-card__title">Aktifkan Mode Server &amp; Buat QR</h2>
-                  <span className="lan-badge lan-badge--warning">Server belum aktif</span>
-                </div>
-                <p className="text-body-md">
-                  Server LAN sedang berhenti. Aktifkan untuk membuka port TCP{" "}
-                  <strong>{Number(serverPort) || 8080}</strong> di jaringan lokal (LAN/Wi-Fi) agar HP
-                  Android atau PC kasir lain di jaringan yang sama bisa terhubung.
-                </p>
-                <div className="lan-btn-row">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => setConfirmActivate(true)}
-                    disabled={busy}
-                  >
-                    <span className="material-symbols-outlined">power_settings_new</span>
-                    Aktifkan Mode Server &amp; Buat QR
-                  </button>
-                </div>
-                {busy && busyReason}
-              </section>
-            )}
-
-            <section className="lan-card">
-              <div className="lan-card__header">
-                <h2 className="lan-card__title">Hubungkan HP sebagai Client Mobile</h2>
-                {countdown > 0 ? (
-                  <span
-                    className="lan-badge"
-                    style={{
-                      color: "var(--color-text-primary)",
-                      background: "var(--color-surface-container)",
-                      border: "1px solid var(--color-surface-border)",
-                      fontWeight: 700,
-                    }}
-                  >
-                    {formatCountdown(countdown)}
-                  </span>
-                ) : qrData ? (
-                  <span className="lan-badge lan-badge--danger">QR Kedaluwarsa — buat ulang</span>
-                ) : null}
-              </div>
-              <div className="lan-card__body qr-pairing-box">
-                {qrData?.qr_png_base64 ? (
-                  <img
-                    src={`data:image/png;base64,${qrData.qr_png_base64}`}
-                    alt="QR Pairing MikroKas"
-                    className="qr-pairing-img"
-                  />
-                ) : (
-                  <div className="qr-pairing-placeholder">
-                    <span className="material-symbols-outlined">qr_code_2</span>
-                    <span>
-                      {serverRunning
-                        ? "Tekan tombol di bawah untuk membuat QR Pairing"
-                        : "Aktifkan Server LAN untuk membuat QR Pairing"}
+                <details className="lan-details">
+                  <summary>
+                    Pelajari lebih lanjut
+                    <span className="material-symbols-outlined lan-details__chevron" aria-hidden="true">
+                      expand_more
                     </span>
-                  </div>
-                )}
-
-                <InfoNote>HP Admin tetap wajib login memakai akun Admin/Supervisor setelah memindai QR.</InfoNote>
-
-                {qrRefreshNeeded && qrData && (
-                  <div className="lan-remote-alert lan-remote-alert--refresh" role="status">
-                    <span>Konfigurasi akses berubah. QR masih memakai endpoint lama.</span>
-                    <button
-                      type="button"
-                      className="btn-secondary lan-remote-action"
-                      onClick={handleGenerateQr}
-                      disabled={busy || qrRefreshing || !serverRunning}
-                    >
-                      <span className="material-symbols-outlined" aria-hidden="true">refresh</span>
-                      {qrRefreshing ? "Memperbarui QR..." : "Buat ulang QR"}
-                    </button>
-                  </div>
-                )}
-
-                {qrData?.candidate_ips?.length > 0 && (
-                  <div style={{ textAlign: "left", width: "100%" }}>
-                    <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                      Kandidat IP di dalam QR (adapter fisik lebih dulu):
+                  </summary>
+                  <div className="lan-details__body">
+                    <p className="text-body-md">
+                      Quick Tunnel memakai alamat gratis yang berganti setiap kali tunnel dimulai
+                      ulang. Buat ulang QR Pairing setelah menyalakan ulang agar HP memakai alamat
+                      terbaru. Bila semua perangkat berada di WiFi yang sama, mode Hanya LAN sudah
+                      cukup.
                     </p>
-                    <ul style={{ margin: 0, paddingLeft: 18 }}>
-                      {qrData.candidate_ips.map((ip) => (
-                        <li key={ip} className="text-body-md">
-                          {ip}
-                        </li>
-                      ))}
-                    </ul>
                   </div>
-                )}
-
-                {qrData?.endpoints?.length > 0 && (
-                  <div className="lan-remote-endpoints">
-                    <p className="text-label-md">Endpoint yang tertanam di QR:</p>
-                    <ul className="lan-remote-endpoint-list">
-                      {qrData.endpoints.map((endpoint) => {
-                        const isOnline = endpoint.startsWith("https://");
-                        return (
-                          <li key={endpoint} className="lan-remote-endpoint">
-                            <span
-                              className={`lan-badge ${isOnline ? "lan-badge--success" : "lan-badge--info"}`}
-                            >
-                              {isOnline ? "Online (HTTPS)" : "LAN"}
-                            </span>
-                            <code>{endpoint}</code>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                )}
-
-                {qrData?.pairing_token && (
-                  <div style={{ textAlign: "left", width: "100%" }}>
-                    <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                      Token Pairing (sekali pakai)
-                    </p>
-                    {countdown > 0 ? (
-                      <>
-                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                          <input
-                            type="text"
-                            className="input-field"
-                            readOnly
-                            value={qrData.pairing_token}
-                            onFocus={(e) => e.target.select()}
-                            aria-label="Token pairing sekali pakai"
-                            style={{ flex: "1 1 220px" }}
-                          />
-                          <button type="button" className="btn-secondary" onClick={handleCopyToken}>
-                            <span className="material-symbols-outlined">content_copy</span>
-                            Salin Token
-                          </button>
-                        </div>
-                        <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                          Token berlaku {formatCountdown(countdown)} lagi. Membuat QR baru akan
-                          membatalkan token ini.
-                        </p>
-                      </>
-                    ) : (
-                      <p
-                        className="text-label-md"
-                        style={{ color: "var(--color-text-primary)", fontWeight: 600 }}
-                      >
-                        Token kedaluwarsa — buat QR baru.
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                <div className="lan-btn-row">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={handleGenerateQr}
-                    disabled={busy || !serverRunning}
-                  >
-                    <span className="material-symbols-outlined">refresh</span>
-                    Buat / Refresh QR Pairing
-                  </button>
-                </div>
-                {!serverRunning && (
-                  <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                    Tombol QR nonaktif karena Server LAN belum berjalan. Aktifkan server lebih dulu.
-                  </p>
-                )}
-                {busy && busyReason}
-                <InfoNote icon="warning">
-                  Membuat QR baru akan membatalkan QR dan token sebelumnya.
-                </InfoNote>
+                </details>
               </div>
             </section>
 
-            <section className="lan-card lan-card--full">
+            {/* 5. Perangkat terhubung */}
+            <section className="lan-card lan-card--full" aria-labelledby="lan-devices-title">
               <div className="lan-card__header">
-                <h2 className="lan-card__title">Diagnostik Koneksi</h2>
+                <h2 id="lan-devices-title" className="lan-card__title">
+                  Perangkat Terhubung
+                </h2>
                 <button type="button" className="btn-secondary" onClick={loadAll} disabled={busy}>
-                  <span className="material-symbols-outlined">refresh</span>
+                  <span className="material-symbols-outlined" aria-hidden="true">
+                    refresh
+                  </span>
                   Muat ulang
                 </button>
               </div>
               <div className="lan-card__body">
+                <p className="lan-card__hint">
+                  Daftar HP dan komputer yang sudah pernah terhubung ke server ini.
+                </p>
+                <div className="sales-table-wrap">
+                  <table className="sales-table">
+                    <thead>
+                      <tr>
+                        <th>Nama Perangkat</th>
+                        <th>Tipe</th>
+                        <th>Alamat Terakhir</th>
+                        <th>Status</th>
+                        <th>Aktif Terakhir</th>
+                        <th>Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {devices.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={6}
+                            style={{ textAlign: "center", color: "var(--color-text-secondary)" }}
+                          >
+                            Belum ada perangkat. Pindai QR Pairing dari HP kasir untuk menambah
+                            perangkat.
+                          </td>
+                        </tr>
+                      ) : (
+                        devices.map((d) => (
+                          <tr key={d.device_id}>
+                            <td data-label="Nama Perangkat">{d.device_name}</td>
+                            <td data-label="Tipe">{d.device_type}</td>
+                            <td data-label="Alamat Terakhir">{d.last_ip || "-"}</td>
+                            <td data-label="Status">
+                              {d.revoked_at ? (
+                                <span className="lan-badge lan-badge--danger">Dicabut</span>
+                              ) : d.connected ? (
+                                <span className="lan-badge lan-badge--success">Terhubung</span>
+                              ) : (
+                                <span className="lan-badge lan-badge--info">Terdaftar</span>
+                              )}
+                            </td>
+                            <td data-label="Aktif Terakhir">{d.last_seen_at || "-"}</td>
+                            <td data-label="Aksi">
+                              {!d.revoked_at && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary"
+                                  onClick={() => handleRevoke(d.device_id)}
+                                  disabled={busy}
+                                >
+                                  Cabut Akses
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                {busy && busyReason}
+              </div>
+            </section>
+
+            {/* 6. Pemeriksaan koneksi */}
+            <section className="lan-card lan-card--full" aria-labelledby="lan-diag-title">
+              <div className="lan-card__header">
+                <h2 id="lan-diag-title" className="lan-card__title">
+                  Pemeriksaan Koneksi
+                </h2>
+                <button type="button" className="btn-secondary" onClick={loadAll} disabled={busy}>
+                  <span className="material-symbols-outlined" aria-hidden="true">
+                    refresh
+                  </span>
+                  Muat ulang
+                </button>
+              </div>
+              <div className="lan-card__body">
+                <p className="lan-card__hint">
+                  Lihat apakah HP kasir sudah mencoba terhubung ke komputer ini.
+                </p>
+
                 {status?.last_lan_error && (
                   <div className="lan-alert lan-alert--error" role="alert">
                     <strong>Kegagalan server terakhir:</strong> {status.last_lan_error}
@@ -1279,254 +1563,255 @@ export default function LanNetwork() {
                 )}
 
                 <div className="lan-kv-row">
-                  <span>IP klien berbeda sejak QR terakhir</span>
-                  <strong>{status?.inbound_attempts?.distinct_ips_since_qr ?? 0}</strong>
+                  <span>Percobaan koneksi masuk</span>
+                  <strong>{status?.inbound_attempts?.attempts_since_qr_generated ?? 0}</strong>
                 </div>
                 <div className="lan-kv-row">
-                  <span>Total percobaan masuk sejak QR terakhir</span>
-                  <strong>{status?.inbound_attempts?.attempts_since_qr_generated ?? 0}</strong>
+                  <span>Alamat berbeda yang mencoba masuk</span>
+                  <strong>{status?.inbound_attempts?.distinct_ips_since_qr ?? 0}</strong>
                 </div>
 
                 {qrData && (status?.inbound_attempts?.distinct_ips_since_qr ?? 0) === 0 && (
                   <InfoNote icon="wifi_off">
-                    Belum ada HP/perangkat yang mencapai PC ini sejak QR dibuat. Jika HP sudah
-                    dipindai tetapi angka ini tetap 0, periksa firewall PC dan AP/Client Isolation
-                    pada router (lihat panduan di bawah).
+                    Belum ada perangkat yang mencapai komputer ini sejak QR dibuat. Jika HP sudah
+                    dipindai, lihat bagian Bantuan &amp; Perbaikan di bawah.
                   </InfoNote>
                 )}
 
-                {status?.inbound_attempts?.recent?.length > 0 && (
-                  <div>
-                    <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                      Percobaan masuk terakhir:
-                    </p>
-                    <div className="sales-table-wrap">
-                      <table className="sales-table">
-                        <thead>
-                          <tr>
-                            <th>IP</th>
-                            <th>Endpoint</th>
-                            <th>Waktu</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {status.inbound_attempts.recent.map((hit, idx) => (
-                            <tr key={`${hit.ip}-${hit.at}-${idx}`}>
-                              <td data-label="IP">{hit.ip}</td>
-                              <td data-label="Endpoint">{hit.endpoint}</td>
-                              <td data-label="Waktu">{hit.at}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {qrData?.health_url && (
-                  <div>
-                    <p className="text-label-md" style={{ color: "var(--color-text-secondary)" }}>
-                      Uji konektivitas dari HP (pindai QR atau buka URL):
-                    </p>
-                    <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-                      <HealthQr url={qrData.health_url} />
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6, flex: "1 1 220px" }}>
-                        <code
-                          style={{
-                            fontSize: 13,
-                            wordBreak: "break-all",
-                            color: "var(--color-text-primary)",
-                          }}
-                        >
-                          {qrData.health_url}
-                        </code>
-                        <button type="button" className="btn-secondary" onClick={handleCopyHealthUrl}>
-                          <span className="material-symbols-outlined">content_copy</span>
-                          Salin URL Health
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <div className="lan-btn-row">
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => setConfirmReset(true)}
-                    disabled={busy}
-                  >
-                    <span className="material-symbols-outlined">fingerprint</span>
-                    Reset Identitas Server
-                  </button>
-                </div>
                 {identityResetNotice && (
                   <InfoNote icon="warning">
-                    Identitas server sudah diperbarui. QR/token lama tidak lagi cocok — buat QR
+                    Identitas server sudah diperbarui. QR dan token lama tidak berlaku lagi — buat QR
                     Pairing baru.
                   </InfoNote>
                 )}
-                {busy && busyReason}
+
+                <details className="lan-details">
+                  <summary>
+                    Riwayat dan uji koneksi
+                    <span className="material-symbols-outlined lan-details__chevron" aria-hidden="true">
+                      expand_more
+                    </span>
+                  </summary>
+                  <div className="lan-details__body">
+                    {status?.inbound_attempts?.recent?.length > 0 ? (
+                      <div>
+                        <p className="text-label-md lan-card__hint">Percobaan masuk terakhir:</p>
+                        <div className="sales-table-wrap">
+                          <table className="sales-table">
+                            <thead>
+                              <tr>
+                                <th>Alamat</th>
+                                <th>Halaman</th>
+                                <th>Waktu</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {status.inbound_attempts.recent.map((hit, idx) => (
+                                <tr key={`${hit.ip}-${hit.at}-${idx}`}>
+                                  <td data-label="Alamat">{hit.ip}</td>
+                                  <td data-label="Halaman">{hit.endpoint}</td>
+                                  <td data-label="Waktu">{hit.at}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-label-md lan-card__hint">
+                        Belum ada percobaan koneksi yang tercatat.
+                      </p>
+                    )}
+
+                    {qrData?.health_url && (
+                      <div>
+                        <p className="text-label-md lan-card__hint">
+                          Uji dari HP: pindai QR ini atau buka alamatnya.
+                        </p>
+                        <div className="lan-health-row">
+                          <HealthQr url={qrData.health_url} />
+                          <div className="lan-health-copy">
+                            <code>{qrData.health_url}</code>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={handleCopyHealthUrl}
+                            >
+                              <span className="material-symbols-outlined" aria-hidden="true">
+                                content_copy
+                              </span>
+                              Salin alamat uji
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="lan-btn-row">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setConfirmReset(true)}
+                        disabled={busy}
+                      >
+                        <span className="material-symbols-outlined" aria-hidden="true">
+                          fingerprint
+                        </span>
+                        Reset Identitas Server
+                      </button>
+                    </div>
+                    <p className="text-label-md lan-card__hint">
+                      Reset identitas hanya perlu bila data dipulihkan ke server kedua.
+                    </p>
+                    {busy && busyReason}
+                  </div>
+                </details>
               </div>
             </section>
 
-            <section className="lan-card lan-card--full">
+            {/* 7. Bantuan & perbaikan */}
+            <section className="lan-card lan-card--full" aria-labelledby="lan-help-title">
               <div className="lan-card__header">
-                <h2 className="lan-card__title">Panduan Troubleshooting LAN</h2>
+                <h2 id="lan-help-title" className="lan-card__title">
+                  Bantuan &amp; Perbaikan
+                </h2>
               </div>
               <div className="lan-card__body">
-                <h3 className="text-body-md" style={{ fontWeight: 600, margin: 0 }}>
-                  1. Firewall Windows
-                </h3>
-                <p className="text-body-md">
-                  Instalasi normal sudah menambahkan aturan firewall untuk port TCP {activePort}. Jika
-                  memakai versi portable/dev, firewall pihak ketiga, atau aturan GPO menimpa, jalankan
-                  perintah berikut dari Command Prompt / PowerShell.
+                <p className="lan-card__hint">
+                  Kalau HP tidak bisa terhubung, mulai dari sini.
                 </p>
-                <div className="lan-remote-firewall-row">
-                  <code
-                    style={{
-                      fontSize: 12,
-                      wordBreak: "break-all",
-                      background: "var(--color-surface-container)",
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      flex: "1 1 260px",
-                      color: "var(--color-text-primary)",
-                    }}
-                  >
-                    {netshCommand}
-                  </code>
-                  <button type="button" className="btn-secondary" onClick={handleCopyNetsh}>
-                    <span className="material-symbols-outlined">content_copy</span>
-                    Salin Perintah
-                  </button>
+
+                <div className="lan-help-block">
+                  <h3 className="lan-subsection-title">Firewall Windows</h3>
+                  <p className="text-body-md">
+                    Windows kadang memblokir koneksi masuk ke Server Kasir. MikroKas bisa
+                    memperbaikinya otomatis.
+                  </p>
+
+                  {firewallFix?.supported === false ? (
+                    <p className="lan-firewall-status" role="status">
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        info
+                      </span>
+                      Perbaikan otomatis hanya tersedia di Windows.
+                    </p>
+                  ) : (
+                    <div className="lan-btn-row">
+                      <button
+                        type="button"
+                        className={
+                          firewallFix?.rule_exists ? "lan-installed-state" : "btn-primary"
+                        }
+                        onClick={handleFixFirewall}
+                        disabled={firewallBusy || Boolean(firewallFix?.rule_exists)}
+                        aria-disabled={firewallBusy || Boolean(firewallFix?.rule_exists)}
+                      >
+                        <span className="material-symbols-outlined" aria-hidden="true">
+                          {firewallFix?.rule_exists ? "check_circle" : "shield"}
+                        </span>
+                        {firewallBusy
+                          ? "Menunggu izin administrator…"
+                          : firewallFix?.rule_exists
+                            ? "Jaringan Siap"
+                            : "Perbaiki Otomatis"}
+                      </button>
+                    </div>
+                  )}
+
+                  {firewallFix?.message && firewallFix.supported !== false && (
+                    <p
+                      className={`lan-firewall-status lan-firewall-status--${
+                        firewallFix.rule_exists || firewallFix.applied ? "success" : "warning"
+                      }`}
+                      role="status"
+                    >
+                      <span className="material-symbols-outlined" aria-hidden="true">
+                        {firewallFix.rule_exists || firewallFix.applied ? "check_circle" : "info"}
+                      </span>
+                      {firewallFix.message}
+                    </p>
+                  )}
+
+                  {firewallBusy && (
+                    <p className="text-label-md lan-card__hint">
+                      Setujui permintaan izin dari Windows untuk melanjutkan.
+                    </p>
+                  )}
+
+                  <details className="lan-details">
+                    <summary>
+                      Untuk pengguna tingkat lanjut
+                      <span className="material-symbols-outlined lan-details__chevron" aria-hidden="true">
+                        expand_more
+                      </span>
+                    </summary>
+                    <div className="lan-details__body">
+                      <p className="text-label-md lan-card__hint">
+                        Jalankan perintah ini di Command Prompt sebagai Administrator bila tombol di
+                        atas tidak bisa dipakai.
+                      </p>
+                      <div className="lan-remote-firewall-row">
+                        <code className="lan-command">{netshCommand}</code>
+                        <button type="button" className="btn-secondary" onClick={handleCopyNetsh}>
+                          <span className="material-symbols-outlined" aria-hidden="true">
+                            content_copy
+                          </span>
+                          Salin Perintah
+                        </button>
+                      </div>
+                    </div>
+                  </details>
                 </div>
-                <p className="text-label-md lan-remote-admin-note">
-                  <span className="material-symbols-outlined" aria-hidden="true">shield</span>
-                  Buka Command Prompt / PowerShell dengan <strong>Run as Administrator</strong> sebelum
-                  menjalankan perintah di atas.
-                </p>
 
-                <h3 className="text-body-md" style={{ fontWeight: 600, margin: 0 }}>
-                  2. Firewall Linux / macOS
-                </h3>
-                <p className="text-body-md">
-                  Jika host memakai firewall (ufw, firewalld, atau macOS Application Firewall),
-                  izinkan koneksi masuk TCP {activePort} hanya untuk subnet LAN lokal. Contoh ufw:{" "}
-                  <code>sudo ufw allow from 192.168.0.0/16 to any port {activePort} proto tcp</code>.
-                </p>
+                <details className="lan-details">
+                  <summary>
+                    Jika masih belum terhubung
+                    <span className="material-symbols-outlined lan-details__chevron" aria-hidden="true">
+                      expand_more
+                    </span>
+                  </summary>
+                  <div className="lan-details__body">
+                    <h3 className="lan-subsection-title">Linux atau macOS</h3>
+                    <p className="text-body-md">
+                      Izinkan koneksi masuk ke port {activePort} lewat firewall sistem. Contoh di
+                      Ubuntu:
+                    </p>
+                    <code className="lan-command">
+                      sudo ufw allow from 192.168.0.0/16 to any port {activePort} proto tcp
+                    </code>
 
-                <h3 className="text-body-md" style={{ fontWeight: 600, margin: 0 }}>
-                  3. Router AP / Client Isolation
-                </h3>
-                <p className="text-body-md">
-                  Matikan fitur AP Isolation / Client Isolation / &quot;Guest Network&quot; pada router
-                  Wi-Fi agar HP dan PC dapat saling terhubung. Jika tidak yakin, uji dengan hotspot dari
-                  HP lain dan hubungkan PC ke hotspot tersebut.
-                </p>
+                    <h3 className="lan-subsection-title">Router WiFi</h3>
+                    <p className="text-body-md">
+                      Matikan fitur AP Isolation, Client Isolation, atau Guest Network di router.
+                      Fitur itu membuat HP dan komputer tidak bisa saling melihat meski satu WiFi.
+                    </p>
+
+                    <h3 className="lan-subsection-title">Cek cepat</h3>
+                    <p className="text-body-md">
+                      Sambungkan HP dan komputer ke WiFi yang sama, lalu pastikan HP membuka alamat
+                      server yang tertulis di kartu Server Kasir.
+                    </p>
+                  </div>
+                </details>
               </div>
             </section>
-
-            <section className="lan-card lan-card--full">
-              <div className="lan-card__header">
-                <h2 className="lan-card__title">Perangkat Terhubung</h2>
-                <button type="button" className="btn-secondary" onClick={loadAll} disabled={busy}>
-                  <span className="material-symbols-outlined">refresh</span>
-                  Muat ulang
-                </button>
-              </div>
-              <div className="sales-table-wrap">
-                <table className="sales-table">
-                  <thead>
-                    <tr>
-                      <th>Nama Perangkat</th>
-                      <th>Tipe</th>
-                      <th>IP Terakhir</th>
-                      <th>Status</th>
-                      <th>Aktif Terakhir</th>
-                      <th>Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {devices.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} style={{ textAlign: "center", color: "var(--color-text-secondary)" }}>
-                          Belum ada perangkat terhubung
-                        </td>
-                      </tr>
-                    ) : (
-                      devices.map((d) => (
-                        <tr key={d.device_id}>
-                          <td data-label="Nama Perangkat">{d.device_name}</td>
-                          <td data-label="Tipe">{d.device_type}</td>
-                          <td data-label="IP Terakhir">{d.last_ip || "-"}</td>
-                          <td data-label="Status">
-                            {d.revoked_at ? (
-                              <span className="lan-badge lan-badge--danger">Dicabut</span>
-                            ) : d.connected ? (
-                              <span className="lan-badge lan-badge--success">Online WS</span>
-                            ) : (
-                              <span className="lan-badge lan-badge--info">Terdaftar</span>
-                            )}
-                          </td>
-                          <td data-label="Aktif Terakhir">{d.last_seen_at || "-"}</td>
-                          <td data-label="Aksi">
-                            {!d.revoked_at && (
-                              <button
-                                type="button"
-                                className="btn-secondary"
-                                onClick={() => handleRevoke(d.device_id)}
-                                disabled={busy}
-                              >
-                                Cabut Akses
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-              {busy && busyReason}
-            </section>
-          </div>
-        ) : config?.mode === "client_pc" ? (
-          <InfoNote>
-            Mode Client aktif. Gunakan layar Login/Pairing atau status bar untuk mengelola koneksi ke
-            Server.
-          </InfoNote>
-        ) : (
-          <>
-            <section className="lan-card">
-              <div className="lan-card__header">
-                <h2 className="lan-card__title">Aktifkan Mode Server &amp; Buat QR</h2>
-                <span className="lan-badge lan-badge--warning">Server belum aktif</span>
-              </div>
-              <p className="text-body-md">
-                Perangkat ini masih Standalone. Aktifkan Server LAN untuk membuka port TCP{" "}
-                <strong>{Number(serverPort) || 8080}</strong> di jaringan lokal (LAN/Wi-Fi) agar HP
-                Android atau PC kasir lain di jaringan yang sama bisa terhubung.
-              </p>
-              <div className="lan-btn-row">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => setConfirmActivate(true)}
-                  disabled={busy}
-                >
-                  <span className="material-symbols-outlined">power_settings_new</span>
-                  Aktifkan Mode Server &amp; Buat QR
-                </button>
-              </div>
-              {busy && busyReason}
-            </section>
-            <InfoNote>
-              Pilih mode Server LAN di atas bila ingin mengelola layanan API, WebSocket, dan QR
-              Pairing dari halaman ini.
-            </InfoNote>
           </>
+        ) : config?.mode === "client_pc" ? (
+          <section className="lan-card lan-card--full">
+            <div className="lan-card__header">
+              <h2 className="lan-card__title">Mode Client</h2>
+            </div>
+            <InfoNote>
+              Komputer ini menjadi kasir tambahan. Kelola koneksi ke Server Kasir lewat layar
+              Login/Pairing atau status bar.
+            </InfoNote>
+          </section>
+        ) : (
+          <ServerOffCard
+            port={Number(serverPort) || 8080}
+            busy={busy}
+            onActivate={() => setConfirmActivate(true)}
+          />
         )}
       </div>
 

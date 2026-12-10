@@ -2738,26 +2738,25 @@ select optgroup {
 
 /* ============================================================
    WP-5.1 / WP-5.2 / WP-5.3: LAN Client-Server & Monitoring UI
+   Task S2 — halaman /jaringan: kartu berdampingan, bahasa awam
    ============================================================ */
-.lan-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.lan-server-grid {
+/* Dua kolom di desktop; kartu terkait duduk bersebelahan. */
+.lan-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
 }
 
-@media (min-width: 1024px) {
-  .lan-server-grid {
-    grid-template-columns: 1fr 1fr;
+/* Di bawah ~1100px kartu ditumpuk satu kolom agar tetap terbaca. */
+@media (max-width: 1100px) {
+  .lan-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .lan-card--full {
-    grid-column: 1 / -1;
-  }
+}
+
+/* Kartu selebar grid (tabel, tunnel, bantuan). */
+.lan-card--full {
+  grid-column: 1 / -1;
 }
 
 .lan-card {
@@ -2768,6 +2767,14 @@ select optgroup {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+}
+
+.lan-card__hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--color-on-surface-variant);
 }
 
 .lan-card__header {
@@ -2803,12 +2810,18 @@ select optgroup {
   align-items: flex-start;
   gap: 4px;
   padding: 12px;
+  min-height: 88px;
   border-radius: 12px;
   border: 1px solid var(--color-surface-border, #E2E8F0);
   background: var(--color-surface-container-low, #F8FAFC);
   color: var(--color-text-primary, #1E293B);
   text-align: left;
   cursor: pointer;
+}
+
+.lan-mode-option:focus-visible {
+  outline: 2px solid var(--color-primary-container);
+  outline-offset: 2px;
 }
 
 .lan-mode-option.is-selected {
@@ -2818,7 +2831,201 @@ select optgroup {
 
 .lan-mode-option span:last-child {
   font-size: 12px;
-  color: var(--color-text-secondary, #64748B);
+  line-height: 17px;
+  color: var(--color-on-surface-variant);
+}
+
+/* Fokus keyboard terlihat jelas pada semua kontrol baru di kartu LAN. */
+.lan-card .btn-primary:focus-visible,
+.lan-card .btn-secondary:focus-visible,
+.lan-card .input-field:focus-visible,
+.lan-card summary:focus-visible,
+.lan-installed-state:focus-visible {
+  outline: 2px solid var(--color-primary-container);
+  outline-offset: 2px;
+}
+
+.lan-card .btn-primary,
+.lan-card .btn-secondary,
+.lan-installed-state {
+  min-height: 40px;
+}
+
+/* "Pelajari lebih lanjut" — penjelasan panjang tersembunyi di balik <details>. */
+.lan-details {
+  border: 1px solid var(--color-surface-border);
+  border-radius: 10px;
+  background: var(--color-surface-container-low);
+}
+
+.lan-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 19px;
+  color: var(--color-text-primary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.lan-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lan-details__chevron {
+  flex: 0 0 auto;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--color-on-surface-variant);
+  transition: transform 0.15s;
+}
+
+.lan-details[open] .lan-details__chevron {
+  transform: rotate(180deg);
+}
+
+.lan-details__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 12px 12px;
+}
+
+/* Token pairing: input + tombol salin sejajar. */
+.lan-token-block {
+  width: 100%;
+  text-align: left;
+}
+
+.lan-token-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.lan-token-row .input-field {
+  flex: 1 1 200px;
+}
+
+.lan-ip-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+/* Baris uji koneksi (QR health + tombol salin). */
+.lan-health-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.lan-health-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.lan-health-copy code {
+  font-size: 13px;
+  word-break: break-all;
+  color: var(--color-text-primary);
+}
+
+/* Blok bantuan: subjudul dan kotak perintah. */
+.lan-subsection-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--color-text-primary);
+}
+
+.lan-help-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lan-command {
+  display: block;
+  font-size: 12px;
+  line-height: 18px;
+  word-break: break-all;
+  background: var(--color-surface-container);
+  color: var(--color-text-primary);
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+.lan-remote-firewall-row .lan-command {
+  flex: 1 1 260px;
+}
+
+/* Status sudah terpasang / sudah siap: hijau tenang, bukan tombol utama. */
+.lan-installed-state {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 10px 20px;
+  border-radius: 8px;
+  border: 1px solid var(--color-success-on);
+  background: var(--color-success-surface);
+  color: var(--color-success-on);
+  font-family: var(--font-family);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 24px;
+  cursor: default;
+  opacity: 1;
+  pointer-events: none;
+}
+
+.lan-installed-state .material-symbols-outlined {
+  font-size: 20px;
+  line-height: 1;
+}
+
+/* Pesan hasil perbaikan firewall: success / warning dari token semantik. */
+.lan-firewall-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--color-warning-border);
+  background: var(--color-warning-surface);
+  color: var(--color-warning-on);
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.lan-firewall-status .material-symbols-outlined {
+  flex: 0 0 auto;
+  font-size: 18px;
+  line-height: 1.3;
+}
+
+.lan-firewall-status--success {
+  border-color: var(--color-success-on);
+  background: var(--color-success-surface);
+  color: var(--color-success-on);
+}
+
+.lan-firewall-status--warning {
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-surface);
+  color: var(--color-warning-on);
 }
 
 .lan-mode-footer,
@@ -2835,6 +3042,10 @@ select optgroup {
   justify-content: space-between;
   gap: 8px;
   font-size: 14px;
+}
+
+.lan-kv-row > span {
+  color: var(--color-on-surface-variant);
 }
 
 .lan-badge {
@@ -2870,12 +3081,13 @@ select optgroup {
   padding: 10px 12px;
   border-radius: 10px;
   font-size: 13px;
+  line-height: 19px;
 }
 
 .lan-alert--error {
-  background: #FEF2F2;
-  color: #B91C1C;
-  border: 1px solid #FECACA;
+  background: var(--color-danger-surface);
+  color: var(--color-danger-on);
+  border: 1px solid var(--color-danger-border);
 }
 
 .qr-pairing-box {
@@ -3022,6 +3234,11 @@ select optgroup {
   font-size: 12px;
   line-height: 16px;
   color: var(--color-on-surface-variant);
+}
+
+.lan-remote-mode:focus-within {
+  outline: 2px solid var(--color-primary-container);
+  outline-offset: 2px;
 }
 
 .lan-remote-mode-radio:focus-visible,
