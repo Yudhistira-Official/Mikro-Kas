@@ -3417,6 +3417,132 @@ select optgroup {
   overflow-wrap: anywhere;
 }
 
+/* --- Produk terlaris (paritas panel Dashboard PC) --- */
+.monitoring-rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.monitoring-rank-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.monitoring-rank-row__rank {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--color-surface-container);
+  color: var(--color-on-surface-variant);
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.monitoring-rank-row__name {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.monitoring-rank-row__name strong {
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.monitoring-rank-row__qty {
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Nilai omzet tidak dipotong: boleh turun baris, tanpa ellipsis. */
+.monitoring-rank-row__total {
+  flex: 0 1 auto;
+  min-width: 0;
+  text-align: right;
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
+/* --- Transaksi terakhir (paritas panel Dashboard PC) --- */
+.monitoring-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.monitoring-recent-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 6px 8px;
+  border: 1px solid var(--color-surface-border);
+  border-radius: 10px;
+  background: var(--color-surface-container-lowest);
+  font-family: var(--font-family);
+  text-align: left;
+  cursor: pointer;
+}
+
+.monitoring-recent-row:active {
+  background: var(--color-surface-container);
+}
+
+.monitoring-recent-row__time {
+  flex: 0 0 auto;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-on-surface-variant);
+}
+
+.monitoring-recent-row__method {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--color-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.monitoring-recent-row__total {
+  flex: 0 1 auto;
+  min-width: 0;
+  text-align: right;
+  font-size: 13px;
+  line-height: 17px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
+  overflow-wrap: anywhere;
+}
+
 /* --- Hero KPI summary (live_ws) --- */
 .monitoring-hero {
   display: flex;
@@ -3443,6 +3569,50 @@ select optgroup {
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--color-on-primary);
+  overflow-wrap: anywhere;
+}
+
+.monitoring-hero__caption {
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 500;
+  color: var(--color-on-primary-container);
+  overflow-wrap: anywhere;
+}
+
+/* --- Grid metrik: sembilan metrik Dashboard PC (hero + 8 kartu) --- */
+.monitoring-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.monitoring-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--color-surface-border);
+  border-radius: 10px;
+  background: var(--color-surface-container-lowest);
+}
+
+.monitoring-kpi__label {
+  font-size: 11px;
+  line-height: 15px;
+  font-weight: 500;
+  color: var(--color-on-surface-variant);
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.monitoring-kpi__value {
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
   overflow-wrap: anywhere;
 }
 
@@ -3888,6 +4058,7 @@ select optgroup {
 .monitoring-alert-tile:focus-visible,
 .monitoring-banner__action:focus-visible,
 .monitoring-btn-danger:focus-visible,
+.monitoring-recent-row:focus-visible,
 .nav-item:focus-visible {
   outline: 2px solid var(--color-primary-container);
   outline-offset: 2px;
@@ -5255,9 +5426,21 @@ select optgroup {
     white-space: nowrap;
   }
 
+  /* Ringkasan kini lebih panjang dari satu layar: section ini satu-satunya area
+     yang menggulir, sehingga header atas dan bottom nav tetap diam. */
   .monitoring-section--ringkasan {
-    flex: 0 0 auto;
+    flex: 1 1 auto;
+    min-height: 0;
     gap: 8px;
+    padding-bottom: 8px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Anak section memakai tinggi natural supaya yang menggulir adalah section-nya. */
+  .monitoring-section--ringkasan > * {
+    flex: 0 0 auto;
   }
 
   .monitoring-hero {
@@ -5273,46 +5456,20 @@ select optgroup {
     font-variant-numeric: tabular-nums;
   }
 
-  .monitoring-kpi-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
+  .monitoring-kpi-grid { gap: 6px; }
 
-  .monitoring-kpi {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-    padding: 8px 10px;
-    border: 1px solid var(--color-surface-border);
-    border-radius: 10px;
-    background: var(--color-surface-container-lowest);
-  }
+  .monitoring-kpi { padding: 6px 8px; border-radius: 8px; }
 
-  .monitoring-kpi span {
-    font-size: 11px;
-    line-height: 15px;
-    color: var(--color-on-surface-variant);
-    white-space: normal;
-    overflow-wrap: break-word;
-  }
-
-  .monitoring-kpi strong {
-    font-size: 15px;
-    line-height: 20px;
-    font-variant-numeric: tabular-nums;
-    color: var(--color-text-primary);
-  }
+  .monitoring-kpi__value { font-size: 14px; line-height: 18px; }
 
   .monitoring-method-card { display: none !important; }
 
   .monitoring-method-strip {
     display: flex;
     flex: 0 0 auto;
+    flex-wrap: wrap;
     gap: 8px;
     min-width: 0;
-    overflow: hidden;
   }
 
   .monitoring-method-strip span {

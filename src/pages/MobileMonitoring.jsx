@@ -29,6 +29,32 @@ function formatTanggalPanjang(iso) {
   });
 }
 
+/**
+ * Ambil jam `HH:mm` dari timestamp transaksi.
+ *
+ * Dipakai daftar "Transaksi Terakhir" di Ringkasan agar tetap ringkas dan
+ * konsisten dengan `created_at` mentah pada bottom-sheet detail: regex dipilih
+ * supaya format SQLite (`YYYY-MM-DD HH:mm:ss`) tidak bergeser zona waktu.
+ *
+ * @param {string|null} value - Timestamp transaksi dari Server.
+ * @returns {string} Jam dua digit, atau "-" bila timestamp tidak memuat jam.
+ */
+function formatJamSingkat(value) {
+  const match = /(\d{1,2}):(\d{2})/.exec(String(value ?? ""));
+  if (!match) return "-";
+  return `${match[1].padStart(2, "0")}:${match[2]}`;
+}
+
+/**
+ * Format angka bulat dengan pemisah ribuan Indonesia (mis. `1.240`).
+ *
+ * @param {number|null} value - Angka dari Server (boleh null/undefined).
+ * @returns {string} Angka berformat `id-ID`; "0" bila kosong.
+ */
+function formatAngka(value) {
+  return Number(value || 0).toLocaleString("id-ID");
+}
+
 /** Elemen yang dapat menerima fokus untuk focus trap dialog detail transaksi. */
 const FOCUSABLE_SELECTOR = [
   "button:not([disabled])",
@@ -73,6 +99,7 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
   const [kasirFilter, setKasirFilter] = useState("semua");
   const [summary, setSummary] = useState(null);
   const [transactions, setTransactions] = useState([]);
+  const [topProducts, setTopProducts] = useState([]);
   const [lowStock, setLowStock] = useState([]);
   const [stockFilter, setStockFilter] = useState("semua");
   const [selectedTx, setSelectedTx] = useState(null);
@@ -83,20 +110,28 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
   const loadDataRef = useRef(null);
 
   /**
-   * Ambil ringkasan, daftar transaksi, dan stok menipis dari Server.
+   * Ambil ringkasan, daftar transaksi, stok menipis, dan produk terlaris dari Server.
    *
-   * Side effects: memperbarui state ringkasan/transaksi/stok dan `lastUpdated`;
-   * menampilkan toast error bila IPC gagal.
+   * Produk terlaris dimuat dengan `limit: 5` karena hanya untuk daftar pendek di
+   * Ringkasan. Panggilan itu punya fallback `[]` sendiri supaya Server versi lama
+   * (tanpa endpoint top-products) tetap menampilkan seluruh metrik lain.
+   *
+   * Side effects: memperbarui state ringkasan/transaksi/produk terlaris/stok dan
+   * `lastUpdated`; menampilkan toast error bila IPC inti gagal.
    */
   const loadData = useCallback(async () => {
     try {
-      const [sum, txs, stk] = await Promise.all([
+      const [sum, txs, stk, top] = await Promise.all([
         invoke("fetch_monitoring_summary", { tanggal }),
         invoke("fetch_monitoring_transactions", { tanggal, kasirId: null }),
         invoke("fetch_monitoring_low_stock"),
+        invoke("fetch_monitoring_top_products", { tanggal, limit: 5 })
+          .then((rows) => (Array.isArray(rows) ? rows : []))
+          .catch(() => []),
       ]);
       setSummary(sum);
       setTransactions(txs?.items || []);
+      setTopProducts(top);
       setLowStock(Array.isArray(stk) ? stk : []);
       setLastUpdated(new Date());
     } catch (err) {
@@ -212,6 +247,32 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
   const jumlahTransaksi = summary?.jumlah_transaksi || 0;
   const rataRata = jumlahTransaksi > 0 ? Math.round(totalPenjualan / jumlahTransaksi) : 0;
   const metodeBayar = summary?.metode_bayar || [];
+
+  // --- Sembilan metrik Dashboard PC (Task S3) ---
+  // Server lama belum mengirim field baru, jadi `||` jatuh ke hitungan lokal
+  // supaya tab Ringkasan tetap utuh saat terhubung ke Server versi sebelumnya.
+  const penjualanKotor = summary?.penjualan_kotor || totalPenjualan;
+  const returHariIni = summary?.retur || 0;
+  const penjualanBersih = summary?.penjualan_bersih || Math.max(0, penjualanKotor - returHariIni);
+  const labaKotor = summary?.laba_kotor || 0;
+  const labaBersih = summary?.laba_bersih || 0;
+  const pengeluaran = summary?.pengeluaran || 0;
+  const marginPersen = Number(summary?.margin_persen || 0);
+  const rataRataTransaksi = summary?.rata_rata_transaksi || rataRata;
+
+  // Label dan urutan mengikuti kartu statistik Dashboard PC agar artinya sama.
+  // Penjualan Kotor sudah tampil di hero, jadi grid berisi delapan metrik sisanya.
+  const metrikRingkasan = [
+    { label: "Penjualan Bersih", value: rupiah(penjualanBersih) },
+    { label: "Laba Kotor", value: rupiah(labaKotor) },
+    { label: "Keuntungan Bersih", value: rupiah(labaBersih) },
+    { label: "Retur", value: rupiah(returHariIni) },
+    { label: "Pengeluaran", value: rupiah(pengeluaran) },
+    { label: "Transaksi", value: formatAngka(jumlahTransaksi) },
+    { label: "Rata-rata / TRX", value: rupiah(rataRataTransaksi) },
+    { label: "Margin", value: `${marginPersen.toFixed(1)}%` },
+  ];
+  const transaksiTerakhir = transactions.slice(0, 5);
 
   const wsConnected = wsStatus === "connected";
   const wsConnecting = wsStatus === "connecting";
@@ -405,28 +466,21 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
           {activeTab === "ringkasan" && (
             <section className="monitoring-section monitoring-section--ringkasan" aria-label="Ringkasan penjualan">
               <div className="monitoring-hero">
-                <span className="monitoring-hero__label">Omzet Hari Ini</span>
-                <strong className="monitoring-hero__value">{rupiah(totalPenjualan)}</strong>
+                <span className="monitoring-hero__label">Penjualan Kotor</span>
+                <strong className="monitoring-hero__value">{rupiah(penjualanKotor)}</strong>
+                <span className="monitoring-hero__caption">
+                  Total hari ini · {formatTanggalPanjang(tanggal)}
+                </span>
               </div>
 
-              {/* Empat metrik padat dalam grid 2×2; angka memakai tabular-nums. */}
+              {/* Delapan metrik sisa Dashboard PC dalam grid 2 kolom; angka tabular. */}
               <div className="monitoring-kpi-grid">
-                <div className="monitoring-kpi">
-                  <span>Transaksi</span>
-                  <strong>{jumlahTransaksi}</strong>
-                </div>
-                <div className="monitoring-kpi">
-                  <span>Rata-rata / Struk</span>
-                  <strong>{rupiah(rataRata)}</strong>
-                </div>
-                <div className="monitoring-kpi">
-                  <span>Metode Bayar</span>
-                  <strong>{metodeBayar.length}</strong>
-                </div>
-                <div className="monitoring-kpi">
-                  <span>Stok Habis</span>
-                  <strong>{summary?.out_of_stock_count || 0}</strong>
-                </div>
+                {metrikRingkasan.map((metrik) => (
+                  <div key={metrik.label} className="monitoring-kpi">
+                    <span className="monitoring-kpi__label">{metrik.label}</span>
+                    <strong className="monitoring-kpi__value">{metrik.value}</strong>
+                  </div>
+                ))}
               </div>
 
               {/* Ringkasan metode bayar satu baris pada HP; rincian tetap ada di layar lebar. */}
@@ -479,6 +533,66 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
                     {summary?.out_of_stock_count || 0}
                   </strong>
                 </button>
+              </div>
+
+              {/* Produk terlaris hari itu — paritas panel "Produk Terlaris" Dashboard PC. */}
+              <div className="monitoring-card monitoring-top-card">
+                <h2 className="monitoring-card__title">Produk Terlaris</h2>
+                {topProducts.length === 0 ? (
+                  <p className="monitoring-muted">
+                    Belum ada produk terjual pada tanggal ini.
+                  </p>
+                ) : (
+                  <ol className="monitoring-rank-list">
+                    {topProducts.slice(0, 5).map((produk, index) => (
+                      <li key={`${produk.produk_id}-${index}`} className="monitoring-rank-row">
+                        <span className="monitoring-rank-row__rank" aria-hidden="true">
+                          {index + 1}
+                        </span>
+                        <span className="monitoring-rank-row__name">
+                          <strong>{produk.nama}</strong>
+                          <span className="monitoring-rank-row__qty">
+                            {formatAngka(produk.qty)} terjual
+                          </span>
+                        </span>
+                        <strong className="monitoring-rank-row__total">
+                          {rupiah(produk.total)}
+                        </strong>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+
+              {/* Transaksi terakhir — ketuk untuk membuka bottom-sheet detail yang sama. */}
+              <div className="monitoring-card monitoring-recent-card">
+                <h2 className="monitoring-card__title">Transaksi Terakhir</h2>
+                {transaksiTerakhir.length === 0 ? (
+                  <p className="monitoring-muted">
+                    Belum ada transaksi pada tanggal ini.
+                  </p>
+                ) : (
+                  <div className="monitoring-recent-list">
+                    {transaksiTerakhir.map((tx) => (
+                      <button
+                        key={tx.id}
+                        type="button"
+                        className="monitoring-recent-row"
+                        onClick={() => openDetail(tx.id)}
+                      >
+                        <span className="monitoring-recent-row__time">
+                          {formatJamSingkat(tx.created_at)}
+                        </span>
+                        <span className="monitoring-recent-row__method">
+                          {String(tx.metode_bayar || "-").toUpperCase()}
+                        </span>
+                        <strong className="monitoring-recent-row__total">
+                          {rupiah(tx.total)}
+                        </strong>
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </section>
           )}
