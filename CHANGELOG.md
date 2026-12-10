@@ -5,7 +5,7 @@ All notable changes to MikroKas will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.1.0] - 2026-12-10
 
 ### Added
 - **Panduan awal Android**: instalasi baru menampilkan panduan berbahasa Indonesia yang bisa dilewati, dibuka lagi lewat **Lihat Panduan**, dan tidak muncul ulang pada HP yang sudah terpasang. Langkah pertama mengarahkan ke PC: **Pengaturan → Jaringan & Perangkat → "Aktifkan Mode Server & Buat QR"**.
@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Checklist setup Fase 2**: kartu **Lengkapi pengaturan toko** muncul pada Dashboard admin setelah setup awal, berisi enam tautan cepat (Data Perusahaan, Sistem, Setting Nomor, Pengaturan PPN, Jaringan & Perangkat, Data User) dan tombol **Tutup Checklist**.
 - **Pemulihan Client PC offline**: panel **Server tidak terjangkau** menampilkan jumlah transaksi yang menunggu sinkronisasi secara hanya-baca. **Reset Konfigurasi Perangkat** menolak menghapus transaksi yang belum selesai dikirim kecuali pengguna mengonfirmasi penghapusan secara eksplisit.
 - **Tujuh keadaan monitoring Android**: tampilan mencakup pemuatan awal, WebSocket langsung, polling 15 detik saat koneksi langsung turun, daftar transaksi kosong, stok kosong, detail transaksi, dan tab **Server** dengan konfirmasi sebelum memutus koneksi.
+- **Akses dari luar jaringan (Cloudflare Tunnel)**: halaman **Jaringan & Perangkat** dapat mengaktifkan **Cloudflare Quick Tunnel** (gratis, sekali klik, alamat HTTPS otomatis) atau **Named Tunnel / URL kustom** milik sendiri. Tombol **Pasang Cloudflare Tunnel** mengunduh biner resmi sekali, lalu berubah menjadi **Sudah Terpasang**.
+- **Kode QR berisi alamat lokal dan online**: satu Kode QR memuat alamat LAN dan alamat HTTPS sekaligus, sehingga HP tetap tersambung saat berpindah dari Wi-Fi toko ke data seluler.
+- **Perpindahan alamat otomatis**: aplikasi berpindah sendiri antara alamat LAN dan alamat online saat jaringan berubah, tanpa pairing ulang. Koneksi langsung (WebSocket) juga ikut menyesuaikan, termasuk melalui HTTPS.
+- **Perbaikan firewall sekali klik**: tombol **Perbaiki Otomatis** menambahkan aturan Windows Firewall untuk port aktif dengan permintaan izin administrator (UAC). Bila aturan sudah ada, tombol menampilkan status **Jaringan Siap**. Di Linux/macOS tersedia catatan singkat, dan perintah manual tetap bisa disalin untuk pengguna tingkat lanjut.
+- **Ringkasan Android selengkap Dashboard PC**: tab **Ringkasan** kini menampilkan sembilan angka utama (Penjualan Kotor, Penjualan Bersih, Laba Kotor, Keuntungan Bersih, Retur, Pengeluaran, Transaksi, Rata-rata per transaksi, Margin), daftar **Produk Terlaris**, dan **Transaksi Terakhir** yang bisa diketuk untuk melihat detail.
 
 ### Changed
 - **Setup awal desktop Fase 1**: lebih ringkas — peran dapat dipilih dan dikembangkan, password admin wajib kuat, nama toko opsional dengan nilai awal **Toko Saya**, dan alamat IP/Port Client PC disimpan bersamaan dengan selesainya setup. Kegagalan menyalakan port Server kini menawarkan **Coba Nyalakan Lagi** dan **Buka Jaringan & Perangkat** tanpa mengulang setup.
@@ -29,11 +34,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Reset pabrik**: mengembalikan perangkat ke setup awal dan mencabut sesi serta perangkat yang terpasang, tetapi mempertahankan identitas Server agar koneksi yang sudah ada tidak terputus.
 - **Log aplikasi**: log sesi sebelumnya dipindahkan ke `mikrokas_log.prev.txt` sebelum log aktif dibuat, sehingga jejak kegagalan pairing tidak hilang saat aplikasi dibuka ulang.
 - **Aksesibilitas**: kontras teks memenuhi WCAG AA, sasaran sentuh minimal 44 px, dan animasi mengikuti preferensi **prefers-reduced-motion**.
+- **Halaman Jaringan & Perangkat dirapikan**: kartu-kartu kini tersusun berdampingan, bahasa petunjuk dibuat lebih sederhana untuk pengguna awam, dan penjelasan panjang dipindah ke bagian **Pelajari lebih lanjut**.
+- **Tampilan HP dibuat lebih ringkas**: tombol dan kolom isian berukuran wajar, layar pairing, login, dan setup muat tanpa perlu menggulir, sementara daftar panjang menggulir di dalam areanya sendiri.
+- **Waktu tunggu jaringan lebih longgar**: pemeriksaan Server memakai batas 8 detik dan permintaan data 15 detik, serta berhenti menunggu begitu satu alamat yang sehat ditemukan.
 
 ### Fixed
 - **Endpoint LAN sebelum setup selesai**: Server menolak pairing dan login dengan status `503` sampai setup awal selesai; kata sandi bawaan juga ditolak untuk login melalui LAN.
 - **Sesi Client PC**: hak akses dan status pengguna diperiksa ulang terhadap Server saat tersambung kembali, sehingga pengguna yang dinonaktifkan atau diturunkan perannya tidak tetap masuk.
 - **Ukuran unggahan logo**: logo toko dibatasi 200 KB agar sesuai dengan batas sinkronisasi katalog. Gambar QRIS statis tetap 2 MB dan hanya disimpan lokal.
+- **Koneksi HP tertahan "terlalu lama"**: aturan firewall bawaan tidak lagi dibatasi hanya ke subnet lokal, sehingga Tailscale, hotspot, dan jaringan berbeda tidak lagi diblokir diam-diam.
+- **Angka Rata-rata dan Margin pada Android** kini memakai basis **Penjualan Bersih** seperti Dashboard PC, sehingga nilainya selalu sama.
+- **Kontras dan keterbacaan**: teks kecil pada tampilan HP dinaikkan ukurannya, tidak lagi terpotong elipsis, dan kontras memenuhi WCAG AA.
 
 ---
 
