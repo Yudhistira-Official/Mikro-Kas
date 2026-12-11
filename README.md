@@ -10,14 +10,21 @@ MikroKas adalah aplikasi kasir dan pembukuan UMKM berbasis Tauri v2, React, Vite
 
 ## Download
 
-**Latest Release: v4.1.0**
+**Rilis terbaru: [v4.1.1](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.1.1)**
 
-- [Windows Installer (.msi)](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
-- [Linux AppImage](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
-- [macOS Universal (.dmg)](https://github.com/Yudhistira-Official/Mikro-Kas/releases/latest)
-- **Android Client (APK arm64-v8a)**: tersedia di halaman rilis yang sama sebagai `app-universal-release.apk` (build bertanda tangan, klien monitoring).
+| Platform | Paket | Unduhan |
+| --- | --- | --- |
+| Windows 10/11 (x64) | Installer (NSIS) | [`mikrokas_4.1.1_x64-setup.exe`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_x64-setup.exe) |
+| Linux (x86_64) | AppImage | [`mikrokas_4.1.1_amd64.AppImage`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_amd64.AppImage) |
+| Linux (Debian/Ubuntu) | DEB | [`mikrokas_4.1.1_amd64.deb`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_amd64.deb) |
+| Linux (Fedora/RHEL) | RPM | [`mikrokas-4.1.1-1.x86_64.rpm`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas-4.1.1-1.x86_64.rpm) |
+| macOS (Apple Silicon) | DMG | [`mikrokas_4.1.1_aarch64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_aarch64.dmg) |
+| macOS (Intel) | DMG | [`mikrokas_4.1.1_x64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_x64.dmg) |
+| Android (arm64-v8a) | APK klien monitoring | [`mikrokas-android-arm64-v8a.apk`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas-android-arm64-v8a.apk) |
 
-**Auto-update**: Aplikasi akan otomatis memeriksa dan mengunduh update terbaru dari GitHub Releases.
+Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman rilis v4.1.1](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.1.1).
+
+**Auto-update**: aplikasi desktop memeriksa dan mengunduh pembaruan otomatis dari GitHub Releases.
 
 ## Troubleshooting
 
@@ -36,13 +43,13 @@ MikroKas adalah aplikasi kasir dan pembukuan UMKM berbasis Tauri v2, React, Vite
 
 2. **Atau extract manual** (tanpa FUSE):
    ```bash
-   chmod +x mikrokas_4.1.0_amd64.AppImage
-   ./mikrokas_4.1.0_amd64.AppImage --appimage-extract-and-run
+   chmod +x mikrokas_4.1.1_amd64.AppImage
+   ./mikrokas_4.1.1_amd64.AppImage --appimage-extract-and-run
    ```
 
 3. **Atau gunakan DEB/RPM** (native package):
-   - DEB: `sudo dpkg -i mikrokas_4.1.0_amd64.deb`
-   - RPM: `sudo rpm -i mikrokas-4.1.0-1.x86_64.rpm`
+   - DEB: `sudo dpkg -i mikrokas_4.1.1_amd64.deb`
+   - RPM: `sudo rpm -i mikrokas-4.1.1-1.x86_64.rpm`
 
 ### Windows EXE diblokir SmartScreen
 
