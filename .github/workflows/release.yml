@@ -164,7 +164,7 @@ jobs:
     secrets: inherit
 
   verify-latest-json:
-    needs: [build-and-release, build-android-apk]
+    needs: build-and-release
     # always(): verifikasi tetap jalan saat satu leg matrix dibatalkan
     # (run v4.0.0: macos-13 cancelled). Kegagalan build asli tetap terlihat
     # lewat langkah "Pastikan build tidak gagal" (R2-W4 + R3-N4).
