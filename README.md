@@ -1,7 +1,7 @@
-# MikroKas
+# Mikro-Kas
 
 <p align="center">
-  <img src="public/logo-header.png" alt="Logo MikroKas" width="140" height="140" />
+  <img src="public/logo-banner.png" alt="Mikro-Kas" width="520" />
 </p>
 
 <p align="center"><strong>POS offline-first untuk UMKM: kasir, stok, pembelian, penjualan, keuangan, QRIS, laporan, promo, dan operasional toko.</strong></p>
@@ -222,6 +222,7 @@ Atau dapat mendownload melalui [Releases](https://github.com/Yudhistira-Official
 ```text
 MikroKas/
 ├── public/
+│   ├── logo-banner.png
 │   └── logo-header.png
 ├── src/
 │   ├── components/
