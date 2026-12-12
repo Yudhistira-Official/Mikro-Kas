@@ -2,11 +2,20 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { invoke } from "../utils/ipc";
+import { getRuntimeModesForPlatform, LOGIN_MODE_LABELS } from "../constants/runtimeModes";
 import CekHarga from "./CekHarga";
 
 /**
  * Login — UX dari Stitch: logo perusahaan, form padat operator, show/hide password,
  * hint Enter, copyright MikroKas. Logo kosong = placeholder dashed (first-run).
+ *
+ * Sejak mode Client/Host dapat diganti pra-login, halaman ini juga memuat:
+ * - FAB "Mode" (di atas FAB Cek Harga) yang membuka `ModePicker` inline.
+ * - Banner status Client PC yang memakai `probe_server_health` (non-writing).
+ *
+ * Kebijakan mode (desain §3 keputusan 1C): `standalone ⇄ client_pc` boleh
+ * diganti tanpa admin; mode `server` (Host) butuh sesi admin, jadi di layar
+ * Login pilihannya hanya menampilkan pesan dan tidak menulis mode.
  */
 export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOpenMobilePairing }) {
   const isLanMode = runtimeConfig?.mode === "client_pc" || runtimeConfig?.mode === "client_mobile";
@@ -27,6 +36,23 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
   const [forgotError, setForgotError] = useState("");
   const [temporaryPassword, setTemporaryPassword] = useState("");
   const [lanEndpoint, setLanEndpoint] = useState("");
+
+  // ── Pemilih mode + status Client PC (desain §5.5) ──
+  // `showModePicker` mengendalikan sheet inline; `modeError` menampilkan
+  // penolakan (mis. Host butuh admin) tanpa menutup sheet.
+  const [showModePicker, setShowModePicker] = useState(false);
+  const [modeBusy, setModeBusy] = useState(false);
+  const [modeError, setModeError] = useState("");
+  // Status probe Host: "unknown" | "checking" | "reachable" | "unreachable".
+  const [clientHealth, setClientHealth] = useState("unknown");
+
+  // Sumber daftar mode tetap satu: metadata peran di constants/runtimeModes.
+  const isAndroidPlatform = runtimeConfig?.platform_os === "android";
+  const availableModes = getRuntimeModesForPlatform(runtimeConfig?.platform_os);
+  const currentMode = runtimeConfig?.mode || "standalone";
+  const isClientPc = currentMode === "client_pc";
+  const clientConfigured = Boolean(runtimeConfig?.server_ip);
+  const clientPort = runtimeConfig?.server_port || 8080;
 
   useEffect(() => {
     invoke("get_toko")
@@ -53,6 +79,40 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
       active = false;
     };
   }, [isLanMode, runtimeConfig?.active_endpoint_url, runtimeConfig?.activeEndpointUrl]);
+
+  // Status Host untuk Client PC: probe non-writing (`probe_server_health`).
+  // Diulang saat mount, event `runtime-config-changed`, dan window focus agar
+  // banner tidak menampilkan status basi setelah Host hidup/mati.
+  useEffect(() => {
+    if (!isClientPc || !clientConfigured) {
+      setClientHealth("unknown");
+      return undefined;
+    }
+    let active = true;
+    const probe = async () => {
+      if (active) setClientHealth("checking");
+      try {
+        await invoke("probe_server_health", {
+          serverIp: runtimeConfig.server_ip,
+          port: clientPort,
+        });
+        if (active) setClientHealth("reachable");
+      } catch {
+        if (active) setClientHealth("unreachable");
+      }
+    };
+    probe();
+    const recheck = () => {
+      probe();
+    };
+    window.addEventListener("runtime-config-changed", recheck);
+    window.addEventListener("focus", recheck);
+    return () => {
+      active = false;
+      window.removeEventListener("runtime-config-changed", recheck);
+      window.removeEventListener("focus", recheck);
+    };
+  }, [isClientPc, clientConfigured, runtimeConfig?.server_ip, clientPort]);
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -170,6 +230,85 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
     else onOpenServerConfig?.();
   };
 
+  /**
+   * Terapkan mode perangkat dari layar Login (desain §3 keputusan 1C).
+   *
+   * Parameters:
+   * - `nextMode`: nilai mode dari metadata peran (`standalone`/`client_pc`/`server`).
+   *
+   * Returns:
+   * - Promise<void>
+   *
+   * Side effects:
+   * - Menulis mode lewat `set_runtime_mode` (satu-satunya penulis mode di Rust).
+   * - Memancarkan `runtime-config-changed` agar App memuat ulang konfigurasi.
+   * - Untuk `client_pc`, membuka `ServerConfigModal` lewat `onOpenServerConfig`
+   *   agar IP Server bisa diisi; bila modal ditutup, pengguna tetap di Login.
+   * - Mode `server` tanpa sesi admin hanya menampilkan pesan dan tidak menulis.
+   */
+  const handleModeSelect = async (nextMode) => {
+    if (modeBusy) return;
+    if (nextMode === currentMode) {
+      setShowModePicker(false);
+      setModeError("");
+      return;
+    }
+    setModeError("");
+    setModeBusy(true);
+    try {
+      if (nextMode === "server") {
+        // Login dirender saat `currentUser` null, tetapi sesi bisa masih
+        // tersimpan di backend; cek eksplisit sebelum menyalakan Host.
+        const session = await invoke("get_current_user").catch(() => null);
+        if (!session || session.role !== "admin") {
+          setModeError("Masuk sebagai admin untuk mengaktifkan mode Host");
+          return;
+        }
+      }
+      await invoke("set_runtime_mode", { mode: nextMode });
+      window.dispatchEvent(new Event("runtime-config-changed"));
+      setShowModePicker(false);
+      if (nextMode === "client_pc") onOpenServerConfig?.();
+    } catch (err) {
+      setModeError(String(err?.message || err));
+    } finally {
+      setModeBusy(false);
+    }
+  };
+
+  // Ringkasan banner status Client PC. `client_pc` tanpa IP selalu menang
+  // agar pesan "belum dikonfigurasi" tidak tertutup status probe.
+  let clientBanner;
+  if (!clientConfigured) {
+    clientBanner = {
+      tone: "warning",
+      icon: "settings_ethernet",
+      title: "Client belum dikonfigurasi. Atur IP atau ganti mode.",
+      detail: "",
+    };
+  } else if (clientHealth === "reachable") {
+    clientBanner = {
+      tone: "ok",
+      icon: "check_circle",
+      title: "Host terjangkau",
+      detail: `${runtimeConfig.server_ip}:${clientPort}`,
+    };
+  } else if (clientHealth === "unreachable") {
+    clientBanner = {
+      tone: "error",
+      icon: "cloud_off",
+      title: "Host tidak terjangkau. Periksa IP atau ganti mode.",
+      detail: "",
+    };
+  } else {
+    clientBanner = {
+      tone: "info",
+      icon: "sync",
+      title: clientHealth === "checking" ? "Memeriksa koneksi ke Host…" : "Menunggu pemeriksaan Host",
+      detail: `${runtimeConfig.server_ip}:${clientPort}`,
+    };
+  }
+
   // ── Conditional render: CekHarga full-page or Login screen ──
   if (showCekHarga) {
     return <CekHarga onBack={() => setShowCekHarga(false)} />;
@@ -209,18 +348,50 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
             )}
           </div>
 
-          {isLanMode && (
+          {isClientPc && (
+            <div
+              className={`client-status-banner client-status-banner--${clientBanner.tone}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="material-symbols-outlined" aria-hidden="true">
+                {clientBanner.icon}
+              </span>
+              <div className="client-status-banner__text">
+                <span className="client-status-banner__title">{clientBanner.title}</span>
+                {clientBanner.detail ? (
+                  <span className="client-status-banner__detail">{clientBanner.detail}</span>
+                ) : null}
+              </div>
+              <div className="client-status-banner__actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => onOpenServerConfig?.()}
+                >
+                  Atur IP
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    setModeError("");
+                    setShowModePicker(true);
+                  }}
+                >
+                  Ganti Mode
+                </button>
+              </div>
+            </div>
+          )}
+
+          {runtimeConfig?.mode === "client_mobile" && (
             <div className="lan-login-banner">
               <div>
                 <strong>{runtimeConfig.paired_server_name || "Server MikroKas"}</strong>
                 <span>{runtimeConfig.server_ip}:{runtimeConfig.server_port || 8080}</span>
               </div>
-              {runtimeConfig?.mode === "client_pc" && onOpenServerConfig && (
-                <button type="button" className="btn-secondary" onClick={onOpenServerConfig}>
-                  Perbarui IP Server
-                </button>
-              )}
-              {runtimeConfig?.mode === "client_mobile" && onOpenMobilePairing && (
+              {onOpenMobilePairing && (
                 <button type="button" className="btn-secondary" onClick={onOpenMobilePairing}>
                   Scan QR Ulang
                 </button>
@@ -409,6 +580,101 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
           </div>
         </div>
       )}
+      {/* ── ModePicker — sheet ganti mode perangkat (inline, desain §5.5) ── */}
+      {showModePicker && (
+        <div
+          className="login-modal-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !modeBusy) {
+              setShowModePicker(false);
+              setModeError("");
+            }
+          }}
+        >
+          <div
+            className="mode-picker"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="mode-picker-title"
+          >
+            <h2 className="mode-picker__title" id="mode-picker-title">
+              Ganti Mode Perangkat
+            </h2>
+            <p className="mode-picker__desc">
+              Pilih peran perangkat ini. Mode Host hanya dapat diaktifkan oleh admin.
+            </p>
+
+            {modeError ? (
+              <p role="alert" className="mode-picker__error">
+                {modeError}
+              </p>
+            ) : null}
+
+            <ul className="mode-picker__list">
+              {availableModes.map((option) => {
+                const active = option.value === currentMode;
+                return (
+                  <li key={option.value}>
+                    <button
+                      type="button"
+                      className={`mode-picker__option${active ? " mode-picker__option--active" : ""}`}
+                      onClick={() => handleModeSelect(option.value)}
+                      disabled={modeBusy}
+                      aria-current={active ? "true" : undefined}
+                    >
+                      <span className="material-symbols-outlined mode-picker__icon" aria-hidden="true">
+                        {option.icon}
+                      </span>
+                      <span className="mode-picker__body">
+                        <span className="mode-picker__label">
+                          {LOGIN_MODE_LABELS[option.value] || option.label}
+                        </span>
+                        <span className="mode-picker__hint">{option.shortDesc}</span>
+                      </span>
+                      {active ? (
+                        <span className="material-symbols-outlined mode-picker__check" aria-hidden="true">
+                          check_circle
+                        </span>
+                      ) : null}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+
+            <div className="mode-picker__actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  setShowModePicker(false);
+                  setModeError("");
+                }}
+                disabled={modeBusy}
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── FAB Mode — di atas FAB Cek Harga (desain §5.5) ── */}
+      {!isAndroidPlatform && (
+        <button
+          type="button"
+          className="login-mode-fab"
+          aria-label="Ganti Mode Perangkat"
+          title="Ganti Mode"
+          onClick={() => {
+            setModeError("");
+            setShowModePicker(true);
+          }}
+        >
+          <span className="material-symbols-outlined">swap_horiz</span>
+        </button>
+      )}
+
       {/* ── FAB tombol cek harga — pojok kanan bawah ── */}
       <button
         type="button"

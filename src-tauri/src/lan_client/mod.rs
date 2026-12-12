@@ -1479,6 +1479,21 @@ pub async fn fetch_catalog(base_url: &str, token: &str) -> Result<Value, ClientE
     get_json(base_url, Some(token), "/api/catalog/sync").await
 }
 
+/// Ambil daftar harga publik dari Host tanpa Bearer token (Cek Harga pra-login).
+///
+/// Parameters:
+/// - `base_url`: origin Server LAN (tanpa trailing slash).
+///
+/// Returns:
+/// - `Ok(Value)` payload `{synced_at, toko:{nama_toko}, produk:[...], has_more}`.
+/// - `Err(ClientError)` untuk kegagalan transport atau HTTP (mis. 403/429/503).
+///
+/// Side effects:
+/// - HTTP GET read-only; tidak menulis apa pun.
+pub async fn fetch_public_catalog(base_url: &str) -> Result<Value, ClientError> {
+    get_json(base_url, None, "/api/catalog/public").await
+}
+
 fn text(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)

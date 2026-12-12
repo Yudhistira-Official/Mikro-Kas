@@ -3,8 +3,8 @@
 use super::sync;
 use super::{
     apply_catalog, dedupe_candidate_endpoints, dedupe_candidate_ips, enforce_cached_session,
-    estimate_offline_total, evaluate_cached_session, evaluate_server_id, http_to_ws_url,
-    is_local_lan_endpoint, normalize_endpoint_url, probe_endpoints_and_select,
+    estimate_offline_total, evaluate_cached_session, evaluate_server_id, fetch_public_catalog,
+    http_to_ws_url, is_local_lan_endpoint, normalize_endpoint_url, probe_endpoints_and_select,
     save_connection_with_endpoint, save_pairing_with_endpoints, update_active_endpoint,
     CachedSessionVerdict, ClientError, ClientErrorCode, ClientItemInput, ClientTransactionInput,
     PairingQrPayload, RuntimeSnapshot, ServerHealthResponse, ServerIdDecision,
@@ -964,4 +964,74 @@ fn pairing_endpoints_persist_and_failover_updates_active() {
     assert_eq!(updated.base_url().unwrap(), "http://192.168.1.10:8080");
     assert_eq!(updated.all_endpoints()[0], "http://192.168.1.10:8080");
     assert_eq!(updated.server_port, 8080);
+}
+
+// --- Slice 3: daftar harga publik tanpa token ---
+
+/// Mock `GET /api/catalog/public`: tangkap request head dan balas JSON tetap.
+async fn spawn_mock_public_catalog(
+    body: &'static str,
+    capture: std::sync::Arc<Mutex<String>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock catalog");
+    let address = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buffer = [0u8; 2048];
+        if let Ok(read) = stream.read(&mut buffer).await {
+            if let Ok(mut guard) = capture.lock() {
+                *guard = String::from_utf8_lossy(&buffer[..read]).to_string();
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[tokio::test]
+async fn fetch_public_catalog_gets_price_list_without_bearer_token() {
+    let capture = std::sync::Arc::new(Mutex::new(String::new()));
+    let body = r#"{"synced_at":"2026-12-12T00:00:00Z","toko":{"nama_toko":"Toko Uji"},"produk":[{"id":1,"nama":"Kopi","sku":"K1","skus":["K1"],"satuan":"pcs","harga_jual":15000,"harga_diskon":0,"diskon_berlaku_sampai":null,"harga_efektif":15000}],"has_more":false}"#;
+    let (url, handle) = spawn_mock_public_catalog(body, capture.clone()).await;
+
+    let payload = fetch_public_catalog(&url).await.expect("payload publik");
+    assert_eq!(payload["produk"][0]["nama"].as_str(), Some("Kopi"));
+    assert_eq!(payload["has_more"].as_bool(), Some(false));
+
+    let head = capture.lock().unwrap().clone();
+    assert!(
+        head.starts_with("GET /api/catalog/public"),
+        "path salah: {head}"
+    );
+    assert!(
+        !head.to_ascii_lowercase().contains("authorization"),
+        "endpoint publik tidak boleh memakai Bearer token: {head}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn fetch_public_catalog_reports_unreachable_host_for_fallback() {
+    // Ambil port bebas lalu tutup listener agar koneksi ditolak.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind port bebas");
+    let address = listener.local_addr().expect("local addr");
+    drop(listener);
+
+    let error = fetch_public_catalog(&format!("http://{address}"))
+        .await
+        .expect_err("host mati harus error");
+    assert_eq!(error.status, None, "kegagalan transport untuk fallback cache");
 }

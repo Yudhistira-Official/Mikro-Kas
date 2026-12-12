@@ -3,45 +3,128 @@ import { invoke } from "../utils/ipc";
 
 /**
  * CekHarga — full-page price checker, no auth required.
- * Uses list_produk_kasir (no auth check).
- * Design: search box → results table (nama + harga).
+ *
+ * Sumber data tunggal: `get_public_price_list` (backend). Pada mode Client
+ * daftar harga diambil dari Host lewat endpoint publik read-only; bila Host
+ * tidak terjangkau, backend mengembalikan cache sinkron terakhir beserta
+ * `origin`/`stale`/`synced_at`/`warning`. Frontend tidak pernah menghitung
+ * tanggal diskon sendiri — harga final memakai `harga_efektif` dari backend.
+ *
+ * Design: search box → badge sumber harga → results table (nama + SKU + harga).
  * Back button → return to Login.
  */
 export default function CekHarga({ onBack }) {
   const [search, setSearch] = useState("");
-  const [produk, setProduk] = useState([]);
-  const [loading, setLoading] = useState(false);
+  // Satu state untuk seluruh payload agar badge/warning tidak pernah tidak sinkron.
+  const [data, setData] = useState({
+    origin: "local",
+    stale: false,
+    produk: [],
+    warning: "",
+    synced_at: "",
+  });
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     loadProduk();
   }, []);
 
   /**
-   * Load all produk via list_produk_kasir (no auth).
+   * Muat daftar harga publik lewat `get_public_price_list`.
+   *
+   * Returns:
+   * - Promise<void>
+   *
+   * Side effects:
+   * - Menulis state `data` dan `loading`. Kegagalan IPC ditampilkan sebagai
+   *   `warning` dan daftar kosong, bukan crash.
    */
   async function loadProduk() {
     setLoading(true);
     try {
-      const list = await invoke("list_produk_kasir");
-      setProduk(list || []);
+      const result = await invoke("get_public_price_list");
+      setData({
+        origin: result?.origin === "server" ? "server" : "local",
+        stale: Boolean(result?.stale),
+        produk: Array.isArray(result?.produk) ? result.produk : [],
+        warning: result?.warning || "",
+        synced_at: result?.synced_at || "",
+      });
     } catch (err) {
-      console.error("Load produk gagal:", err);
-      setProduk([]);
+      console.error("Load harga gagal:", err);
+      setData({
+        origin: "local",
+        stale: false,
+        produk: [],
+        warning: String(err?.message || err),
+        synced_at: "",
+      });
     } finally {
       setLoading(false);
     }
   }
 
   /**
-   * Filter produk by search query (nama or barcode).
+   * Filter produk by search query (nama, sku, atau salah satu skus).
    */
-  const filtered = produk.filter((p) => {
+  const filtered = data.produk.filter((p) => {
     const q = search.toLowerCase().trim();
     if (!q) return true;
-    const nama = (p.nama_produk || "").toLowerCase();
-    const barcode = (p.barcode || "").toLowerCase();
-    return nama.includes(q) || barcode.includes(q);
+    const nama = (p.nama || "").toLowerCase();
+    const skuList = [p.sku, ...(p.skus || [])].filter(Boolean);
+    return nama.includes(q) || skuList.some((sku) => String(sku).toLowerCase().includes(q));
   });
+
+  /**
+   * Label badge sumber harga sesuai desain §5.6.
+   *
+   * Returns:
+   * - `{ tone, label }`; `tone` memilih warna badge di bawah.
+   */
+  function priceSourceBadge() {
+    if (data.produk.length === 0) {
+      return { tone: "empty", label: "Tidak tersedia" };
+    }
+    if (data.origin === "server") {
+      return { tone: "server", label: "Dari Host" };
+    }
+    if (!data.stale) {
+      return { tone: "local", label: "Data lokal" };
+    }
+    return {
+      tone: "stale",
+      label: data.synced_at ? `Cache per ${formatSyncedAt(data.synced_at)}` : "Cache lokal",
+    };
+  }
+
+  /**
+   * Format waktu sinkronisasi cache agar ringkas dibaca operator.
+   *
+   * Parameters:
+   * - `value`: string ISO/SQLite dari backend.
+   *
+   * Returns:
+   * - String waktu lokal (`id-ID`); nilai mentah bila tidak dapat di-parse.
+   */
+  function formatSyncedAt(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString("id-ID", {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  /** Gaya badge sumber harga (kontras AA, satu tempat). */
+  const BADGE_STYLES = {
+    server: { background: "#DCFCE7", color: "#166534", border: "1px solid #86EFAC" },
+    local: { background: "#EFF6FF", color: "#1D4ED8", border: "1px solid #BFDBFE" },
+    stale: { background: "#FEF3C7", color: "#92400E", border: "1px solid #FDE68A" },
+    empty: { background: "#F3F4F6", color: "#4B5563", border: "1px solid #E5E7EB" },
+  };
+  const badge = priceSourceBadge();
 
   /**
    * Format Rupiah for display.
@@ -113,7 +196,47 @@ export default function CekHarga({ onBack }) {
         >
           Cek Harga Produk
         </h1>
+
+        {/* Badge sumber harga: Dari Host / Data lokal / Cache per … / Tidak tersedia */}
+        <span
+          role="status"
+          style={{
+            marginLeft: "12px",
+            padding: "4px 10px",
+            borderRadius: "999px",
+            fontSize: "12px",
+            fontWeight: "600",
+            whiteSpace: "nowrap",
+            ...BADGE_STYLES[badge.tone],
+          }}
+        >
+          {badge.label}
+        </span>
       </div>
+
+      {/* Peringatan dari backend (Host tidak terjangkau / cache kosong / dll). */}
+      {data.warning ? (
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "10px",
+            marginBottom: "16px",
+            padding: "12px 16px",
+            borderRadius: "12px",
+            background: "#FFFBEB",
+            border: "1px solid #FDE68A",
+            color: "#92400E",
+            fontSize: "14px",
+          }}
+        >
+          <span className="material-symbols-outlined" style={{ fontSize: "20px" }} aria-hidden="true">
+            warning
+          </span>
+          <span>{data.warning}</span>
+        </div>
+      ) : null}
 
       {/* Search box */}
       <div
@@ -143,7 +266,7 @@ export default function CekHarga({ onBack }) {
           </span>
           <input
             type="text"
-            placeholder="Cari nama produk atau barcode..."
+            placeholder="Cari nama produk atau SKU..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             autoFocus
@@ -226,7 +349,7 @@ export default function CekHarga({ onBack }) {
                     width: "200px",
                   }}
                 >
-                  Barcode
+                  SKU
                 </th>
                 <th
                   style={{
@@ -243,51 +366,57 @@ export default function CekHarga({ onBack }) {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((p, idx) => (
-                <tr
-                  key={idx}
-                  style={{
-                    borderBottom: "1px solid #f3f4f6",
-                    transition: "background 0.15s",
-                  }}
-                  onMouseEnter={(e) => {
-                    e.currentTarget.style.background = "#f9fafb";
-                  }}
-                  onMouseLeave={(e) => {
-                    e.currentTarget.style.background = "transparent";
-                  }}
-                >
-                  <td
+              {filtered.map((p) => {
+                // SKU utama + SKU tambahan, dedupe, tanpa nilai kosong.
+                const skuList = [...new Set([p.sku, ...(p.skus || [])].filter(Boolean))];
+                // Harga final sudah dihitung backend (satu aturan diskon).
+                const harga = p.harga_efektif ?? p.harga_jual;
+                return (
+                  <tr
+                    key={p.id}
                     style={{
-                      padding: "14px 16px",
-                      color: "#111827",
-                      fontWeight: "500",
+                      borderBottom: "1px solid #f3f4f6",
+                      transition: "background 0.15s",
+                    }}
+                    onMouseEnter={(e) => {
+                      e.currentTarget.style.background = "#f9fafb";
+                    }}
+                    onMouseLeave={(e) => {
+                      e.currentTarget.style.background = "transparent";
                     }}
                   >
-                    {p.nama_produk || "-"}
-                  </td>
-                  <td
-                    style={{
-                      padding: "14px 16px",
-                      color: "#6b7280",
-                      fontFamily: "monospace",
-                    }}
-                  >
-                    {p.barcode || "-"}
-                  </td>
-                  <td
-                    style={{
-                      padding: "14px 16px",
-                      textAlign: "right",
-                      color: "var(--color-primary, #3B82F6)",
-                      fontWeight: "600",
-                      fontSize: "16px",
-                    }}
-                  >
-                    {formatRupiah(p.harga_jual)}
-                  </td>
-                </tr>
-              ))}
+                    <td
+                      style={{
+                        padding: "14px 16px",
+                        color: "#111827",
+                        fontWeight: "500",
+                      }}
+                    >
+                      {p.nama || "-"}
+                    </td>
+                    <td
+                      style={{
+                        padding: "14px 16px",
+                        color: "#6b7280",
+                        fontFamily: "monospace",
+                      }}
+                    >
+                      {skuList.length ? skuList.join(", ") : "-"}
+                    </td>
+                    <td
+                      style={{
+                        padding: "14px 16px",
+                        textAlign: "right",
+                        color: "var(--color-primary, #3B82F6)",
+                        fontWeight: "600",
+                        fontSize: "16px",
+                      }}
+                    >
+                      {formatRupiah(harga)}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

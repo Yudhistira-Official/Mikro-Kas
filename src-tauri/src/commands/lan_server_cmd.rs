@@ -551,6 +551,46 @@ pub fn get_runtime_config(
     Ok(config)
 }
 
+/// Guard 1C: masuk/keluar mode `server` setelah setup butuh sesi admin aktif.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite (membaca mode saat ini + `setup_completed`).
+/// - `auth`: state sesi lokal; sesi anonim tidak dianggap admin.
+/// - `target_mode`: mode tujuan (`standalone`/`server`/`client_pc`/`client_mobile`).
+///
+/// Returns:
+/// - `Ok(())` bila perubahan tidak menyentuh Host, atau wizard belum selesai,
+///   atau ada sesi admin aktif.
+/// - `Err("Masuk sebagai admin untuk mengubah mode Host.")` bila butuh admin.
+///
+/// Side effects:
+/// - Hanya SELECT; tidak mengubah DB.
+pub(crate) fn guard_mode_change(
+    conn: &Connection,
+    auth: &AuthState,
+    target_mode: &str,
+) -> Result<(), String> {
+    let target = target_mode.trim().to_ascii_lowercase();
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT mode, setup_completed FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    // DB sangat lama tanpa kolom setup_completed: anggap sudah setup (aman).
+    let (current, setup_completed) = row.unwrap_or_else(|| ("standalone".to_string(), 1));
+    let touches_host = target == "server" || current == "server";
+    if !touches_host || setup_completed == 0 {
+        return Ok(());
+    }
+    if require_admin_internal(auth).is_ok() {
+        return Ok(());
+    }
+    Err("Masuk sebagai admin untuk mengubah mode Host.".to_string())
+}
+
 #[tauri::command]
 pub fn set_runtime_mode(
     app: AppHandle,
@@ -566,6 +606,7 @@ pub fn set_runtime_mode(
     // SETELAH commit dan di luar mutex DB.
     {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
+        guard_mode_change(&conn, auth.inner(), &mode)?;
         apply_mode_db(&conn, &mode, server_port, None)?;
 
         #[cfg(not(target_os = "android"))]
@@ -1316,11 +1357,14 @@ pub fn revoke_paired_device(
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::{
-        apply_firewall_rule, apply_mode_db, is_client_mode, platform_name, read_runtime_config,
-        regenerate_server_instance_id_db, reject_client_write, validate_selected_server_ip,
+        apply_firewall_rule, apply_mode_db, guard_mode_change, is_client_mode, platform_name,
+        read_runtime_config, regenerate_server_instance_id_db, reject_client_write,
+        validate_selected_server_ip,
     };
+    use crate::commands::user_cmd::{AuthState, User};
     use crate::lan_types::NetworkInterface;
     use rusqlite::{params, Connection};
+    use std::sync::Mutex;
 
     /// DB uji minimal dengan skema `app_runtime_config` lengkap (kolom Slice 1 disertakan).
     fn test_db() -> Connection {
@@ -1613,6 +1657,65 @@ mod tests {
             result.message.contains("hanya tersedia di Windows"),
             "pesan ramah untuk pengguna awam: {}",
             result.message
+        );
+    }
+
+    /// AuthState tanpa sesi (anonim di layar Login).
+    fn anonymous() -> AuthState {
+        AuthState(Mutex::new(None))
+    }
+
+    /// AuthState dengan sesi admin aktif.
+    fn admin() -> AuthState {
+        AuthState(Mutex::new(Some(User {
+            id: 1,
+            username: "admin".to_string(),
+            nama_lengkap: None,
+            role: "admin".to_string(),
+            is_active: true,
+            must_change_password: false,
+        })))
+    }
+
+    #[test]
+    fn guard_mode_change_requires_admin_to_enter_or_leave_host_after_setup() {
+        // Client → Host tanpa admin ditolak.
+        let conn = test_db();
+        insert_row(&conn, "client_pc");
+        conn.execute(
+            "UPDATE app_runtime_config SET setup_completed = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let err = guard_mode_change(&conn, &anonymous(), "server").unwrap_err();
+        assert_eq!(err, "Masuk sebagai admin untuk mengubah mode Host.");
+
+        // Client → Standalone tanpa admin diterima (jalur pemulihan).
+        assert!(guard_mode_change(&conn, &anonymous(), "standalone").is_ok());
+
+        // Dengan sesi admin, Client → Host diterima.
+        assert!(guard_mode_change(&conn, &admin(), "server").is_ok());
+
+        // Host → Standalone tanpa admin ditolak (mematikan Host butuh admin).
+        let host = test_db();
+        insert_row(&host, "server");
+        host.execute(
+            "UPDATE app_runtime_config SET setup_completed = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let err = guard_mode_change(&host, &anonymous(), "standalone").unwrap_err();
+        assert_eq!(err, "Masuk sebagai admin untuk mengubah mode Host.");
+        assert!(guard_mode_change(&host, &admin(), "standalone").is_ok());
+    }
+
+    #[test]
+    fn guard_mode_change_allows_host_during_first_run() {
+        let conn = test_db();
+        insert_row(&conn, "standalone"); // setup_completed default 0
+        assert!(
+            guard_mode_change(&conn, &anonymous(), "server").is_ok(),
+            "first-run semua mode boleh lewat wizard"
         );
     }
 }

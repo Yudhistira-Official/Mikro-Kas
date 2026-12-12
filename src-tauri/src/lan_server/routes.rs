@@ -13,7 +13,7 @@ use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// Payload `/api/health` (tanpa daftar antarmuka/log inbound agar tidak bocor ke LAN).
 ///
@@ -78,6 +78,7 @@ pub fn build_router(state: LanServerState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/auth/logout", post(logout))
         .route("/api/catalog/sync", get(catalog_sync))
+        .route("/api/catalog/public", get(catalog_public))
         .route("/api/transactions", post(create_transaction))
         .route("/api/monitoring/summary", get(monitoring_summary))
         .route("/api/monitoring/top-products", get(monitoring_top_products))
@@ -369,23 +370,30 @@ fn kategori_payload(conn: &Connection) -> Result<Value, ApiError> {
     Ok(Value::Array(out))
 }
 
-pub(super) fn produk_payload(conn: &Connection, since: Option<&str>) -> Result<Value, ApiError> {
-    let sql = if since.is_some() {
-        "SELECT id, kategori_id, nama, sku, kata_kunci, satuan, harga_beli, harga_jual,
-                stok, stok_minimum, COALESCE(harga_diskon,0), diskon_berlaku_sampai,
-                satuan_multi, merek, tipe_item, rak, kode_item
-         FROM produk WHERE is_active = 1 AND updated_at >= ?1 ORDER BY nama"
-    } else {
-        "SELECT id, kategori_id, nama, sku, kata_kunci, satuan, harga_beli, harga_jual,
-                stok, stok_minimum, COALESCE(harga_diskon,0), diskon_berlaku_sampai,
-                satuan_multi, merek, tipe_item, rak, kode_item
-         FROM produk WHERE is_active = 1 ORDER BY nama"
-    };
-    let mut stmt = conn
-        .prepare(sql)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    let map_row = |row: &rusqlite::Row<'_>| {
-        Ok(json!({
+/// Proyeksi kolom produk yang boleh dikirim ke klien.
+#[derive(Clone, Copy)]
+pub(super) enum ProdukProjection {
+    /// Payload sinkronisasi penuh (termasuk harga beli/stok) — khusus sesi Bearer.
+    Full,
+    /// Payload publik Cek Harga: hanya field aman.
+    Public,
+}
+
+/// Petakan satu baris produk ke JSON sesuai proyeksi.
+///
+/// Parameters:
+/// - `row`: baris hasil SELECT 17 kolom di `produk_rows`.
+/// - `projection`: `Full` (sinkronisasi) atau `Public` (endpoint publik).
+///
+/// Returns:
+/// - Objek JSON; `Public` hanya memuat `id`, `nama`, `sku`, `satuan`,
+///   `harga_jual`, `harga_diskon`, `diskon_berlaku_sampai`.
+fn map_produk_row(
+    row: &rusqlite::Row<'_>,
+    projection: ProdukProjection,
+) -> rusqlite::Result<Value> {
+    match projection {
+        ProdukProjection::Full => Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "kategori_id": row.get::<_, Option<i64>>(1)?,
                 "nama": row.get::<_, String>(2)?,
@@ -403,8 +411,53 @@ pub(super) fn produk_payload(conn: &Connection, since: Option<&str>) -> Result<V
                 "tipe_item": row.get::<_, Option<String>>(14)?,
                 "rak": row.get::<_, Option<String>>(15)?,
                 "kode_item": row.get::<_, Option<String>>(16)?,
-            }))
-    };
+            })),
+        ProdukProjection::Public => Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "nama": row.get::<_, String>(2)?,
+                "sku": row.get::<_, Option<String>>(3)?,
+                "satuan": row.get::<_, String>(5)?,
+                "harga_jual": row.get::<_, i64>(7)?,
+                "harga_diskon": row.get::<_, i64>(10)?,
+                "diskon_berlaku_sampai": row.get::<_, Option<String>>(11)?,
+            })),
+    }
+}
+
+/// Ambil baris produk aktif dengan proyeksi tertentu.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite.
+/// - `since`: filter `updated_at` (hanya untuk sinkronisasi penuh).
+/// - `limit`: batas baris (sudah di-clamp pemanggil) atau `None` tanpa batas.
+/// - `projection`: proyeksi field yang dihasilkan.
+///
+/// Returns:
+/// - `Vec<Value>` objek produk terurut `nama`.
+fn produk_rows(
+    conn: &Connection,
+    since: Option<&str>,
+    limit: Option<i64>,
+    projection: ProdukProjection,
+) -> Result<Vec<Value>, ApiError> {
+    let mut sql = String::from(
+        "SELECT id, kategori_id, nama, sku, kata_kunci, satuan, harga_beli, harga_jual,
+                stok, stok_minimum, COALESCE(harga_diskon,0), diskon_berlaku_sampai,
+                satuan_multi, merek, tipe_item, rak, kode_item
+         FROM produk WHERE is_active = 1",
+    );
+    if since.is_some() {
+        sql.push_str(" AND updated_at >= ?1");
+    }
+    sql.push_str(" ORDER BY nama");
+    if let Some(limit) = limit {
+        // LIMIT diinterpolasi hanya setelah clamp numerik oleh pemanggil.
+        sql.push_str(&format!(" LIMIT {limit}"));
+    }
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let map_row = |row: &rusqlite::Row<'_>| map_produk_row(row, projection);
     let rows = match since {
         Some(since) => stmt.query_map(params![since], map_row),
         None => stmt.query_map([], map_row),
@@ -414,7 +467,246 @@ pub(super) fn produk_payload(conn: &Connection, since: Option<&str>) -> Result<V
     for row in rows {
         out.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
     }
-    Ok(Value::Array(out))
+    Ok(out)
+}
+
+pub(super) fn produk_payload(conn: &Connection, since: Option<&str>) -> Result<Value, ApiError> {
+    Ok(Value::Array(produk_rows(
+        conn,
+        since,
+        None,
+        ProdukProjection::Full,
+    )?))
+}
+
+/// Batas maksimum produk pada endpoint publik Cek Harga.
+pub(crate) const PUBLIC_CATALOG_MAX_LIMIT: i64 = 2000;
+
+/// Daftar SKU/barcode satu produk (fallback ke SKU utama bila tabel belum ada).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite.
+/// - `produk_id`: id produk.
+/// - `primary`: SKU utama dari kolom `produk.sku`.
+///
+/// Returns:
+/// - `Vec<String>` unik; selalu array (kosong bila produk tanpa SKU).
+fn product_skus(conn: &Connection, produk_id: i64, primary: Option<&str>) -> Vec<String> {
+    let mut skus: Vec<String> = Vec::new();
+    if crate::db::column_exists(conn, "produk_sku", "sku") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT sku FROM produk_sku WHERE produk_id = ?1 ORDER BY is_primary DESC, id ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![produk_id], |row| row.get::<_, String>(0)) {
+                for sku in rows.flatten() {
+                    if !skus.iter().any(|existing| existing == &sku) {
+                        skus.push(sku);
+                    }
+                }
+            }
+        }
+    }
+    if skus.is_empty() {
+        if let Some(primary) = primary.map(str::trim).filter(|value| !value.is_empty()) {
+            skus.push(primary.to_string());
+        }
+    }
+    skus
+}
+
+/// Payload `GET /api/catalog/public` dengan batas default.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite Server.
+///
+/// Returns:
+/// - JSON `{synced_at, toko:{nama_toko}, produk:[...], has_more}`.
+/// - `Err(503)` bila wizard setup awal belum selesai.
+///
+/// Side effects:
+/// - Hanya SELECT; tidak mengubah DB.
+pub(crate) fn public_price_list_payload(conn: &Connection) -> Result<Value, ApiError> {
+    public_price_list_payload_with_limit(conn, PUBLIC_CATALOG_MAX_LIMIT)
+}
+
+/// Bangun payload harga publik (tanpa token) dengan batas eksplisit.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite Server.
+/// - `limit`: jumlah maksimum produk; di-clamp ke `1..=2000`.
+///
+/// Returns:
+/// - JSON `{synced_at, toko:{nama_toko}, produk:[...], has_more}`.
+///
+/// Side effects:
+/// - Hanya SELECT; tidak mengubah DB.
+pub(crate) fn public_price_list_payload_with_limit(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Value, ApiError> {
+    ensure_setup_completed(conn)?;
+    let limit = limit.clamp(1, PUBLIC_CATALOG_MAX_LIMIT);
+    // Ambil limit+1 untuk menghitung `has_more` tanpa COUNT terpisah.
+    let rows = produk_rows(
+        conn,
+        None,
+        Some(limit.saturating_add(1)),
+        ProdukProjection::Public,
+    )?;
+    let has_more = rows.len() as i64 > limit;
+    let mut items: Vec<Value> = rows.into_iter().take(limit as usize).collect();
+    for item in items.iter_mut() {
+        let produk_id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let primary = item.get("sku").and_then(Value::as_str).map(str::to_string);
+        let skus = product_skus(conn, produk_id, primary.as_deref());
+        let harga_jual = item.get("harga_jual").and_then(Value::as_i64).unwrap_or(0);
+        let harga_diskon = item.get("harga_diskon").and_then(Value::as_i64).unwrap_or(0);
+        let sampai = item
+            .get("diskon_berlaku_sampai")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let harga_efektif = crate::commands::lan_client_cmd::effective_price(
+            harga_jual,
+            harga_diskon,
+            sampai.as_deref(),
+        );
+        item["skus"] = json!(skus);
+        item["harga_efektif"] = json!(harga_efektif);
+    }
+    Ok(json!({
+        "synced_at": chrono::Utc::now().to_rfc3339(),
+        "toko": { "nama_toko": auth::store_name(conn) },
+        "produk": items,
+        "has_more": has_more,
+    }))
+}
+
+/// True bila peer berada di loopback atau rentang privat LAN (RFC1918/CGNAT/ULA).
+fn is_private_peer(peer: IpAddr) -> bool {
+    match peer {
+        IpAddr::V4(addr) => {
+            if addr.is_loopback() {
+                return true;
+            }
+            let octets = addr.octets();
+            octets[0] == 10
+                || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 168)
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        }
+        IpAddr::V6(addr) => {
+            // Listener dual-stack bisa memberi peer IPv4-mapped (`::ffff:a.b.c.d`).
+            if let Some(mapped) = addr.to_ipv4_mapped() {
+                return is_private_peer(IpAddr::V4(mapped));
+            }
+            let segments = addr.segments();
+            addr.is_loopback()
+                || (segments[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (segments[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
+        }
+    }
+}
+
+/// Gerbang endpoint publik: tolak peer non-LAN dan tunnel aktif (403).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite (membaca `tunnel_mode`).
+/// - `peer`: alamat IP pengirim request.
+///
+/// Returns:
+/// - `Ok(())` bila peer privat/loopback dan tunnel `off`.
+/// - `Err(403)` bila peer publik atau tunnel aktif.
+///
+/// Side effects:
+/// - Hanya SELECT; tidak mengubah DB.
+pub(crate) fn public_catalog_gate(conn: &Connection, peer: IpAddr) -> Result<(), ApiError> {
+    if !is_private_peer(peer) {
+        return Err(ApiError::forbidden(
+            "Daftar harga publik hanya tersedia di jaringan lokal",
+        ));
+    }
+    let tunnel_mode: String = if crate::db::column_exists(conn, "app_runtime_config", "tunnel_mode")
+    {
+        conn.query_row(
+            "SELECT COALESCE(NULLIF(TRIM(tunnel_mode), ''), 'off')
+             FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|_| "off".to_string())
+    } else {
+        "off".to_string()
+    };
+    if !tunnel_mode.eq_ignore_ascii_case("off") {
+        return Err(ApiError::forbidden(
+            "Daftar harga publik ditutup saat tunnel aktif",
+        ));
+    }
+    Ok(())
+}
+
+/// Throttle endpoint publik: hitung request dan petakan batas ke 429 + Retry-After.
+///
+/// Parameters:
+/// - `throttle`: throttle request khusus endpoint publik.
+/// - `ip`: alamat peer.
+///
+/// Returns:
+/// - `Ok(())` bila request masih di bawah batas (sudah dicatat).
+/// - `Err(429)` dengan `retry_after_seconds` bila batas terlampaui.
+pub(crate) fn public_catalog_throttle(
+    throttle: &auth::RequestThrottle,
+    ip: &str,
+) -> Result<(), ApiError> {
+    throttle.check_and_record(ip).map_err(|retry_after| {
+        ApiError::too_many_requests_with_retry(
+            "Terlalu banyak permintaan daftar harga. Coba lagi beberapa menit.",
+            retry_after,
+        )
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct PublicCatalogQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// Handler `GET /api/catalog/public` — read-only, tanpa Bearer token.
+///
+/// Parameters:
+/// - `State`: state LAN server (DB + throttle request publik).
+/// - `ConnectInfo`: alamat peer; non-LAN ditolak 403.
+/// - `Query`: `limit` opsional (default & maks 2000).
+///
+/// Returns:
+/// - JSON `{synced_at, toko:{nama_toko}, produk:[...], has_more}`.
+///
+/// Side effects:
+/// - Hanya SELECT + throttle request in-memory; tidak mengubah DB.
+async fn catalog_public(
+    State(state): State<LanServerState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<PublicCatalogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = addr.ip();
+    let ip = peer.to_string();
+    // Gerbang tunnel/non-LAN lebih dulu: jangan buka throttle untuk peer asing.
+    with_db(&state.app, move |conn| public_catalog_gate(conn, peer)).await?;
+    public_catalog_throttle(&state.public_rate, &ip)?;
+    let payload = match query.limit {
+        Some(limit) => {
+            let limit = limit.clamp(1, PUBLIC_CATALOG_MAX_LIMIT);
+            with_db(&state.app, move |conn| {
+                public_price_list_payload_with_limit(conn, limit)
+            })
+            .await?
+        }
+        None => {
+            with_db(&state.app, |conn| public_price_list_payload(conn)).await?
+        }
+    };
+    Ok(Json(payload))
 }
 
 #[derive(Debug, Deserialize)]

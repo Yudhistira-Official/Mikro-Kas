@@ -414,6 +414,7 @@ pub fn run() {
             commands::lan_client_cmd::fetch_monitoring_transactions,
             commands::lan_client_cmd::fetch_monitoring_transaction_detail,
             commands::lan_client_cmd::fetch_monitoring_low_stock,
+            commands::lan_client_cmd::get_public_price_list,
             commands::lan_client_cmd::connect_monitoring_ws,
             commands::lan_client_cmd::disconnect_monitoring_ws,
             // Auto update aplikasi & info versi LAN

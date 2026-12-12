@@ -126,6 +126,67 @@ impl Default for RateLimiter {
     }
 }
 
+/// Jendela throttle endpoint publik (60 detik) dan batas request per IP.
+const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
+const THROTTLE_MAX_REQUESTS: usize = 120;
+
+/// Throttle request in-memory untuk endpoint publik (semua request dihitung).
+///
+/// Berbeda dari `RateLimiter` yang hanya menghitung kegagalan autentikasi,
+/// throttle ini membatasi laju request sukses agar satu peer LAN tidak bisa
+/// membanjiri endpoint publik dan menahan mutex DB.
+pub struct RequestThrottle {
+    hits: Mutex<HashMap<String, Vec<Instant>>>,
+}
+
+impl RequestThrottle {
+    pub fn new() -> Self {
+        Self {
+            hits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn prune_at(entries: &mut Vec<Instant>, now: Instant) {
+        entries.retain(|instant| now.saturating_duration_since(*instant) < THROTTLE_WINDOW);
+    }
+
+    /// Catat satu request dan tolak bila melewati batas jendela.
+    ///
+    /// Returns:
+    /// - `Ok(())` bila request masih di bawah batas (request sudah dicatat).
+    /// - `Err(detik)` bila batas terlampaui; request yang ditolak tidak dicatat.
+    pub fn check_and_record(&self, ip: &str) -> Result<(), u64> {
+        self.check_and_record_at(ip, Instant::now())
+    }
+
+    /// Varian deterministik untuk unit test (waktu acuan dapat dikendalikan).
+    pub(crate) fn check_and_record_at(&self, ip: &str, now: Instant) -> Result<(), u64> {
+        let mut map = match self.hits.lock() {
+            Ok(map) => map,
+            Err(_) => return Err(1),
+        };
+        let entries = map.entry(ip.to_string()).or_default();
+        Self::prune_at(entries, now);
+        if entries.len() >= THROTTLE_MAX_REQUESTS {
+            // Request tertua menentukan kapan slot pertama kembali bebas.
+            let oldest = match entries.first() {
+                Some(instant) => *instant,
+                None => return Err(1),
+            };
+            let elapsed = now.saturating_duration_since(oldest).as_secs();
+            return Err(THROTTLE_WINDOW.as_secs().saturating_sub(elapsed).max(1));
+        }
+        entries.push(now);
+        Ok(())
+    }
+}
+
+impl Default for RequestThrottle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionAuth {
     pub user_id: i64,

@@ -1174,3 +1174,160 @@ fn monitoring_top_products_payload_orders_by_qty_and_respects_limit() {
     assert_eq!(items2[0]["produk_id"].as_i64(), Some(produk_b));
     assert_eq!(items2[1]["produk_id"].as_i64(), Some(produk_a));
 }
+
+// --- Slice 3: endpoint publik Cek Harga (tanpa token) ---
+
+#[test]
+fn public_price_list_payload_exposes_minimal_fields_without_internal_data() {
+    let conn = test_db("public_catalog_fields");
+    let produk_id = seed_product(&conn, "Kopi Susu", 15_000, 7, 2);
+    conn.execute(
+        "UPDATE produk
+         SET sku = 'KOPI-1', harga_diskon = 12000, diskon_berlaku_sampai = '2999-12-31'
+         WHERE id = ?1",
+        params![produk_id],
+    )
+    .unwrap();
+
+    let payload = super::routes::public_price_list_payload(&conn).expect("payload publik");
+    assert_eq!(payload["toko"]["nama_toko"].as_str(), Some("Toko Uji"));
+    assert!(payload["synced_at"].is_string(), "synced_at wajib ada");
+    assert_eq!(payload["has_more"].as_bool(), Some(false));
+
+    let items = payload["produk"].as_array().expect("produk larik");
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    for key in [
+        "id",
+        "nama",
+        "sku",
+        "skus",
+        "satuan",
+        "harga_jual",
+        "harga_diskon",
+        "diskon_berlaku_sampai",
+        "harga_efektif",
+    ] {
+        assert!(item.get(key).is_some(), "field {key} wajib ada");
+    }
+    for forbidden in [
+        "harga_beli",
+        "stok",
+        "stok_minimum",
+        "kata_kunci",
+        "kategori_id",
+        "merek",
+        "rak",
+    ] {
+        assert!(
+            item.get(forbidden).is_none(),
+            "field internal {forbidden} tidak boleh bocor"
+        );
+    }
+    assert_eq!(item["harga_efektif"].as_i64(), Some(12_000));
+    let skus: Vec<&str> = item["skus"]
+        .as_array()
+        .expect("skus larik")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(skus, vec!["KOPI-1"], "fallback SKU utama");
+}
+
+#[test]
+fn public_price_list_payload_rejects_incomplete_setup() {
+    let conn = test_db("public_catalog_setup");
+    set_runtime(&conn, "server", 0);
+    let error = super::routes::public_price_list_payload(&conn).unwrap_err();
+    assert_eq!(error.status, 503, "setup_completed=0 wajib 503");
+}
+
+#[test]
+fn public_catalog_gate_rejects_tunnel_and_non_lan_peer() {
+    let conn = test_db("public_catalog_gate");
+    let lan: IpAddr = "192.168.1.20".parse().unwrap();
+
+    // Peer LAN + tunnel off → lolos.
+    assert!(super::routes::public_catalog_gate(&conn, lan).is_ok());
+
+    // Tunnel aktif → 403 walau peer LAN.
+    conn.execute(
+        "UPDATE app_runtime_config SET tunnel_mode = 'quick' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let tunnel = super::routes::public_catalog_gate(&conn, lan).unwrap_err();
+    assert_eq!(tunnel.status, 403, "tunnel aktif wajib 403");
+
+    // Tunnel off lagi, peer publik → 403.
+    conn.execute(
+        "UPDATE app_runtime_config SET tunnel_mode = 'off' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let public: IpAddr = "8.8.8.8".parse().unwrap();
+    let blocked = super::routes::public_catalog_gate(&conn, public).unwrap_err();
+    assert_eq!(blocked.status, 403, "peer publik wajib 403");
+    assert!(
+        super::routes::public_catalog_gate(&conn, "127.0.0.1".parse().unwrap()).is_ok(),
+        "loopback diizinkan untuk development lokal"
+    );
+
+    // Listener dual-stack: peer IPv4-mapped harus ikut aturan IPv4.
+    assert!(
+        super::routes::public_catalog_gate(
+            &conn,
+            "::ffff:192.168.1.10".parse().unwrap()
+        )
+        .is_ok(),
+        "IPv4-mapped LAN wajib diterima"
+    );
+    let mapped_public = super::routes::public_catalog_gate(
+        &conn,
+        "::ffff:8.8.8.8".parse().unwrap(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        mapped_public.status, 403,
+        "IPv4-mapped publik wajib 403"
+    );
+}
+
+#[test]
+fn public_catalog_throttle_allows_120_requests_then_429() {
+    let throttle = auth::RequestThrottle::new();
+    for _ in 0..120 {
+        assert!(
+            super::routes::public_catalog_throttle(&throttle, "192.168.1.20").is_ok(),
+            "request di bawah batas wajib lolos"
+        );
+    }
+    let error =
+        super::routes::public_catalog_throttle(&throttle, "192.168.1.20").unwrap_err();
+    assert_eq!(error.status, 429, "request ke-121 wajib 429");
+    assert!(
+        error.retry_after_seconds.unwrap_or(0) >= 1,
+        "Retry-After wajib terisi"
+    );
+    assert!(
+        super::routes::public_catalog_throttle(&throttle, "192.168.1.21").is_ok(),
+        "IP lain tidak terpengaruh"
+    );
+}
+
+#[test]
+fn public_price_list_reports_has_more_when_limit_truncates() {
+    let conn = test_db("public_catalog_more");
+    for index in 0..3 {
+        seed_product(&conn, &format!("Produk {index}"), 1_000, 5, 1);
+    }
+    let truncated =
+        super::routes::public_price_list_payload_with_limit(&conn, 2).expect("payload limit 2");
+    assert_eq!(truncated["produk"].as_array().unwrap().len(), 2);
+    assert_eq!(truncated["has_more"].as_bool(), Some(true));
+
+    let complete =
+        super::routes::public_price_list_payload_with_limit(&conn, 3).expect("payload limit 3");
+    assert_eq!(complete["produk"].as_array().unwrap().len(), 3);
+    assert_eq!(complete["has_more"].as_bool(), Some(false));
+}

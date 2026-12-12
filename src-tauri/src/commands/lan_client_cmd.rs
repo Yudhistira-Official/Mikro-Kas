@@ -11,7 +11,8 @@ use crate::lan_client::{
     PairingVerifyResult, RuntimeSnapshot, ServerHealthResponse, ServerPairingResponse,
     ServerSessionUser, MAX_ENDPOINT_CANDIDATES,
 };
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
 use serde_json::Value;
 use std::future::Future;
 use tauri::{AppHandle, Manager, State};
@@ -19,6 +20,330 @@ use tauri::{AppHandle, Manager, State};
 fn snapshot(state: &DbState) -> Result<RuntimeSnapshot, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     RuntimeSnapshot::read(&conn)
+}
+
+/// Satu baris daftar harga publik untuk Cek Harga.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicPriceItem {
+    pub id: i64,
+    pub nama: String,
+    pub sku: Option<String>,
+    pub skus: Vec<String>,
+    pub satuan: String,
+    pub harga_jual: i64,
+    pub harga_diskon: i64,
+    pub diskon_berlaku_sampai: Option<String>,
+    /// Harga final setelah diskon (dihitung backend dengan satu aturan).
+    pub harga_efektif: i64,
+}
+
+/// Hasil `get_public_price_list`: sumber data + status cache + peringatan.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicPriceList {
+    /// `"server"` bila dari Host; `"local"` bila dari DB lokal/cache.
+    pub origin: String,
+    /// True bila data berasal dari cache atau Client belum terkonfigurasi.
+    pub stale: bool,
+    pub produk: Vec<PublicPriceItem>,
+    pub warning: Option<String>,
+    pub synced_at: Option<String>,
+}
+
+/// Hitung harga final satu produk dengan satu aturan untuk Host dan Client.
+///
+/// Parameters:
+/// - `harga_jual`: harga normal (>= 0).
+/// - `harga_diskon`: harga setelah diskon; `<= 0` atau `>= harga_jual` = tanpa diskon.
+/// - `diskon_berlaku_sampai`: tanggal `YYYY-MM-DD` (inklusif, waktu lokal).
+///   `None`/kosong = tanpa kedaluwarsa; format tidak valid = dianggap kedaluwarsa.
+///
+/// Returns:
+/// - `harga_diskon` bila diskon valid dan belum kedaluwarsa; selain itu `harga_jual`.
+pub(crate) fn effective_price(
+    harga_jual: i64,
+    harga_diskon: i64,
+    diskon_berlaku_sampai: Option<&str>,
+) -> i64 {
+    if harga_diskon <= 0 || harga_diskon >= harga_jual {
+        return harga_jual;
+    }
+    let Some(raw) = diskon_berlaku_sampai
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return harga_diskon;
+    };
+    match chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        Ok(until) => {
+            let today = chrono::Local::now().date_naive();
+            // Batas akhir inklusif: diskon masih berlaku pada hari `until`.
+            if today <= until {
+                harga_diskon
+            } else {
+                harga_jual
+            }
+        }
+        // Format tak dikenal = kedaluwarsa (fail closed).
+        Err(_) => harga_jual,
+    }
+}
+
+/// Daftar SKU/barcode satu produk dari cache lokal.
+fn local_product_skus(conn: &Connection, produk_id: i64, primary: Option<&str>) -> Vec<String> {
+    let mut skus: Vec<String> = Vec::new();
+    if crate::db::column_exists(conn, "produk_sku", "sku") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT sku FROM produk_sku WHERE produk_id = ?1 ORDER BY is_primary DESC, id ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![produk_id], |row| {
+                row.get::<_, String>(0)
+            }) {
+                for sku in rows.flatten() {
+                    if !skus.iter().any(|existing| existing == &sku) {
+                        skus.push(sku);
+                    }
+                }
+            }
+        }
+    }
+    if skus.is_empty() {
+        if let Some(primary) = primary.map(str::trim).filter(|value| !value.is_empty()) {
+            skus.push(primary.to_string());
+        }
+    }
+    skus
+}
+
+/// Baca daftar harga dari cache lokal (`produk` aktif, maks 2000).
+fn local_price_items(conn: &Connection) -> Vec<PublicPriceItem> {
+    let mut stmt = match conn.prepare(
+        "SELECT id, nama, sku, satuan, harga_jual, COALESCE(harga_diskon,0),
+                diskon_berlaku_sampai
+         FROM produk WHERE is_active = 1 ORDER BY nama LIMIT 2000",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = match stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(_) => return Vec::new(),
+    };
+    let mut items = Vec::new();
+    for row in rows.flatten() {
+        let (id, nama, sku, satuan, harga_jual, harga_diskon, sampai) = row;
+        let skus = local_product_skus(conn, id, sku.as_deref());
+        let harga_efektif = effective_price(harga_jual, harga_diskon, sampai.as_deref());
+        items.push(PublicPriceItem {
+            id,
+            nama,
+            sku,
+            skus,
+            satuan,
+            harga_jual,
+            harga_diskon,
+            diskon_berlaku_sampai: sampai,
+            harga_efektif,
+        });
+    }
+    items
+}
+
+/// Petakan array `produk` dari payload Host ke DTO command.
+fn parse_server_items(payload: &Value) -> Vec<PublicPriceItem> {
+    let Some(rows) = payload.get("produk").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let id = row.get("id").and_then(Value::as_i64)?;
+            let nama = row.get("nama").and_then(Value::as_str)?.to_string();
+            let sku = row.get("sku").and_then(Value::as_str).map(str::to_string);
+            let skus = row
+                .get("skus")
+                .and_then(Value::as_array)
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(|value| value.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let satuan = row
+                .get("satuan")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let harga_jual = row.get("harga_jual").and_then(Value::as_i64).unwrap_or(0);
+            let harga_diskon = row.get("harga_diskon").and_then(Value::as_i64).unwrap_or(0);
+            let diskon_berlaku_sampai = row
+                .get("diskon_berlaku_sampai")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let harga_efektif = row
+                .get("harga_efektif")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    effective_price(
+                        harga_jual,
+                        harga_diskon,
+                        diskon_berlaku_sampai.as_deref(),
+                    )
+                });
+            Some(PublicPriceItem {
+                id,
+                nama,
+                sku,
+                skus,
+                satuan,
+                harga_jual,
+                harga_diskon,
+                diskon_berlaku_sampai,
+                harga_efektif,
+            })
+        })
+        .collect()
+}
+
+/// Waktu sinkron katalog terakhir dari runtime config (untuk badge cache).
+fn cached_synced_at(conn: &Connection) -> Option<String> {
+    if !crate::db::column_exists(conn, "app_runtime_config", "last_catalog_sync_at") {
+        return None;
+    }
+    conn.query_row(
+        "SELECT last_catalog_sync_at FROM app_runtime_config WHERE id = 1",
+        [],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .ok()
+    .flatten()
+}
+
+/// Tentukan sumber daftar harga tanpa I/O jaringan (mudah diuji).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite lokal (cache produk + waktu sinkron).
+/// - `snapshot`: snapshot runtime (mode + endpoint).
+/// - `server`: hasil `fetch_public_catalog` bila Client punya alamat; `None` bila
+///   tidak dicoba (mode lokal atau Client belum dikonfigurasi).
+///
+/// Returns:
+/// - `PublicPriceList` sesuai urutan: Host sukses → cache → lokal murni.
+///
+/// Side effects:
+/// - Hanya SELECT; tidak mengubah DB.
+pub(crate) fn resolve_price_list(
+    conn: &Connection,
+    snapshot: &RuntimeSnapshot,
+    server: Option<Result<Value, ClientError>>,
+) -> PublicPriceList {
+    let is_client = matches!(snapshot.mode.as_str(), "client_pc" | "client_mobile");
+    let synced_at = cached_synced_at(conn);
+    if !is_client {
+        return PublicPriceList {
+            origin: "local".to_string(),
+            stale: false,
+            produk: local_price_items(conn),
+            warning: None,
+            synced_at,
+        };
+    }
+    if snapshot.all_endpoints().is_empty() {
+        return PublicPriceList {
+            origin: "local".to_string(),
+            stale: true,
+            produk: local_price_items(conn),
+            warning: Some(
+                "Client belum dikonfigurasi. Atur IP Server atau ganti mode.".to_string(),
+            ),
+            synced_at,
+        };
+    }
+    match server {
+        Some(Ok(payload)) => PublicPriceList {
+            origin: "server".to_string(),
+            stale: false,
+            produk: parse_server_items(&payload),
+            warning: None,
+            synced_at: payload
+                .get("synced_at")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        },
+        Some(Err(error)) => {
+            let produk = local_price_items(conn);
+            let warning = if produk.is_empty() {
+                "Host tidak terjangkau dan belum ada cache.".to_string()
+            } else {
+                error.message
+            };
+            PublicPriceList {
+                origin: "local".to_string(),
+                stale: true,
+                produk,
+                warning: Some(warning),
+                synced_at,
+            }
+        }
+        None => {
+            let produk = local_price_items(conn);
+            let warning = if produk.is_empty() {
+                "Host tidak terjangkau dan belum ada cache.".to_string()
+            } else {
+                "Host tidak terjangkau. Menampilkan cache terakhir.".to_string()
+            };
+            PublicPriceList {
+                origin: "local".to_string(),
+                stale: true,
+                produk,
+                warning: Some(warning),
+                synced_at,
+            }
+        }
+    }
+}
+
+/// Ambil daftar harga untuk Cek Harga: Host bila Client terhubung, selain itu lokal.
+///
+/// Parameters:
+/// - `state`: DB state lokal.
+///
+/// Returns:
+/// - `PublicPriceList` dengan `origin`, `stale`, `produk`, `warning`, `synced_at`.
+/// - `Err(String)` hanya bila snapshot runtime gagal dibaca.
+///
+/// Side effects:
+/// - HTTP GET read-only ke Host (dengan failover endpoint) pada mode Client.
+#[tauri::command]
+pub async fn get_public_price_list(
+    state: State<'_, DbState>,
+) -> Result<PublicPriceList, String> {
+    let runtime = snapshot(&state)?;
+    let is_client = matches!(runtime.mode.as_str(), "client_pc" | "client_mobile");
+    let server = if is_client {
+        match runtime.base_url() {
+            Ok(base_url) => Some(
+                with_failover(None, state.inner(), &runtime, &base_url, |url| async move {
+                    lan_client::fetch_public_catalog(&url).await
+                })
+                .await,
+            ),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(resolve_price_list(&conn, &runtime, server))
 }
 
 /// Cari endpoint alternatif yang sehat setelah endpoint aktif gagal jaringan.
@@ -736,8 +1061,9 @@ pub fn disconnect_monitoring_ws(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_retryable_transport_error;
-    use crate::lan_client::{ClientError, ClientErrorCode};
+    use super::{effective_price, is_retryable_transport_error, resolve_price_list, PublicPriceItem};
+    use crate::lan_client::{ClientError, ClientErrorCode, RuntimeSnapshot};
+    use rusqlite::Connection;
 
     /// Hanya `status == None` yang boleh memicu failover; semua status HTTP tidak.
     #[test]
@@ -755,5 +1081,205 @@ mod tests {
                 "status {status} tidak boleh failover"
             );
         }
+    }
+
+    /// DB uji minimal: tabel `produk` + waktu sinkron katalog.
+    fn test_db(with_product: bool) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE produk (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nama TEXT NOT NULL,
+                sku TEXT,
+                satuan TEXT NOT NULL DEFAULT 'pcs',
+                harga_jual INTEGER NOT NULL DEFAULT 0,
+                harga_diskon INTEGER,
+                diskon_berlaku_sampai TEXT,
+                is_active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_catalog_sync_at TEXT
+            );
+            INSERT INTO app_runtime_config (id, last_catalog_sync_at)
+            VALUES (1, '2026-12-01 10:00:00');",
+        )
+        .unwrap();
+        if with_product {
+            conn.execute(
+                "INSERT INTO produk (nama, sku, harga_jual, harga_diskon, diskon_berlaku_sampai)
+                 VALUES ('Kopi', 'K1', 15000, 12000, '2999-12-31')",
+                [],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    /// Snapshot runtime minimal untuk pengujian murni.
+    fn snapshot_for(mode: &str, endpoints: &[&str]) -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            mode: mode.to_string(),
+            server_ip: None,
+            server_port: 8080,
+            device_id: "dev-uji".to_string(),
+            device_name: "Perangkat Uji".to_string(),
+            device_secret: None,
+            paired_server_name: None,
+            session_token: None,
+            server_endpoints: endpoints.iter().map(|url| url.to_string()).collect(),
+            active_endpoint_url: None,
+            server_instance_id: None,
+        }
+    }
+
+    #[test]
+    fn effective_price_applies_valid_discount_and_handles_expiry() {
+        let today = chrono::Local::now().date_naive();
+        let future = (today + chrono::Days::new(2))
+            .format("%Y-%m-%d")
+            .to_string();
+        let past = (today - chrono::Days::new(2))
+            .format("%Y-%m-%d")
+            .to_string();
+        let today_text = today.format("%Y-%m-%d").to_string();
+
+        assert_eq!(effective_price(15_000, 12_000, Some(&future)), 12_000);
+        assert_eq!(
+            effective_price(15_000, 12_000, Some(&today_text)),
+            12_000,
+            "batas akhir inklusif"
+        );
+        assert_eq!(effective_price(15_000, 12_000, Some(&past)), 15_000);
+        assert_eq!(effective_price(15_000, 12_000, None), 12_000);
+        assert_eq!(effective_price(15_000, 12_000, Some("")), 12_000);
+        assert_eq!(
+            effective_price(15_000, 12_000, Some("bukan-tanggal")),
+            15_000,
+            "format invalid = kedaluwarsa"
+        );
+        assert_eq!(effective_price(15_000, 0, None), 15_000);
+        assert_eq!(effective_price(15_000, 20_000, None), 15_000);
+    }
+
+    #[test]
+    fn resolve_price_list_prefers_server_payload_when_client_has_address() {
+        let conn = test_db(true);
+        let snapshot = snapshot_for("client_pc", &["http://192.168.1.10:8080"]);
+        let payload = serde_json::json!({
+            "synced_at": "2026-12-12T00:00:00Z",
+            "toko": { "nama_toko": "Toko Uji" },
+            "produk": [{
+                "id": 9,
+                "nama": "Dari Host",
+                "sku": null,
+                "skus": [],
+                "satuan": "pcs",
+                "harga_jual": 5000,
+                "harga_diskon": 0,
+                "diskon_berlaku_sampai": null,
+                "harga_efektif": 5000
+            }],
+            "has_more": false
+        });
+
+        let result = resolve_price_list(&conn, &snapshot, Some(Ok(payload)));
+        assert_eq!(result.origin, "server");
+        assert!(!result.stale);
+        assert!(result.warning.is_none());
+        assert_eq!(result.produk.len(), 1);
+        assert_eq!(result.produk[0].nama, "Dari Host");
+        assert_eq!(result.synced_at.as_deref(), Some("2026-12-12T00:00:00Z"));
+    }
+
+    #[test]
+    fn resolve_price_list_falls_back_to_cache_and_reports_warning() {
+        let conn = test_db(true);
+        let snapshot = snapshot_for("client_pc", &["http://192.168.1.10:8080"]);
+
+        let result = resolve_price_list(
+            &conn,
+            &snapshot,
+            Some(Err(ClientError::network("jaringan putus"))),
+        );
+        assert_eq!(result.origin, "local");
+        assert!(result.stale);
+        assert_eq!(result.warning.as_deref(), Some("jaringan putus"));
+        assert_eq!(result.produk.len(), 1, "cache lokal dipakai");
+        assert_eq!(result.produk[0].harga_efektif, 12_000);
+        assert_eq!(result.synced_at.as_deref(), Some("2026-12-01 10:00:00"));
+    }
+
+    #[test]
+    fn resolve_price_list_flags_unconfigured_client() {
+        let conn = test_db(true);
+        let snapshot = snapshot_for("client_pc", &[]);
+        let result = resolve_price_list(&conn, &snapshot, None);
+        assert_eq!(result.origin, "local");
+        assert!(result.stale);
+        assert_eq!(
+            result.warning.as_deref(),
+            Some("Client belum dikonfigurasi. Atur IP Server atau ganti mode.")
+        );
+    }
+
+    #[test]
+    fn resolve_price_list_serves_local_data_for_standalone_and_server() {
+        for mode in ["standalone", "server"] {
+            let conn = test_db(true);
+            let snapshot = snapshot_for(mode, &[]);
+            let result = resolve_price_list(&conn, &snapshot, None);
+            assert_eq!(result.origin, "local", "mode {mode}");
+            assert!(!result.stale, "mode {mode}");
+            assert!(result.warning.is_none(), "mode {mode}");
+            assert_eq!(result.produk.len(), 1, "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn resolve_price_list_reports_empty_cache_when_host_unreachable() {
+        let conn = test_db(false);
+        let snapshot = snapshot_for("client_pc", &["http://192.168.1.10:8080"]);
+        let result = resolve_price_list(
+            &conn,
+            &snapshot,
+            Some(Err(ClientError::network_timeout("timeout"))),
+        );
+        assert!(result.produk.is_empty());
+        assert!(result.stale);
+        assert_eq!(
+            result.warning.as_deref(),
+            Some("Host tidak terjangkau dan belum ada cache.")
+        );
+    }
+
+    #[test]
+    fn parse_server_items_computes_missing_effective_price() {
+        let payload = serde_json::json!({
+            "produk": [{
+                "id": 3,
+                "nama": "Teh",
+                "sku": "T1",
+                "skus": ["T1"],
+                "satuan": "pcs",
+                "harga_jual": 8000,
+                "harga_diskon": 6000,
+                "diskon_berlaku_sampai": null
+            }]
+        });
+        let items = super::parse_server_items(&payload);
+        assert_eq!(items.len(), 1);
+        let expected = PublicPriceItem {
+            id: 3,
+            nama: "Teh".to_string(),
+            sku: Some("T1".to_string()),
+            skus: vec!["T1".to_string()],
+            satuan: "pcs".to_string(),
+            harga_jual: 8000,
+            harga_diskon: 6000,
+            diskon_berlaku_sampai: None,
+            harga_efektif: 6000,
+        };
+        assert_eq!(items[0].harga_efektif, expected.harga_efektif);
     }
 }

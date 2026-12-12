@@ -69,6 +69,21 @@ export const RUNTIME_MODES = [
 ];
 
 /**
+ * Label ringkas untuk pemilih mode di halaman Login.
+ *
+ * Dipisahkan dari `RUNTIME_MODES` karena Login hanya butuh nama pendek
+ * (tanpa sufiks teknis) dan tidak boleh mengubah label halaman /jaringan.
+ * Nilai kunci harus sama dengan `RUNTIME_MODES[].value`.
+ *
+ * @type {Record<string, string>}
+ */
+export const LOGIN_MODE_LABELS = {
+  standalone: "Standalone",
+  server: "Host",
+  client_pc: "Client PC",
+};
+
+/**
  * Filter peran runtime yang tersedia untuk platform tertentu.
  *
  * Parameters:

@@ -543,29 +543,6 @@ function App() {
     );
   }
 
-  if (mode === "client_pc" && (!runtimeConfig.server_ip || (showServerConfig && !currentUser))) {
-    return (
-      <ToastProvider>
-        <ServerConfigModal
-          initialIp={runtimeConfig.server_ip || ""}
-          initialPort={runtimeConfig.server_port || 8080}
-          targetMode="client_pc"
-          isUpdateMode={Boolean(runtimeConfig.server_ip)}
-          allowClose={Boolean(currentUser)}
-          onClose={() => setShowServerConfig(false)}
-          onConnected={() => {
-            setShowServerConfig(false);
-            refreshRuntimeAndUser();
-          }}
-          onResetStandalone={() => {
-            setShowServerConfig(false);
-            refreshRuntimeAndUser();
-          }}
-        />
-      </ToastProvider>
-    );
-  }
-
   // Gate setup awal: hanya desktop. Android memakai panduan + pairing.
   if (!isAndroidOs && runtimeConfig?.setup_completed === false) {
     return (

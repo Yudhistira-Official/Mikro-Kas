@@ -118,6 +118,8 @@ pub struct LanServerState {
     pub bus: Arc<events::LanEventBus>,
     pub registry: Arc<events::WsClientRegistry>,
     pub rate: Arc<auth::RateLimiter>,
+    /// Throttle request endpoint publik (semua request dihitung, bukan hanya gagal).
+    pub public_rate: Arc<auth::RequestThrottle>,
     /// Pengamat percobaan masuk (health/pairing) untuk diagnosis firewall di /jaringan.
     pub inbound: Arc<InboundAttemptTracker>,
     /// Kesalahan terakhir saat menyalakan LAN Server, dibaca halaman /jaringan.
@@ -131,6 +133,7 @@ impl LanServerState {
             bus: Arc::new(events::LanEventBus::new()),
             registry: Arc::new(events::WsClientRegistry::default()),
             rate: Arc::new(auth::RateLimiter::new()),
+            public_rate: Arc::new(auth::RequestThrottle::new()),
             inbound: Arc::new(InboundAttemptTracker::new()),
             last_lan_error: Arc::new(LastLanError::default()),
         }
