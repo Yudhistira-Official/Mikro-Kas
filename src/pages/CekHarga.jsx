@@ -22,6 +22,8 @@ export default function CekHarga({ onBack }) {
     produk: [],
     warning: "",
     synced_at: "",
+    // true bila backend memotong daftar pada batas `limit` (maks 2000).
+    has_more: false,
   });
   const [loading, setLoading] = useState(true);
 
@@ -49,6 +51,7 @@ export default function CekHarga({ onBack }) {
         produk: Array.isArray(result?.produk) ? result.produk : [],
         warning: result?.warning || "",
         synced_at: result?.synced_at || "",
+        has_more: Boolean(result?.has_more),
       });
     } catch (err) {
       console.error("Load harga gagal:", err);
@@ -58,6 +61,7 @@ export default function CekHarga({ onBack }) {
         produk: [],
         warning: String(err?.message || err),
         synced_at: "",
+        has_more: false,
       });
     } finally {
       setLoading(false);
@@ -82,6 +86,11 @@ export default function CekHarga({ onBack }) {
    * - `{ tone, label }`; `tone` memilih warna badge di bawah.
    */
   function priceSourceBadge() {
+    // F5: saat permintaan pertama masih berjalan, `produk` memang kosong —
+    // jangan tampilkan "Tidak tersedia" sebelum backend menjawab.
+    if (loading) {
+      return { tone: "empty", label: "Memuat…" };
+    }
     if (data.produk.length === 0) {
       return { tone: "empty", label: "Tidak tersedia" };
     }
@@ -235,6 +244,32 @@ export default function CekHarga({ onBack }) {
             warning
           </span>
           <span>{data.warning}</span>
+        </div>
+      ) : null}
+
+      {/* F2: backend memotong daftar pada `limit` (maks 2000) → beri tahu operator. */}
+      {data.has_more ? (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "10px",
+            marginBottom: "16px",
+            padding: "10px 16px",
+            borderRadius: "12px",
+            background: "#EFF6FF",
+            border: "1px solid #BFDBFE",
+            color: "#1E40AF",
+            fontSize: "13px",
+          }}
+        >
+          <span className="material-symbols-outlined" style={{ fontSize: "20px" }} aria-hidden="true">
+            filter_alt
+          </span>
+          <span>
+            Sebagian produk tidak ditampilkan (maks 2000). Gunakan pencarian untuk mempersempit.
+          </span>
         </div>
       ) : null}
 

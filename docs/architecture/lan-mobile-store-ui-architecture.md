@@ -123,7 +123,8 @@ flowchart LR
    - `client_pc`: Menonaktifkan Axum server. Transaksi memakai `submit_client_transaction`, katalog di-cache via upsert `ON CONFLICT(id) DO UPDATE`, dan antrean `PENDING_SYNC` disimpan di SQLite lokal.
    - `client_mobile`: Menonaktifkan Axum server. Mengaktifkan alur Pairing QR (`MobilePairing`) -> Login Admin -> Dashboard Monitoring Realtime.
 2. **Keamanan Endpoint:**
-   - Endpoint publik (tanpa Bearer token): hanya `GET /api/health`, `POST /api/pairing/verify`, dan `POST /api/auth/login`.
+   - Endpoint publik (tanpa Bearer token): `GET /api/health`, `POST /api/pairing/verify`, `POST /api/auth/login`, dan `GET /api/catalog/public` (Cek Harga pra-login).
+   - `GET /api/catalog/public` hanya mengembalikan field aman (`id`, `nama`, `sku`, `skus`, `satuan`, `harga_jual`, `harga_diskon`, `diskon_berlaku_sampai`, `harga_efektif`, `toko.nama_toko`, `synced_at`; tanpa `harga_beli`/`stok`/data pelanggan), digerbangi `ensure_setup_completed`, menolak peer non-LAN atau saat tunnel aktif (`403`), dibatasi `120` request/60 detik per IP (`429` + `Retry-After`), dan mengembalikan maksimal `2000` produk dengan `has_more`.
    - Semua endpoint lain (`/api/auth/logout`, `/api/catalog/sync`, `/api/transactions`, `/api/monitoring/*`, `/ws/events`) **wajib** menyertakan header `Authorization: Bearer <token>` (termasuk HTTP Upgrade request `GET /ws/events`; query `?token=` tidak digunakan).
    - Middleware role memverifikasi:
      - `/api/monitoring/*` & `/ws/events` -> hanya role `admin` atau `supervisor`.

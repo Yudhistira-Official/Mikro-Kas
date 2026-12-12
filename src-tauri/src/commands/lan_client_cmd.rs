@@ -47,6 +47,8 @@ pub struct PublicPriceList {
     pub produk: Vec<PublicPriceItem>,
     pub warning: Option<String>,
     pub synced_at: Option<String>,
+    /// True bila daftar terpotong batas (2000) dan masih ada produk lain.
+    pub has_more: bool,
 }
 
 /// Hitung harga final satu produk dengan satu aturan untuk Host dan Client.
@@ -114,13 +116,17 @@ fn local_product_skus(conn: &Connection, produk_id: i64, primary: Option<&str>) 
     skus
 }
 
+/// Batas cache harga lokal (sama dengan batas endpoint publik).
+const LOCAL_PRICE_LIMIT: i64 = 2000;
+
 /// Baca daftar harga dari cache lokal (`produk` aktif, maks 2000).
 fn local_price_items(conn: &Connection) -> Vec<PublicPriceItem> {
-    let mut stmt = match conn.prepare(
+    let sql = format!(
         "SELECT id, nama, sku, satuan, harga_jual, COALESCE(harga_diskon,0),
                 diskon_berlaku_sampai
-         FROM produk WHERE is_active = 1 ORDER BY nama LIMIT 2000",
-    ) {
+         FROM produk WHERE is_active = 1 ORDER BY nama LIMIT {LOCAL_PRICE_LIMIT}"
+    );
+    let mut stmt = match conn.prepare(&sql) {
         Ok(stmt) => stmt,
         Err(_) => return Vec::new(),
     };
@@ -249,19 +255,23 @@ pub(crate) fn resolve_price_list(
     let is_client = matches!(snapshot.mode.as_str(), "client_pc" | "client_mobile");
     let synced_at = cached_synced_at(conn);
     if !is_client {
+        let produk = local_price_items(conn);
         return PublicPriceList {
             origin: "local".to_string(),
             stale: false,
-            produk: local_price_items(conn),
+            has_more: produk.len() as i64 >= LOCAL_PRICE_LIMIT,
+            produk,
             warning: None,
             synced_at,
         };
     }
     if snapshot.all_endpoints().is_empty() {
+        let produk = local_price_items(conn);
         return PublicPriceList {
             origin: "local".to_string(),
             stale: true,
-            produk: local_price_items(conn),
+            has_more: produk.len() as i64 >= LOCAL_PRICE_LIMIT,
+            produk,
             warning: Some(
                 "Client belum dikonfigurasi. Atur IP Server atau ganti mode.".to_string(),
             ),
@@ -272,6 +282,10 @@ pub(crate) fn resolve_price_list(
         Some(Ok(payload)) => PublicPriceList {
             origin: "server".to_string(),
             stale: false,
+            has_more: payload
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             produk: parse_server_items(&payload),
             warning: None,
             synced_at: payload
@@ -289,6 +303,7 @@ pub(crate) fn resolve_price_list(
             PublicPriceList {
                 origin: "local".to_string(),
                 stale: true,
+                has_more: produk.len() as i64 >= LOCAL_PRICE_LIMIT,
                 produk,
                 warning: Some(warning),
                 synced_at,
@@ -304,6 +319,7 @@ pub(crate) fn resolve_price_list(
             PublicPriceList {
                 origin: "local".to_string(),
                 stale: true,
+                has_more: produk.len() as i64 >= LOCAL_PRICE_LIMIT,
                 produk,
                 warning: Some(warning),
                 synced_at,
@@ -1180,12 +1196,13 @@ mod tests {
                 "diskon_berlaku_sampai": null,
                 "harga_efektif": 5000
             }],
-            "has_more": false
+            "has_more": true
         });
 
         let result = resolve_price_list(&conn, &snapshot, Some(Ok(payload)));
         assert_eq!(result.origin, "server");
         assert!(!result.stale);
+        assert!(result.has_more, "has_more dari Host wajib diteruskan");
         assert!(result.warning.is_none());
         assert_eq!(result.produk.len(), 1);
         assert_eq!(result.produk[0].nama, "Dari Host");
@@ -1205,6 +1222,7 @@ mod tests {
         assert_eq!(result.origin, "local");
         assert!(result.stale);
         assert_eq!(result.warning.as_deref(), Some("jaringan putus"));
+        assert!(!result.has_more, "cache 1 item tidak terpotong");
         assert_eq!(result.produk.len(), 1, "cache lokal dipakai");
         assert_eq!(result.produk[0].harga_efektif, 12_000);
         assert_eq!(result.synced_at.as_deref(), Some("2026-12-01 10:00:00"));
@@ -1221,6 +1239,7 @@ mod tests {
             result.warning.as_deref(),
             Some("Client belum dikonfigurasi. Atur IP Server atau ganti mode.")
         );
+        assert!(!result.has_more);
     }
 
     #[test]
@@ -1232,6 +1251,7 @@ mod tests {
             assert_eq!(result.origin, "local", "mode {mode}");
             assert!(!result.stale, "mode {mode}");
             assert!(result.warning.is_none(), "mode {mode}");
+            assert!(!result.has_more, "mode {mode}");
             assert_eq!(result.produk.len(), 1, "mode {mode}");
         }
     }
@@ -1247,6 +1267,7 @@ mod tests {
         );
         assert!(result.produk.is_empty());
         assert!(result.stale);
+        assert!(!result.has_more);
         assert_eq!(
             result.warning.as_deref(),
             Some("Host tidak terjangkau dan belum ada cache.")

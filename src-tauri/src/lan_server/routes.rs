@@ -13,6 +13,7 @@ use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 /// Payload `/api/health` (tanpa daftar antarmuka/log inbound agar tidak bocor ke LAN).
@@ -491,27 +492,45 @@ pub(crate) const PUBLIC_CATALOG_MAX_LIMIT: i64 = 2000;
 ///
 /// Returns:
 /// - `Vec<String>` unik; selalu array (kosong bila produk tanpa SKU).
-fn product_skus(conn: &Connection, produk_id: i64, primary: Option<&str>) -> Vec<String> {
-    let mut skus: Vec<String> = Vec::new();
-    if crate::db::column_exists(conn, "produk_sku", "sku") {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT sku FROM produk_sku WHERE produk_id = ?1 ORDER BY is_primary DESC, id ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![produk_id], |row| row.get::<_, String>(0)) {
-                for sku in rows.flatten() {
-                    if !skus.iter().any(|existing| existing == &sku) {
-                        skus.push(sku);
-                    }
-                }
-            }
+/// Ambil semua SKU/barcode untuk sekumpulan produk dalam SATU query.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite.
+/// - `produk_ids`: id produk pada halaman ini.
+///
+/// Returns:
+/// - `HashMap<produk_id, Vec<sku>>` terurut `is_primary DESC, id ASC`; id tanpa
+///   baris tidak muncul (pemanggil memakai fallback SKU utama).
+fn load_skus_for_products(conn: &Connection, produk_ids: &[i64]) -> HashMap<i64, Vec<String>> {
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    if produk_ids.is_empty() {
+        return map;
+    }
+    let placeholders = (1..=produk_ids.len())
+        .map(|index| format!("?{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT produk_id, sku FROM produk_sku WHERE produk_id IN ({placeholders})
+         ORDER BY produk_id, is_primary DESC, id ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return map;
+    };
+    let Ok(rows) =
+        stmt.query_map(rusqlite::params_from_iter(produk_ids.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+    else {
+        return map;
+    };
+    for (produk_id, sku) in rows.flatten() {
+        let list = map.entry(produk_id).or_default();
+        if !list.iter().any(|existing| existing == &sku) {
+            list.push(sku);
         }
     }
-    if skus.is_empty() {
-        if let Some(primary) = primary.map(str::trim).filter(|value| !value.is_empty()) {
-            skus.push(primary.to_string());
-        }
-    }
-    skus
+    map
 }
 
 /// Payload `GET /api/catalog/public` dengan batas default.
@@ -555,10 +574,30 @@ pub(crate) fn public_price_list_payload_with_limit(
     )?;
     let has_more = rows.len() as i64 > limit;
     let mut items: Vec<Value> = rows.into_iter().take(limit as usize).collect();
+    // Cek keberadaan tabel SEKALI per payload (bukan per baris) lalu ambil semua
+    // SKU dalam satu query agar tidak N+1 di dalam mutex DB.
+    let sku_map = if crate::db::column_exists(conn, "produk_sku", "sku") {
+        let produk_ids: Vec<i64> = items
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_i64))
+            .collect();
+        load_skus_for_products(conn, &produk_ids)
+    } else {
+        HashMap::new()
+    };
     for item in items.iter_mut() {
         let produk_id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
         let primary = item.get("sku").and_then(Value::as_str).map(str::to_string);
-        let skus = product_skus(conn, produk_id, primary.as_deref());
+        let mut skus = sku_map.get(&produk_id).cloned().unwrap_or_default();
+        if skus.is_empty() {
+            if let Some(primary) = primary
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                skus.push(primary.to_string());
+            }
+        }
         let harga_jual = item.get("harga_jual").and_then(Value::as_i64).unwrap_or(0);
         let harga_diskon = item.get("harga_diskon").and_then(Value::as_i64).unwrap_or(0);
         let sampai = item

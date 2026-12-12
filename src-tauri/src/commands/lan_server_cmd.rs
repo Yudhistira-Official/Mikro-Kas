@@ -581,6 +581,11 @@ pub(crate) fn guard_mode_change(
         .map_err(|e| e.to_string())?;
     // DB sangat lama tanpa kolom setup_completed: anggap sudah setup (aman).
     let (current, setup_completed) = row.unwrap_or_else(|| ("standalone".to_string(), 1));
+    // Re-apply mode yang sama (mis. retry `server` dengan port baru) bukan
+    // masuk/keluar Host, jadi tidak boleh butuh admin (first-run bind-recovery).
+    if target == current {
+        return Ok(());
+    }
     let touches_host = target == "server" || current == "server";
     if !touches_host || setup_completed == 0 {
         return Ok(());
@@ -1716,6 +1721,21 @@ mod tests {
         assert!(
             guard_mode_change(&conn, &anonymous(), "server").is_ok(),
             "first-run semua mode boleh lewat wizard"
+        );
+    }
+
+    #[test]
+    fn guard_mode_change_allows_reapplying_same_host_mode_without_admin() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+        conn.execute(
+            "UPDATE app_runtime_config SET setup_completed = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            guard_mode_change(&conn, &anonymous(), "server").is_ok(),
+            "retry mode server (mis. port baru) bukan masuk/keluar Host"
         );
     }
 }
