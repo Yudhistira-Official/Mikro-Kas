@@ -348,6 +348,9 @@ pub struct RuntimeConfig {
     pub tunnel_mode: String,
     /// True bila token tunnel tersimpan; token mentah TIDAK pernah dikirim ke JS.
     pub has_tunnel_token: bool,
+    /// True bila Host harus mulai di tray (tanpa jendela utama) pada boot berikutnya.
+    /// Berlaku setelah aplikasi dijalankan ulang; tray proses berjalan tidak berubah.
+    pub headless_enabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -428,13 +431,20 @@ pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, St
     } else {
         "0"
     };
+    // Kolom headless hanya ada setelah toggle /jaringan pernah disimpan (DB lama: false).
+    let headless_flag = if db::column_exists(conn, "app_runtime_config", "headless_enabled") {
+        "headless_enabled != 0"
+    } else {
+        "0"
+    };
     let query = format!(
         "SELECT mode, server_port, server_ip, device_id, device_name, paired_server_name,
                 last_catalog_sync_at, session_expires_at,
                 device_secret IS NOT NULL AND TRIM(device_secret) <> '',
                 session_token IS NOT NULL AND TRIM(session_token) <> '', setup_completed,
                 onboarding_tutorial_completed, setup_checklist_dismissed,
-                {active_url}, {endpoints_json}, {remote_url}, {tunnel_mode}, {tunnel_token_flag}
+                {active_url}, {endpoints_json}, {remote_url}, {tunnel_mode}, {tunnel_token_flag},
+                {headless_flag}
          FROM app_runtime_config WHERE id = 1"
     );
     conn.query_row(
@@ -475,6 +485,7 @@ pub(crate) fn read_runtime_config(conn: &Connection) -> Result<RuntimeConfig, St
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| "off".to_string()),
                 has_tunnel_token: row.get::<_, i64>(17)? != 0,
+                headless_enabled: row.get::<_, i64>(18)? != 0,
             })
         },
     )
@@ -1825,6 +1836,21 @@ mod tests {
         assert!(config.has_tunnel_token);
         let serialized = serde_json::to_value(&config).unwrap();
         assert!(serialized.get("tunnel_token").is_none(), "token tidak boleh bocor ke JS");
+    }
+
+    #[test]
+    fn read_runtime_config_headless_flag_defaults_false_and_reads_column() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+
+        // DB lama tanpa kolom `headless_enabled`: dibaca false, bukan error.
+        assert!(!read_runtime_config(&conn).unwrap().headless_enabled);
+
+        set_headless_enabled_db(&conn, true).unwrap();
+        assert!(read_runtime_config(&conn).unwrap().headless_enabled);
+
+        set_headless_enabled_db(&conn, false).unwrap();
+        assert!(!read_runtime_config(&conn).unwrap().headless_enabled);
     }
 
     #[test]

@@ -224,6 +224,26 @@ Atau dapat mendownload melalui [Releases](https://github.com/Yudhistira-Official
 2. Login memakai akun yang tersedia di Server. Pengaturan toko, PPN, penomoran, dan user bersifat **Dikelola oleh Server**; printer dan scanner tetap diatur lokal melalui **Pengaturan → Sistem**.
 3. Bila Server tidak terjangkau, panel **Server tidak terjangkau** menawarkan pemeriksaan alamat IP/Port baru. **Reset Konfigurasi Perangkat** hanya boleh dipakai setelah transaksi lokal selesai tersinkron, kecuali pengguna secara eksplisit memilih untuk membuangnya.
 
+### Host di Tray (Headless) dan CLI
+
+Host dapat berjalan tanpa jendela utama; Server Kasir tetap melayani Client dari system tray.
+
+- **Dari aplikasi:** buka **Pengaturan → Jaringan & Perangkat → Server Kasir**, aktifkan **Jalankan Host di tray (headless)**, lalu jalankan ulang aplikasi. Menutup jendela tidak mematikan proses; menu tray menyediakan **Tampilkan MikroKas**, **Mulai Server**, **Hentikan Server**, dan **Keluar**.
+- **Dari baris perintah:** jalankan `mikrokas --headless` (alias `--tray`).
+
+CLI `mikrokas-host` mengontrol Host yang sedang berjalan lewat endpoint lokal `127.0.0.1` bertoken:
+
+```bash
+mikrokas-host start             # nyalakan Server; bila aplikasi belum jalan, jalankan mode headless
+mikrokas-host start --port 8080
+mikrokas-host status [--json]   # status server + alamat LAN/online
+mikrokas-host qr [--ascii]      # QR pairing HP Android (berlaku 5 menit)
+mikrokas-host qr --png qr.png   # simpan QR sebagai berkas PNG
+mikrokas-host stop              # hentikan Server; aplikasi tetap hidup
+```
+
+CLI **tidak pernah membuka atau menulis database**: semua aksi dikirim ke aplikasi lewat endpoint kontrol lokal. Satu-satunya penulisan adalah token pairing sementara saat `qr` diminta — sama seperti tombol **Buat / Perbarui QR** di aplikasi; data toko, produk, dan transaksi tidak berubah.
+
 ## Struktur Project
 
 ```text

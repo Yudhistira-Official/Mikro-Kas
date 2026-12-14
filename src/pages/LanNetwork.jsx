@@ -325,6 +325,11 @@ export default function LanNetwork() {
   // `null` berarti perbaikan otomatis belum dicoba pada sesi ini.
   const [firewallFix, setFirewallFix] = useState(null);
   const [firewallBusy, setFirewallBusy] = useState(false);
+  // Penyimpanan toggle "Jalankan Host di tray (headless)" sedang berjalan.
+  const [headlessBusy, setHeadlessBusy] = useState(false);
+  // Nilai optimistis toggle headless: `null` = ikuti `config.headless_enabled` dari backend.
+  // Mencegah checkbox terlihat kembali ke nilai lama selama IPC berjalan.
+  const [headlessPending, setHeadlessPending] = useState(null);
 
   // Sinkronkan pilihan radio dengan mode tunnel yang tersimpan setelah load/save.
   useEffect(() => {
@@ -511,6 +516,44 @@ export default function LanNetwork() {
       await loadAll();
     } finally {
       setBusy(false);
+    }
+  };
+
+  /**
+   * Simpan toggle "Jalankan Host di tray (headless)" ke backend.
+   *
+   * Parameters:
+   * - `enabled`: nilai checkbox baru.
+   *
+   * Returns:
+   * - Promise<void>.
+   *
+   * Side effects:
+   * - Menulis `app_runtime_config.headless_enabled` lewat IPC `set_headless_enabled`.
+   * - Memancarkan `runtime-config-changed` agar `App.jsx` memuat ulang konfigurasi,
+   *   lalu `loadAll()` menyegarkan nilai checkbox dari backend.
+   * - Tray proses yang sedang berjalan tidak berubah: nilai baru berlaku setelah
+   *   aplikasi dijalankan ulang (dijelaskan pada teks bantuan di UI).
+   */
+  const handleToggleHeadless = async (enabled) => {
+    setHeadlessBusy(true);
+    setHeadlessPending(enabled);
+    try {
+      await invoke("set_headless_enabled", { enabled });
+      window.dispatchEvent(new Event("runtime-config-changed"));
+      addToast(
+        enabled
+          ? "Host akan berjalan di tray setelah aplikasi dijalankan ulang"
+          : "Host akan menampilkan jendela setelah aplikasi dijalankan ulang",
+        "success",
+      );
+      await loadAll();
+    } catch (err) {
+      addToast(`Gagal menyimpan pengaturan tray: ${err}`, "error");
+    } finally {
+      // Kembali mengikuti nilai tersimpan (config baru bila sukses, nilai lama bila gagal).
+      setHeadlessPending(null);
+      setHeadlessBusy(false);
     }
   };
 
@@ -998,6 +1041,28 @@ export default function LanNetwork() {
                   </button>
                 </div>
                 {busy && busyReason}
+
+                {/* Host di tray (design §4.3/§7.7): nilai baru berlaku setelah restart. */}
+                <label className="lan-remote-mode">
+                  <input
+                    type="checkbox"
+                    className="lan-remote-mode-radio"
+                    checked={headlessPending ?? Boolean(config?.headless_enabled)}
+                    onChange={(e) => handleToggleHeadless(e.target.checked)}
+                    disabled={busy || headlessBusy}
+                    aria-describedby="lan-headless-help"
+                  />
+                  <span className="lan-remote-mode-copy">
+                    <strong>Jalankan Host di tray (headless)</strong>
+                    <span id="lan-headless-help">
+                      Berlaku setelah aplikasi dijalankan ulang. Server tetap berjalan saat jendela
+                      ditutup; tray menyediakan Mulai/Hentikan/Keluar.
+                    </span>
+                  </span>
+                </label>
+                {headlessBusy && (
+                  <p className="text-label-md lan-card__hint">Menyimpan pengaturan tray…</p>
+                )}
 
                 <details className="lan-details">
                   <summary>
