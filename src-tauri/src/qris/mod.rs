@@ -77,6 +77,12 @@ pub fn konversi_ke_dinamis(qris_statis: &str, nominal: u64) -> Result<String, Qr
 }
 
 /// Generate QR code image sebagai base64-encoded PNG
+///
+/// Skala modul 6 px (default crate 8 px) membuat PNG ~70% ukuran sebelumnya —
+/// cukup untuk `mikrokas-host qr --png` tanpa mengubah payload. 6 px/modul masih
+/// jauh di atas ambang pindai (>= 4 px/modul) untuk layar maupun cetak kecil.
+const PNG_MODULE_PIXELS: u32 = 6;
+
 pub fn generate_qr_image_base64(data: &str) -> Result<String, QrisError> {
     use base64::Engine as _;
     use image::Luma;
@@ -84,7 +90,11 @@ pub fn generate_qr_image_base64(data: &str) -> Result<String, QrisError> {
 
     let code = QrCode::new(data.as_bytes()).map_err(|e| QrisError::QrGenError(e.to_string()))?;
 
-    let img = code.render::<Luma<u8>>().quiet_zone(true).build();
+    let img = code
+        .render::<Luma<u8>>()
+        .module_dimensions(PNG_MODULE_PIXELS, PNG_MODULE_PIXELS)
+        .quiet_zone(true)
+        .build();
     let mut buf = std::io::Cursor::new(Vec::new());
     img.write_to(&mut buf, image::ImageFormat::Png)
         .map_err(|e| QrisError::QrGenError(e.to_string()))?;

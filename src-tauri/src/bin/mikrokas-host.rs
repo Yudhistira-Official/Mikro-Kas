@@ -11,6 +11,9 @@
 //! mikrokas-host stop
 //! mikrokas-host status [--json]
 //! mikrokas-host qr [--png <path>] [--ascii]
+//! mikrokas-host tunnel status
+//! mikrokas-host tunnel start --mode quick|named|custom [--url URL] [--token TOKEN]
+//! mikrokas-host tunnel stop
 //! ```
 //!
 //! Tanpa argumen CLI membuka TUI layar penuh (raw mode + alternate screen,
@@ -18,7 +21,8 @@
 //! skrip: exit code dan output tidak berubah.
 //!
 //! Parsing arg manual, HTTP memakai `std::net::TcpStream` + `serde_json`, QR
-//! terminal memakai crate `qr2term` (blok setengah Unicode + warna terbalik).
+//! terminal memakai `qrcode` (EC level `L`) yang digambar ulang lewat renderer
+//! `qr2term` (blok setengah Unicode + warna terbalik).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -68,10 +72,29 @@ enum Command {
     Stop,
     Status { json: bool },
     Qr { png: Option<PathBuf>, ascii: bool },
+    Tunnel { action: TunnelAction },
     /// Tanpa argumen perintah: TUI layar penuh. `tray` diteruskan ke spawn
     /// supaya `mikrokas-host --tray` tetap memilih tray saat mulai dari menu.
     Tui { tray: bool },
     Help,
+}
+
+/// Aksi subperintah `tunnel` (`tunnel status|start|stop`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TunnelAction {
+    /// `tunnel status`: baca `GET /tunnel` (read-only).
+    Status,
+    /// `tunnel start`: simpan konfigurasi + jalankan tunnel lewat `/tunnel/start`.
+    Start {
+        /// `quick` | `named` | `custom`.
+        mode: String,
+        /// URL untuk mode `named`/`custom`.
+        url: Option<String>,
+        /// Token named tunnel (opsional; token tersimpan dipertahankan bila kosong).
+        token: Option<String>,
+    },
+    /// `tunnel stop`: hentikan proses cloudflared lewat `/tunnel/stop`.
+    Stop,
 }
 
 /// Hasil parsing argumen: satu perintah + override file kontrol opsional.
@@ -95,9 +118,13 @@ struct Cli {
 /// Side effects: tidak ada (murni), sehingga mudah diuji.
 fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut name: Option<String> = None;
+    let mut subcommand: Option<String> = None;
     let mut control_file: Option<PathBuf> = None;
     let mut port: Option<u16> = None;
     let mut png: Option<PathBuf> = None;
+    let mut mode: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut token: Option<String> = None;
     let mut json = false;
     let mut tray = false;
     let mut ascii = false;
@@ -112,6 +139,9 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
             }
             "--port" => port = Some(parse_port(&take_value(args, &mut index, arg)?)?),
             "--png" => png = Some(PathBuf::from(take_value(args, &mut index, arg)?)),
+            "--mode" => mode = Some(take_value(args, &mut index, arg)?),
+            "--url" => url = Some(take_value(args, &mut index, arg)?),
+            "--token" => token = Some(take_value(args, &mut index, arg)?),
             "--json" => json = true,
             "--tray" => tray = true,
             "--ascii" => ascii = true,
@@ -119,10 +149,14 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
                 return Err(format!("opsi tidak dikenal: {flag}"));
             }
             other => {
-                if name.is_some() {
+                // Kata kedua hanya sah sebagai subperintah `tunnel`.
+                if name.is_none() {
+                    name = Some(other.to_string());
+                } else if name.as_deref() == Some("tunnel") && subcommand.is_none() {
+                    subcommand = Some(other.to_string());
+                } else {
                     return Err(format!("perintah ganda: {other}"));
                 }
-                name = Some(other.to_string());
             }
         }
         index += 1;
@@ -133,28 +167,111 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     let command = match name.as_deref() {
         None => Command::Tui { tray },
         Some("help") => Command::Help,
-        Some("start") => Command::Start { port, tray },
+        Some("start") => {
+            if mode.is_some() || url.is_some() || token.is_some() {
+                return Err("perintah `start` tidak menerima --mode/--url/--token".to_string());
+            }
+            Command::Start { port, tray }
+        }
         Some("stop") => {
-            if json || tray || ascii || png.is_some() || port.is_some() {
+            if json || tray || ascii || png.is_some() || port.is_some() || mode.is_some() || url.is_some() || token.is_some() {
                 return Err("perintah `stop` tidak menerima opsi tambahan".to_string());
             }
             Command::Stop
         }
         Some("status") => {
-            if tray || ascii || png.is_some() || port.is_some() {
+            if tray || ascii || png.is_some() || port.is_some() || mode.is_some() || url.is_some() || token.is_some() {
                 return Err("perintah `status` hanya menerima --json".to_string());
             }
             Command::Status { json }
         }
         Some("qr") => {
-            if json || tray || port.is_some() {
+            if json || tray || port.is_some() || mode.is_some() || url.is_some() || token.is_some() {
                 return Err("perintah `qr` hanya menerima --png dan --ascii".to_string());
             }
             Command::Qr { png, ascii }
         }
+        Some("tunnel") => {
+            if json || tray || ascii || png.is_some() || port.is_some() {
+                return Err("perintah `tunnel` tidak menerima opsi tersebut".to_string());
+            }
+            Command::Tunnel {
+                action: parse_tunnel_action(subcommand.as_deref(), mode, url, token)?,
+            }
+        }
         Some(other) => return Err(format!("perintah tidak dikenal: {other}")),
     };
     Ok(Cli { command, control_file })
+}
+
+/// Susun aksi `tunnel` dari subperintah + opsinya (murni, mudah diuji).
+///
+/// Parameters:
+/// - `sub`: kata setelah `tunnel` (`status`/`start`/`stop`).
+/// - `mode`, `url`, `token`: nilai `--mode`/`--url`/`--token` (jika ada).
+///
+/// Returns:
+/// - `Ok(TunnelAction)` bila kombinasi valid; `start` wajib punya `--mode`,
+///   dan `named`/`custom` wajib punya `--url`.
+/// - `Err(String)` untuk subperintah tidak dikenal atau opsi berlebih.
+fn parse_tunnel_action(
+    sub: Option<&str>,
+    mode: Option<String>,
+    url: Option<String>,
+    token: Option<String>,
+) -> Result<TunnelAction, String> {
+    match sub {
+        Some("status") => {
+            if mode.is_some() || url.is_some() || token.is_some() {
+                return Err("`tunnel status` tidak menerima --mode/--url/--token".to_string());
+            }
+            Ok(TunnelAction::Status)
+        }
+        Some("stop") => {
+            if mode.is_some() || url.is_some() || token.is_some() {
+                return Err("`tunnel stop` tidak menerima --mode/--url/--token".to_string());
+            }
+            Ok(TunnelAction::Stop)
+        }
+        Some("start") => {
+            let mode = mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    "`tunnel start` membutuhkan --mode quick|named|custom".to_string()
+                })?
+                .to_ascii_lowercase();
+            validate_tunnel_mode(&mode)?;
+            let url = url
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let token = token
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            if tunnel_mode_needs_url(&mode) && url.is_none() {
+                return Err(format!("mode {mode} membutuhkan --url"));
+            }
+            Ok(TunnelAction::Start { mode, url, token })
+        }
+        Some(other) => Err(format!("subperintah tunnel tidak dikenal: {other}")),
+        None => Err("`tunnel` membutuhkan subperintah: status|start|stop".to_string()),
+    }
+}
+
+/// Validasi mode tunnel yang bisa dijalankan (`off` bukan aksi start).
+fn validate_tunnel_mode(mode: &str) -> Result<(), String> {
+    match mode {
+        "quick" | "named" | "custom" => Ok(()),
+        other => Err(format!(
+            "mode tunnel tidak valid: {other}. Pilih quick, named, atau custom."
+        )),
+    }
+}
+
+/// True bila mode membutuhkan `--url` (`named`/`custom`).
+fn tunnel_mode_needs_url(mode: &str) -> bool {
+    matches!(mode, "named" | "custom")
 }
 
 /// Ambil nilai opsi yang membutuhkan argumen berikutnya, lalu majukan `index`.
@@ -764,6 +881,116 @@ fn cmd_status<W: Write>(out: &mut W, path: &Path, json: bool) -> Result<(), Stri
     Ok(())
 }
 
+/// Path control endpoint untuk status tunnel (`GET`).
+const TUNNEL_STATUS_PATH: &str = "/tunnel";
+
+/// Path control endpoint untuk menghentikan tunnel (`POST`).
+const TUNNEL_STOP_PATH: &str = "/tunnel/stop";
+
+/// Path `POST /tunnel/start` dengan query ter-encode.
+///
+/// Parameters:
+/// - `mode`: `quick` | `named` | `custom`.
+/// - `url`, `token`: hanya disertakan bila diisi.
+///
+/// Returns:
+/// - `String` path + query siap dikirim ke control endpoint.
+///
+/// Side effects: tidak ada (murni).
+fn tunnel_start_path(mode: &str, url: Option<&str>, token: Option<&str>) -> String {
+    let mut path = format!("/tunnel/start?mode={}", encode_query_value(mode));
+    if let Some(url) = url {
+        path.push_str(&format!("&url={}", encode_query_value(url)));
+    }
+    if let Some(token) = token {
+        path.push_str(&format!("&token={}", encode_query_value(token)));
+    }
+    path
+}
+
+/// Percent-encode satu nilai query (RFC 3986 unreserved dibiarkan).
+///
+/// Token tunnel/URL HTTPS bisa memuat `:` `/` `+`, yang wajib di-encode agar
+/// query axum tidak terpotong. Hanya karakter unreserved dibiarkan apa adanya.
+fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// `tunnel`: baca/ganti status remote tunnel lewat control endpoint.
+///
+/// Parameters:
+/// - `out`: tujuan output (stdout CLI atau buffer TUI).
+/// - `path`: path `host_control.json`.
+/// - `action`: aksi `status`/`start`/`stop`.
+///
+/// Returns:
+/// - `Ok(())` bila endpoint menjawab 200 (status dicetak ke `out`).
+/// - `Err(String)` pesan actionable (aplikasi mati, mode/URL ditolak, dll).
+///
+/// Side effects: `start` menulis konfigurasi tunnel (bukan data toko) dan
+/// menjalankan cloudflared di server; `stop` mematikan proses tunnel.
+fn cmd_tunnel<W: Write>(out: &mut W, path: &Path, action: TunnelAction) -> Result<(), String> {
+    let control = read_control_file(path)?;
+    let (method, request_path) = match &action {
+        TunnelAction::Status => ("GET", TUNNEL_STATUS_PATH.to_string()),
+        TunnelAction::Stop => ("POST", TUNNEL_STOP_PATH.to_string()),
+        TunnelAction::Start { mode, url, token } => (
+            "POST",
+            tunnel_start_path(mode, url.as_deref(), token.as_deref()),
+        ),
+    };
+    let response = http_request(control.port, method, &request_path, &control.token)?;
+    let value = ensure_success(&response)?;
+    print_tunnel_status(out, &value)
+}
+
+/// Tampilkan payload `/tunnel` dalam format mudah dibaca.
+fn print_tunnel_status<W: Write>(out: &mut W, tunnel: &Value) -> Result<(), String> {
+    let write = |out: &mut W, line: String| -> Result<(), String> {
+        writeln!(out, "{line}").map_err(|e| format!("gagal menulis output: {e}"))
+    };
+    let mode = tunnel
+        .get("tunnel_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    let running = tunnel
+        .get("running")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_token = tunnel
+        .get("has_token")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    write(out, "MikroKas Tunnel".to_string())?;
+    write(
+        out,
+        format!("Status  : {}", if running { "AKTIF" } else { "NONAKTIF" }),
+    )?;
+    write(out, format!("Mode    : {mode}"))?;
+    match tunnel.get("url").and_then(Value::as_str) {
+        Some(url) => write(out, format!("URL     : {url}"))?,
+        None => write(out, "URL     : -".to_string())?,
+    }
+    write(
+        out,
+        format!(
+            "Token   : {}",
+            if has_token { "tersimpan" } else { "belum ada" }
+        ),
+    )?;
+    Ok(())
+}
+
 /// Ambil payload `GET /status` sebagai JSON.
 ///
 /// Dipakai `cmd_status`, `print_started`, dan header TUI agar ketiganya
@@ -909,12 +1136,24 @@ fn print_qr_info<W: Write>(out: &mut W, qr: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Render `payload_json` menjadi QR terminal memakai crate `qr2term`.
+/// Lebar quiet zone terminal (modul) di kiri/kanan/atas/bawah QR.
 ///
-/// qr2term menggambar dua baris modul per baris teks memakai blok setengah
-/// (`▄`) dengan warna terbalik (ANSI). Blok bawah itu tidak menyisakan celah
-/// antar baris, sehingga pola QR menyambung dan scan di Windows
-/// Terminal/PowerShell/CMD — berbeda dengan grid kotak kecil versi lama.
+/// Standar menyarankan 4, tetapi 2 sudah dipakai `qr2term` dan terbukti terpindai
+/// di terminal; 2 modul menghemat 4 kolom dibanding quiet zone standar.
+const TERMINAL_QUIET_ZONE_MODULES: usize = 2;
+
+/// Render `payload_json` menjadi QR terminal yang lebih ringkas.
+///
+/// Dua perubahan dibanding `qr2term::generate_qr_string`:
+/// - EC level `L` (qr2term memakai default `M`). Untuk payload pairing yang sama,
+///   versi QR turun 1-2 tingkat sehingga grid modul lebih kecil; koreksi galat `L`
+///   cukup untuk layar (bukan media cetak).
+/// - Matriks dirender sendiri lewat `qr2term::matrix::Matrix` + quiet zone 2
+///   modul, sehingga lebar = modul QR + 4 kolom.
+///
+/// Renderer `qr2term` yang sama dipakai untuk menggambar (blok setengah `▄` +
+/// warna terbalik), jadi pola yang terbukti terpindai di Windows
+/// Terminal/PowerShell/CMD tidak berubah.
 ///
 /// Parameters:
 /// - `payload`: string yang dikodekan menjadi QR (payload pairing dari `/qr`).
@@ -923,16 +1162,29 @@ fn print_qr_info<W: Write>(out: &mut W, qr: &Value) -> Result<(), String> {
 /// - `Ok(String)` QR multi-baris berisi escape ANSI, siap dicetak apa adanya.
 /// - `Err(String)` pesan actionable bila payload tidak bisa dikodekan.
 ///
-/// Side effects: tidak ada; string dikembalikan, pencetakan ditangani pemanggil
-/// lewat writer `out` (CLI maupun buffer TUI).
+/// Side effects: tidak ada; pencetakan ditangani pemanggil lewat writer `out`.
 fn render_terminal_qr(payload: &str) -> Result<String, String> {
-    qr2term::generate_qr_string(payload.as_bytes()).map_err(|error| {
-        format!(
-            "QR pairing gagal dibuat: {error} (payload {} byte). Pastikan `payload_json` \
-             dari endpoint /qr valid; mulai ulang server lalu coba lagi.",
-            payload.len()
-        )
-    })
+    use qrcode::{EcLevel, QrCode};
+    use qr2term::matrix::Matrix;
+    use qr2term::render::{QrLight, Renderer};
+
+    let code = QrCode::with_error_correction_level(payload.as_bytes(), EcLevel::L).map_err(
+        |error| {
+            format!(
+                "QR pairing gagal dibuat: {error} (payload {} byte). Pastikan `payload_json` \
+                 dari endpoint /qr valid; mulai ulang server lalu coba lagi.",
+                payload.len()
+            )
+        },
+    )?;
+    let mut matrix = Matrix::new(code.to_colors());
+    matrix.surround(TERMINAL_QUIET_ZONE_MODULES, QrLight);
+
+    let mut buffer: Vec<u8> = Vec::new();
+    Renderer::default()
+        .render(&matrix, &mut buffer)
+        .map_err(|error| format!("gagal merender QR terminal: {error}"))?;
+    String::from_utf8(buffer).map_err(|error| format!("QR terminal bukan UTF-8: {error}"))
 }
 
 /// Cetak bantuan singkat.
@@ -945,8 +1197,11 @@ fn print_help() {
     println!("  mikrokas-host stop");
     println!("  mikrokas-host status [--json]");
     println!("  mikrokas-host qr [--png <path>] [--ascii]");
+    println!("  mikrokas-host tunnel status");
+    println!("  mikrokas-host tunnel start --mode quick|named|custom [--url URL] [--token TOKEN]");
+    println!("  mikrokas-host tunnel stop");
     println!();
-    println!("TUI: panah atas/bawah pilih, Enter jalankan, 1-5 aksi, r segarkan, q keluar.");
+    println!("TUI: panah atas/bawah pilih, Enter jalankan, 1-6 aksi, r segarkan, q keluar.");
     println!("Mode headless: server berjalan di tray; antarmuka di terminal (TUI).");
     println!("Opsi global:");
     println!("  --control-file <path>  pakai file kontrol lain (uji/manual)");
@@ -958,21 +1213,26 @@ fn print_help() {
 // ---------------------------------------------------------------------------
 
 /// Item menu berurutan; indeks sama dengan aksi di [`MENU_ACTIONS`].
-const MENU_ITEMS: [&str; 5] = [
+///
+/// `Keluar` sengaja tetap di nomor 5 agar pintasan `5` tidak berubah; `Tunnel`
+/// ditambahkan sebagai item ke-6 sesuai menu baru.
+const MENU_ITEMS: [&str; 6] = [
     "Mulai server",
     "Hentikan server",
     "Status",
     "QR pairing",
     "Keluar",
+    "Tunnel",
 ];
 
 /// Aksi untuk tiap item menu (indeks sejajar [`MENU_ITEMS`]).
-const MENU_ACTIONS: [TuiAction; 5] = [
+const MENU_ACTIONS: [TuiAction; 6] = [
     TuiAction::Start,
     TuiAction::Stop,
     TuiAction::Status,
     TuiAction::Qr,
     TuiAction::Exit,
+    TuiAction::Tunnel,
 ];
 
 /// Pilihan menu / aksi yang bisa dijalankan TUI.
@@ -983,6 +1243,8 @@ enum TuiAction {
     Status,
     Qr,
     Exit,
+    /// Buka submenu tunnel (status/start quick/start named/start custom/stop).
+    Tunnel,
     Invalid,
 }
 
@@ -1013,6 +1275,7 @@ fn parse_menu_choice(line: &str) -> TuiAction {
         "3" => TuiAction::Status,
         "4" => TuiAction::Qr,
         "5" | "q" | "quit" => TuiAction::Exit,
+        "6" => TuiAction::Tunnel,
         _ => TuiAction::Invalid,
     }
 }
@@ -1025,6 +1288,7 @@ fn action_index(action: TuiAction) -> Option<usize> {
         TuiAction::Status => Some(2),
         TuiAction::Qr => Some(3),
         TuiAction::Exit => Some(4),
+        TuiAction::Tunnel => Some(5),
         TuiAction::Invalid => None,
     }
 }
@@ -1128,6 +1392,27 @@ fn render_tui_header(status: Option<&Value>, error: Option<&str>) -> String {
     {
         out.push_str(&format!("           - {endpoint}\n"));
     }
+    // Tunnel (mode/URL) dari DTO `LanServerStatusView.tunnel` bila ada.
+    if let Some(tunnel) = status.get("tunnel") {
+        let tunnel_mode = tunnel
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("off");
+        let tunnel_status = tunnel
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("stopped");
+        if tunnel_mode != "off" || tunnel_status == "running" {
+            out.push_str(&format!("Tunnel   : {tunnel_mode} ({tunnel_status})\n"));
+            let tunnel_url = tunnel
+                .get("public_url")
+                .and_then(Value::as_str)
+                .or_else(|| tunnel.get("remote_url").and_then(Value::as_str));
+            if let Some(url) = tunnel_url {
+                out.push_str(&format!("           {url}\n"));
+            }
+        }
+    }
     if let Some(error) = error {
         out.push_str(&format!("Error    : {error}\n"));
     }
@@ -1155,7 +1440,7 @@ fn render_tui_frame(state: &TuiState, selected: usize) -> Vec<(String, bool)> {
 
     lines.push((String::new(), false));
     lines.push((
-        "Panah Atas/Bawah pilih | Enter jalankan | 1-5 aksi | r segarkan | q keluar"
+        "Panah Atas/Bawah pilih | Enter jalankan | 1-6 aksi | r segarkan | q keluar"
             .to_string(),
         false,
     ));
@@ -1289,6 +1574,8 @@ fn run_tui_action<W: Write>(
         TuiAction::Stop => cmd_stop(out, path),
         TuiAction::Status => cmd_status(out, path, false),
         TuiAction::Qr => cmd_qr(out, path, None, false),
+        // Submenu tunnel butuh input interaktif; ditangani langsung oleh loop.
+        TuiAction::Tunnel => Ok(()),
         // Bukan aksi: ditangani langsung oleh loop.
         TuiAction::Exit | TuiAction::Invalid => Ok(()),
     }
@@ -1303,6 +1590,207 @@ fn capture_tui_action(
     let mut buffer: Vec<u8> = Vec::new();
     let result = run_tui_action(&mut buffer, path, action, tray);
     (result, String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// Item submenu tunnel; nomor tombol = indeks + 1.
+const TUNNEL_MENU_ITEMS: [&str; 6] = [
+    "Status",
+    "Start Quick",
+    "Start Named (URL + token)",
+    "Start Custom (URL)",
+    "Stop",
+    "Back",
+];
+
+/// Pilihan submenu tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelMenuChoice {
+    Status,
+    StartQuick,
+    StartNamed,
+    StartCustom,
+    Stop,
+    Back,
+}
+
+/// Parse satu tombol submenu tunnel (murni, mudah diuji).
+///
+/// Returns:
+/// - `Some(choice)` untuk `1..6` (`b`/`back` juga Back).
+/// - `None` untuk tombol lain (diabaikan oleh loop).
+fn parse_tunnel_menu_choice(line: &str) -> Option<TunnelMenuChoice> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "1" => Some(TunnelMenuChoice::Status),
+        "2" => Some(TunnelMenuChoice::StartQuick),
+        "3" => Some(TunnelMenuChoice::StartNamed),
+        "4" => Some(TunnelMenuChoice::StartCustom),
+        "5" => Some(TunnelMenuChoice::Stop),
+        "6" | "b" | "back" => Some(TunnelMenuChoice::Back),
+        _ => None,
+    }
+}
+
+/// Teks submenu tunnel (ASCII + `\r\n`, aman di raw mode).
+fn render_tunnel_menu() -> String {
+    let mut menu = String::from("=== Tunnel ===\r\n");
+    for (index, item) in TUNNEL_MENU_ITEMS.iter().enumerate() {
+        menu.push_str(&format!(" {}) {item}\r\n", index + 1));
+    }
+    menu.push_str("\r\n1-6 pilih | Esc kembali");
+    menu
+}
+
+/// Gambar satu baris prompt di layar (label + teks yang sudah diketik).
+fn draw_prompt<W: Write>(out: &mut W, label: &str, buffer: &str) -> Result<(), String> {
+    queue!(
+        out,
+        Clear(ClearType::All),
+        MoveTo(0, 0),
+        Print(format!("{label}{buffer}"))
+    )
+    .map_err(tui_io_error)?;
+    out.flush().map_err(tui_io_error)
+}
+
+/// Baca satu baris teks di raw mode.
+///
+/// Returns:
+/// - `Ok(Some(text))` saat Enter ditekan.
+/// - `Ok(None)` saat Esc (batal).
+/// - `Err(String)` bila event terminal gagal dibaca.
+fn prompt_line<W: Write>(out: &mut W, label: &str) -> Result<Option<String>, String> {
+    let mut buffer = String::new();
+    draw_prompt(out, label, &buffer)?;
+    loop {
+        let event = event::read().map_err(|e| format!("gagal membaca tombol: {e}"))?;
+        let Event::Key(key) = event else {
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => return Ok(Some(buffer)),
+            KeyCode::Esc => return Ok(None),
+            KeyCode::Backspace => {
+                buffer.pop();
+            }
+            KeyCode::Char(character) => buffer.push(character),
+            _ => continue,
+        }
+        draw_prompt(out, label, &buffer)?;
+    }
+}
+
+/// Jalankan satu aksi tunnel sambil menangkap outputnya untuk layar TUI.
+fn capture_tunnel_action(path: &Path, action: TunnelAction) -> (Result<(), String>, String) {
+    let mut buffer: Vec<u8> = Vec::new();
+    let result = cmd_tunnel(&mut buffer, path, action);
+    (result, String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// Submenu Tunnel: status/start/stop sampai pengguna memilih Back atau Esc.
+///
+/// Side effects: memakai `cmd_tunnel` yang sama dengan subcommand CLI (menulis
+/// konfigurasi tunnel di server lewat control endpoint; TUI tidak membuka DB).
+fn tunnel_submenu<W: Write>(out: &mut W, path: &Path) -> Result<(), String> {
+    loop {
+        queue!(
+            out,
+            Clear(ClearType::All),
+            MoveTo(0, 0),
+            Print(render_tunnel_menu())
+        )
+        .map_err(tui_io_error)?;
+        out.flush().map_err(tui_io_error)?;
+
+        let event = event::read().map_err(|e| format!("gagal membaca tombol: {e}"))?;
+        let Event::Key(key) = event else {
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+        let choice = match key.code {
+            KeyCode::Esc => return Ok(()),
+            KeyCode::Char(character) => parse_tunnel_menu_choice(&character.to_string()),
+            _ => None,
+        };
+        let Some(choice) = choice else {
+            continue;
+        };
+        let action = match choice {
+            TunnelMenuChoice::Back => return Ok(()),
+            TunnelMenuChoice::Status => TunnelAction::Status,
+            TunnelMenuChoice::Stop => TunnelAction::Stop,
+            TunnelMenuChoice::StartQuick => TunnelAction::Start {
+                mode: "quick".to_string(),
+                url: None,
+                token: None,
+            },
+            TunnelMenuChoice::StartNamed => {
+                let Some(url) = prompt_line(out, "URL named tunnel (Esc batal): ")? else {
+                    continue;
+                };
+                let url = url.trim().to_string();
+                if url.is_empty() {
+                    continue;
+                }
+                let Some(token) =
+                    prompt_line(out, "Token tunnel (kosongkan = pakai tersimpan): ")?
+                else {
+                    continue;
+                };
+                let token = token.trim().to_string();
+                TunnelAction::Start {
+                    mode: "named".to_string(),
+                    url: Some(url),
+                    token: if token.is_empty() { None } else { Some(token) },
+                }
+            }
+            TunnelMenuChoice::StartCustom => {
+                let Some(url) = prompt_line(out, "URL custom tunnel (Esc batal): ")? else {
+                    continue;
+                };
+                let url = url.trim().to_string();
+                if url.is_empty() {
+                    continue;
+                }
+                TunnelAction::Start {
+                    mode: "custom".to_string(),
+                    url: Some(url),
+                    token: None,
+                }
+            }
+        };
+        let (result, text) = capture_tunnel_action(path, action);
+        let error = result.err();
+        show_tui_output(out, &text, error.as_deref())?;
+    }
+}
+
+/// Jalankan item menu terpilih; `false` berarti pengguna memilih Keluar.
+///
+/// Submenu Tunnel dijalankan langsung di layar (bukan ditangkap ke buffer)
+/// karena butuh input interaktif (URL/token).
+fn handle_menu_action<W: Write>(
+    out: &mut W,
+    path: &Path,
+    selected: usize,
+    tray: bool,
+) -> Result<bool, String> {
+    let action = MENU_ACTIONS[selected.min(MENU_ACTIONS.len() - 1)];
+    if action == TuiAction::Exit {
+        return Ok(false);
+    }
+    if action == TuiAction::Tunnel {
+        tunnel_submenu(out, path)?;
+        return Ok(true);
+    }
+    let (result, text) = capture_tui_action(path, action, tray);
+    let error = result.err();
+    show_tui_output(out, &text, error.as_deref())?;
+    Ok(true)
 }
 
 /// Loop TUI layar penuh sampai pengguna memilih Keluar / `q` / Esc.
@@ -1351,24 +1839,16 @@ fn tui_loop(path: &Path, tray: bool) -> Result<(), String> {
             TuiKey::Refresh => state = refresh_tui_state(path),
             TuiKey::Ignored => {}
             TuiKey::Enter => {
-                let action = MENU_ACTIONS[selected];
-                if action == TuiAction::Exit {
+                if !handle_menu_action(&mut out, path, selected, tray)? {
                     return Ok(());
                 }
-                let (result, text) = capture_tui_action(path, action, tray);
-                let error = result.err();
-                show_tui_output(&mut out, &text, error.as_deref())?;
                 state = refresh_tui_state(path);
             }
             TuiKey::Select(index) => {
                 selected = index.min(MENU_ITEMS.len() - 1);
-                let action = MENU_ACTIONS[selected];
-                if action == TuiAction::Exit {
+                if !handle_menu_action(&mut out, path, selected, tray)? {
                     return Ok(());
                 }
-                let (result, text) = capture_tui_action(path, action, tray);
-                let error = result.err();
-                show_tui_output(&mut out, &text, error.as_deref())?;
                 state = refresh_tui_state(path);
             }
         }
@@ -1399,6 +1879,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Command::Stop => cmd_stop(&mut out, &path),
         Command::Status { json } => cmd_status(&mut out, &path, json),
         Command::Qr { png, ascii } => cmd_qr(&mut out, &path, png, ascii),
+        Command::Tunnel { action } => cmd_tunnel(&mut out, &path, action),
     }
 }
 
@@ -1659,6 +2140,7 @@ mod tests {
         assert_eq!(parse_menu_choice("3"), TuiAction::Status);
         assert_eq!(parse_menu_choice("4"), TuiAction::Qr);
         assert_eq!(parse_menu_choice("5"), TuiAction::Exit);
+        assert_eq!(parse_menu_choice("6"), TuiAction::Tunnel);
         assert_eq!(parse_menu_choice("Q\n"), TuiAction::Exit);
         assert_eq!(parse_menu_choice("quit"), TuiAction::Exit);
         assert_eq!(parse_menu_choice(""), TuiAction::Invalid);
@@ -1903,15 +2385,18 @@ mod tests {
         assert_eq!(map_key(KeyCode::Char('1')), TuiKey::Select(0));
         assert_eq!(map_key(KeyCode::Char('4')), TuiKey::Select(3));
         assert_eq!(map_key(KeyCode::Char('5')), TuiKey::Quit);
+        assert_eq!(map_key(KeyCode::Char('6')), TuiKey::Select(5));
         assert_eq!(map_key(KeyCode::Char('x')), TuiKey::Ignored);
         assert_eq!(map_key(KeyCode::Tab), TuiKey::Ignored);
     }
 
     #[test]
     fn move_selection_wraps_both_directions() {
+        // Menu sekarang 6 item (Keluar di indeks 4, Tunnel di indeks 5).
         assert_eq!(move_selection(0, 1), 1);
-        assert_eq!(move_selection(4, 1), 0);
-        assert_eq!(move_selection(0, -1), 4);
+        assert_eq!(move_selection(4, 1), 5);
+        assert_eq!(move_selection(5, 1), 0);
+        assert_eq!(move_selection(0, -1), 5);
         assert_eq!(move_selection(2, -1), 1);
     }
 
@@ -1953,8 +2438,237 @@ mod tests {
     #[test]
     fn render_tui_frame_clamps_out_of_range_selection() {
         let frame = render_tui_frame(&TuiState::default(), 99);
+        // Seleksi di-clamp ke item terakhir (6 = Tunnel).
         assert!(frame
             .iter()
-            .any(|(line, highlight)| *highlight && line.contains("5) Keluar")));
+            .any(|(line, highlight)| *highlight && line.contains("6) Tunnel")));
+    }
+
+    #[test]
+    fn parse_tunnel_status_stop_and_start_variants() {
+        assert_eq!(
+            parse_args(&args(&["tunnel", "status"])).unwrap().command,
+            Command::Tunnel {
+                action: TunnelAction::Status
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["tunnel", "stop"])).unwrap().command,
+            Command::Tunnel {
+                action: TunnelAction::Stop
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["tunnel", "start", "--mode", "quick"]))
+                .unwrap()
+                .command,
+            Command::Tunnel {
+                action: TunnelAction::Start {
+                    mode: "quick".to_string(),
+                    url: None,
+                    token: None,
+                }
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "tunnel",
+                "start",
+                "--mode",
+                "NAMED",
+                "--url",
+                "https://kasir.toko.id",
+                "--token",
+                "rahasia",
+            ]))
+            .unwrap()
+            .command,
+            Command::Tunnel {
+                action: TunnelAction::Start {
+                    mode: "named".to_string(),
+                    url: Some("https://kasir.toko.id".to_string()),
+                    token: Some("rahasia".to_string()),
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn parse_tunnel_rejects_invalid_combinations() {
+        // Subperintah wajib dan harus dikenal.
+        assert!(parse_args(&args(&["tunnel"])).is_err());
+        assert!(parse_args(&args(&["tunnel", "bogus"])).is_err());
+        // `start` wajib --mode yang valid (`off` bukan aksi start).
+        assert!(parse_args(&args(&["tunnel", "start"])).is_err());
+        assert!(parse_args(&args(&["tunnel", "start", "--mode", "off"])).is_err());
+        // `named`/`custom` wajib --url.
+        assert!(parse_args(&args(&["tunnel", "start", "--mode", "named"])).is_err());
+        assert!(parse_args(&args(&["tunnel", "start", "--mode", "custom"])).is_err());
+        // status/stop menolak opsi mode/url/token.
+        assert!(parse_args(&args(&["tunnel", "status", "--url", "https://a.b"])).is_err());
+        assert!(parse_args(&args(&["tunnel", "stop", "--mode", "quick"])).is_err());
+        // Opsi perintah lain tidak bocor ke tunnel.
+        assert!(parse_args(&args(&["tunnel", "status", "--json"])).is_err());
+        assert!(parse_args(&args(&["tunnel", "status", "--port", "8080"])).is_err());
+    }
+
+    #[test]
+    fn tunnel_start_path_percent_encodes_values() {
+        assert_eq!(
+            tunnel_start_path("quick", None, None),
+            "/tunnel/start?mode=quick"
+        );
+        assert_eq!(
+            tunnel_start_path("named", Some("https://kasir.toko.id"), Some("ab+cd")),
+            "/tunnel/start?mode=named&url=https%3A%2F%2Fkasir.toko.id&token=ab%2Bcd"
+        );
+        // Karakter unreserved tidak di-encode.
+        assert_eq!(encode_query_value("aZ0-_.~"), "aZ0-_.~");
+    }
+
+    #[test]
+    fn cmd_tunnel_status_prints_mode_url_and_token_flag() {
+        let body: &'static str = r#"{"tunnel_mode":"quick","running":true,"url":"https://abc.trycloudflare.com","has_token":false}"#;
+        let path = temp_control_path("tunnel-status");
+        let port = spawn_mock_control(1, 200, body);
+        write_control(&path, port);
+
+        let mut out = Vec::new();
+        cmd_tunnel(&mut out, &path, TunnelAction::Status).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Status  : AKTIF"));
+        assert!(text.contains("Mode    : quick"));
+        assert!(text.contains("URL     : https://abc.trycloudflare.com"));
+        assert!(text.contains("Token   : belum ada"));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn parse_tunnel_menu_choice_maps_digits_and_back() {
+        assert_eq!(parse_tunnel_menu_choice("1"), Some(TunnelMenuChoice::Status));
+        assert_eq!(
+            parse_tunnel_menu_choice("2"),
+            Some(TunnelMenuChoice::StartQuick)
+        );
+        assert_eq!(
+            parse_tunnel_menu_choice("3"),
+            Some(TunnelMenuChoice::StartNamed)
+        );
+        assert_eq!(
+            parse_tunnel_menu_choice("4"),
+            Some(TunnelMenuChoice::StartCustom)
+        );
+        assert_eq!(parse_tunnel_menu_choice("5"), Some(TunnelMenuChoice::Stop));
+        assert_eq!(parse_tunnel_menu_choice("6"), Some(TunnelMenuChoice::Back));
+        assert_eq!(parse_tunnel_menu_choice("b"), Some(TunnelMenuChoice::Back));
+        assert_eq!(parse_tunnel_menu_choice("9"), None);
+        assert_eq!(parse_tunnel_menu_choice("start"), None);
+    }
+
+    #[test]
+    fn render_tunnel_menu_lists_all_actions() {
+        let menu = render_tunnel_menu();
+        for line in [
+            "1) Status",
+            "2) Start Quick",
+            "3) Start Named",
+            "4) Start Custom",
+            "5) Stop",
+            "6) Back",
+        ] {
+            assert!(menu.contains(line), "menu harus memuat {line}");
+        }
+        // Teks TUI harus ASCII + `\r\n` agar aman di raw mode.
+        assert!(menu.is_ascii());
+        assert!(menu.contains("\r\n"));
+    }
+
+    #[test]
+    fn render_tui_header_shows_tunnel_mode_and_url() {
+        let status = serde_json::json!({
+            "running": true,
+            "mode": "server",
+            "port": 8080,
+            "endpoints": ["http://192.168.1.10:8080"],
+            "tunnel": {
+                "installed": true,
+                "status": "running",
+                "mode": "quick",
+                "public_url": "https://abc.trycloudflare.com",
+                "remote_url": null,
+                "has_tunnel_token": false
+            }
+        });
+        let header = render_tui_header(Some(&status), None);
+        assert!(header.contains("Tunnel   : quick (running)"));
+        assert!(header.contains("https://abc.trycloudflare.com"));
+        assert!(header.is_ascii());
+
+        // Mode off dan tidak berjalan: baris Tunnel tidak ditampilkan.
+        let idle = serde_json::json!({
+            "running": true,
+            "mode": "server",
+            "tunnel": { "status": "stopped", "mode": "off" }
+        });
+        let header = render_tui_header(Some(&idle), None);
+        assert!(!header.contains("Tunnel   :"));
+    }
+
+    /// Buang escape ANSI agar lebar baris QR bisa dihitung.
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(character) = chars.next() {
+            if character == '\u{1b}' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(character);
+            }
+        }
+        out
+    }
+
+    /// Lebar baris terpanjang setelah escape ANSI dibuang.
+    fn widest_line(text: &str) -> usize {
+        strip_ansi(text)
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn render_terminal_qr_uses_ec_l_and_two_module_quiet_zone() {
+        // Payload pairing realistis (dua IP kandidat + dua endpoint LAN).
+        let payload = r#"{"app":"mikrokas","server_ip":"192.168.1.10","port":8080,"pairing_token":"8f14e45f-ea2c-4c3a-9d3b-6c1c2a5e0f11","candidates":["192.168.1.10","10.0.0.5"],"endpoints":["http://192.168.1.10:8080","http://10.0.0.5:8080"],"remote_url":null,"server_id":"11111111-1111-4111-8111-111111111111"}"#;
+        let compact = render_terminal_qr(payload).unwrap();
+        let original = qr2term::generate_qr_string(payload.as_bytes()).unwrap();
+
+        // Lebar = modul QR (EC L) + quiet zone 2 modul di tiap sisi.
+        let code = qrcode::QrCode::with_error_correction_level(
+            payload.as_bytes(),
+            qrcode::EcLevel::L,
+        )
+        .unwrap();
+        assert_eq!(
+            widest_line(&compact),
+            code.width() + 2 * TERMINAL_QUIET_ZONE_MODULES,
+            "quiet zone harus 2 modul dan QR memakai EC L"
+        );
+        // Tidak boleh lebih lebar dari output qr2term (EC M, quiet zone 2).
+        assert!(
+            widest_line(&compact) <= widest_line(&original),
+            "QR ringkas ({}) harus <= QR lama ({})",
+            widest_line(&compact),
+            widest_line(&original)
+        );
+        // Pola scan tetap sama: blok setengah + warna ANSI.
+        assert!(compact.contains('▄'));
+        assert!(compact.contains("\u{1b}["));
     }
 }

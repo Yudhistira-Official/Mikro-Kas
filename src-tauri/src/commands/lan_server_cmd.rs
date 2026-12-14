@@ -955,6 +955,124 @@ pub async fn ensure_cloudflared_binary(
     }
 }
 
+/// Status tunnel terkini tanpa memerlukan sesi admin (internal).
+///
+/// Parameters:
+/// - `app`: handle aplikasi (akses `DbState` + state tunnel).
+///
+/// Returns:
+/// - `Ok(TunnelStatusView)` DTO aman tanpa token mentah.
+/// - `Err(String)` bila state database belum siap atau lock gagal.
+///
+/// Side effects: hanya membaca DB. `build_tunnel_status` boleh membersihkan
+/// child cloudflared yang sudah keluar dari state runtime.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn tunnel_status_internal(app: &AppHandle) -> Result<TunnelStatusView, String> {
+    let state = app
+        .try_state::<DbState>()
+        .ok_or_else(|| "state database belum siap".to_string())?;
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(crate::lan_server::tunnel::build_tunnel_status(app, &conn))
+}
+
+/// Simpan konfigurasi tunnel lalu hentikan proses lama (internal, tanpa AuthState).
+///
+/// Parameters:
+/// - `app`: handle aplikasi.
+/// - `mode`: `off`/`quick`/`named`/`custom`.
+/// - `remote_url`: URL untuk `named`/`custom`.
+/// - `tunnel_token`: token named tunnel (opsional; token lama dipertahankan bila kosong).
+/// - `clear_tunnel_token`: hapus token tersimpan bila tidak ada token baru.
+///
+/// Returns:
+/// - `Ok(TunnelStatusView)` status setelah konfigurasi tersimpan (tunnel berhenti).
+/// - `Err(String)` bila validasi/penulisan DB gagal.
+///
+/// Side effects:
+/// - Menulis kolom `tunnel_mode`, `remote_url`, dan mungkin `tunnel_token` pada
+///   `app_runtime_config` baris id = 1. Ini konfigurasi tunnel, BUKAN data toko.
+/// - Mematikan child cloudflared lama (`tunnel::stop_tunnel`) dan mengatur mode runtime.
+///
+/// Dipakai command Tauri (sesi admin) dan control endpoint lokal (token kontrol).
+#[cfg(not(target_os = "android"))]
+pub(crate) fn save_remote_config_internal(
+    app: &AppHandle,
+    mode: &str,
+    remote_url: Option<&str>,
+    tunnel_token: Option<&str>,
+    clear_tunnel_token: bool,
+) -> Result<TunnelStatusView, String> {
+    let state = app
+        .try_state::<DbState>()
+        .ok_or_else(|| "state database belum siap".to_string())?;
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        save_remote_access_config_db(&conn, mode, remote_url, tunnel_token, clear_tunnel_token)?;
+    }
+    // Konfigurasi berubah: proses lama harus dimatikan sebelum status dibaca.
+    let normalized_mode = mode.trim().to_ascii_lowercase();
+    crate::lan_server::tunnel::stop_tunnel(app);
+    crate::lan_server::tunnel::set_runtime_mode(app, &normalized_mode);
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    Ok(crate::lan_server::tunnel::build_tunnel_status(app, &conn))
+}
+
+/// Jalankan tunnel pada port LAN Server aktif memakai konfigurasi tersimpan (internal).
+///
+/// Parameters:
+/// - `app`: handle aplikasi.
+/// - `mode`: override mode opsional; `None` memakai `tunnel_mode` dari DB.
+///
+/// Returns:
+/// - `Ok(TunnelStatusView)` status setelah tunnel dijalankan.
+/// - `Err(String)` bila LAN Server belum berjalan atau cloudflared gagal mulai.
+///
+/// Side effects: menjalankan child cloudflared / menandai status runtime (lihat
+/// `tunnel::start_tunnel`); tidak menulis DB.
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn start_remote_tunnel_internal(
+    app: &AppHandle,
+    mode: Option<&str>,
+) -> Result<TunnelStatusView, String> {
+    let active_port = app
+        .try_state::<crate::lan_server::LanServerHandle>()
+        .and_then(|handle| handle.running_port())
+        .ok_or_else(|| "LAN Server belum berjalan. Nyalakan Server terlebih dahulu.".to_string())?;
+    let (configured_mode, remote_url, tunnel_token) = {
+        let state = app
+            .try_state::<DbState>()
+            .ok_or_else(|| "state database belum siap".to_string())?;
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let config = crate::lan_server::tunnel::read_tunnel_db_config(&conn)?;
+        (config.mode, config.remote_url, config.tunnel_token)
+    };
+    let requested_mode = mode
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(configured_mode);
+    crate::lan_server::tunnel::start_tunnel(
+        app,
+        &requested_mode,
+        active_port,
+        remote_url,
+        tunnel_token,
+    )
+    .await
+}
+
+/// Hentikan tunnel aktif lalu kembalikan status terbaru (internal, tanpa AuthState).
+///
+/// Returns:
+/// - `Ok(TunnelStatusView)` status setelah proses dihentikan.
+/// - `Err(String)` bila state database tidak bisa dibaca.
+///
+/// Side effects: mematikan child cloudflared (`tunnel::stop_tunnel`).
+#[cfg(not(target_os = "android"))]
+pub(crate) fn stop_remote_tunnel_internal(app: &AppHandle) -> Result<TunnelStatusView, String> {
+    crate::lan_server::tunnel::stop_tunnel(app);
+    tunnel_status_internal(app)
+}
+
 /// Jalankan remote tunnel pada port LAN Server yang sedang aktif (admin only).
 #[tauri::command]
 pub async fn start_remote_tunnel(
@@ -966,27 +1084,8 @@ pub async fn start_remote_tunnel(
     require_admin(&auth)?;
     #[cfg(not(target_os = "android"))]
     {
-        let active_port = app
-            .try_state::<crate::lan_server::LanServerHandle>()
-            .and_then(|handle| handle.running_port())
-            .ok_or_else(|| "LAN Server belum berjalan. Nyalakan Server terlebih dahulu.".to_string())?;
-        let (configured_mode, remote_url, tunnel_token) = {
-            let conn = state.0.lock().map_err(|e| e.to_string())?;
-            let config = crate::lan_server::tunnel::read_tunnel_db_config(&conn)?;
-            (config.mode, config.remote_url, config.tunnel_token)
-        };
-        let requested_mode = mode
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(configured_mode);
-        crate::lan_server::tunnel::start_tunnel(
-            &app,
-            &requested_mode,
-            active_port,
-            remote_url,
-            tunnel_token,
-        )
-        .await
+        let _ = state;
+        start_remote_tunnel_internal(&app, mode.as_deref()).await
     }
     #[cfg(target_os = "android")]
     {
@@ -1005,9 +1104,8 @@ pub fn stop_remote_tunnel(
     require_admin(&auth)?;
     #[cfg(not(target_os = "android"))]
     {
-        crate::lan_server::tunnel::stop_tunnel(&app);
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        Ok(crate::lan_server::tunnel::build_tunnel_status(&app, &conn))
+        let _ = state;
+        stop_remote_tunnel_internal(&app)
     }
     #[cfg(target_os = "android")]
     {
@@ -1090,22 +1188,14 @@ pub fn save_remote_access_config(
     require_admin(&auth)?;
     #[cfg(not(target_os = "android"))]
     {
-        {
-            let conn = state.0.lock().map_err(|e| e.to_string())?;
-            save_remote_access_config_db(
-                &conn,
-                &mode,
-                remote_url.as_deref(),
-                tunnel_token.as_deref(),
-                clear_tunnel_token.unwrap_or(false),
-            )?;
-        }
-        // Konfigurasi berubah: proses lama harus dimatikan sebelum status dibaca.
-        let normalized_mode = mode.trim().to_ascii_lowercase();
-        crate::lan_server::tunnel::stop_tunnel(&app);
-        crate::lan_server::tunnel::set_runtime_mode(&app, &normalized_mode);
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        Ok(crate::lan_server::tunnel::build_tunnel_status(&app, &conn))
+        let _ = state;
+        save_remote_config_internal(
+            &app,
+            &mode,
+            remote_url.as_deref(),
+            tunnel_token.as_deref(),
+            clear_tunnel_token.unwrap_or(false),
+        )
     }
     #[cfg(target_os = "android")]
     {

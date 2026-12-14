@@ -4,8 +4,12 @@
 //! dari LAN Server: bind loopback pada port acak, token acak per proses, dan
 //! setiap request wajib header [`CONTROL_HEADER`].
 //!
-//! Semua route bersifat read-only terhadap database. Satu-satunya tulisan
-//! adalah token pairing sementara pada `GET /qr` (bukan data toko).
+//! Semua route yang menyentuh data toko bersifat read-only. Tulisan yang
+//! diizinkan hanya dua, keduanya bukan data toko:
+//! - token pairing sementara pada `GET /qr`;
+//! - konfigurasi tunnel pada `POST /tunnel/start` (`tunnel_mode`, `remote_url`,
+//!   dan `tunnel_token` di `app_runtime_config` — konfigurasi tunnel, bukan data
+//!   toko). Autentikasi endpoint ini adalah token kontrol, bukan sesi admin.
 
 use std::net::TcpListener;
 
@@ -20,6 +24,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::commands::lan_server_cmd::{self, LanServerStatusView};
 use crate::db::DbState;
+use crate::lan_types::TunnelStatusView;
 
 /// Nama file penanda control endpoint di `app_data_dir()`.
 pub const CONTROL_FILE: &str = "host_control.json";
@@ -138,6 +143,9 @@ pub fn spawn(app: AppHandle) -> Result<u16, String> {
         .route("/start", post(handle_start))
         .route("/stop", post(handle_stop))
         .route("/qr", get(handle_qr))
+        .route("/tunnel", get(handle_tunnel_status))
+        .route("/tunnel/start", post(handle_tunnel_start))
+        .route("/tunnel/stop", post(handle_tunnel_stop))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_control_token,
@@ -304,6 +312,113 @@ async fn handle_qr(State(state): State<ControlState>) -> Response {
     }
 }
 
+/// `GET /tunnel` → mode/status/url/flag token tunnel (read-only).
+async fn handle_tunnel_status(State(state): State<ControlState>) -> Response {
+    match tunnel_payload(&state.app) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// `POST /tunnel/start?mode=quick|named|custom[&url=..][&token=..]`.
+///
+/// Side effects (sengaja didokumentasikan):
+/// - Menulis konfigurasi tunnel ke `app_runtime_config` (`tunnel_mode`,
+///   `remote_url`, dan `tunnel_token` bila dikirim) — konfigurasi tunnel, BUKAN
+///   data toko. Mode `named`/`custom` wajib menyertakan `url`.
+/// - Menjalankan child `cloudflared` pada port LAN Server yang aktif.
+async fn handle_tunnel_start(
+    State(state): State<ControlState>,
+    Query(query): Query<TunnelStartQuery>,
+) -> Response {
+    let mode = match validate_tunnel_start_mode(query.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(message) => return bad_request_response(message),
+    };
+    let url = query
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if tunnel_start_requires_url(&mode) && url.is_none() {
+        return bad_request_response(format!("Mode {mode} memerlukan parameter url."));
+    }
+    let token = query
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Err(message) =
+        lan_server_cmd::save_remote_config_internal(&state.app, &mode, url, token, false)
+    {
+        return error_response(message);
+    }
+    match lan_server_cmd::start_remote_tunnel_internal(&state.app, Some(&mode)).await {
+        Ok(view) => Json(tunnel_payload_from(&view)).into_response(),
+        Err(message) => error_response(message),
+    }
+}
+
+/// `POST /tunnel/stop` → hentikan proses tunnel, lalu kembalikan status.
+async fn handle_tunnel_stop(State(state): State<ControlState>) -> Response {
+    match lan_server_cmd::stop_remote_tunnel_internal(&state.app) {
+        Ok(view) => Json(tunnel_payload_from(&view)).into_response(),
+        Err(message) => error_response(message),
+    }
+}
+
+/// Query `POST /tunnel/start`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct TunnelStartQuery {
+    mode: Option<String>,
+    url: Option<String>,
+    token: Option<String>,
+}
+
+/// Validasi mode `POST /tunnel/start` (murni, tanpa I/O).
+///
+/// Returns:
+/// - `Ok(mode)` ternormalisasi untuk `quick`/`named`/`custom`.
+/// - `Err(String)` untuk `off`, mode kosong, atau nilai lain.
+fn validate_tunnel_start_mode(mode: Option<&str>) -> Result<String, String> {
+    let mode = mode.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    if matches!(mode.as_str(), "quick" | "named" | "custom") {
+        return Ok(mode);
+    }
+    Err(format!(
+        "Mode tunnel tidak valid: {mode}. Pilih quick, named, atau custom."
+    ))
+}
+
+/// True bila mode membutuhkan `url` pada `POST /tunnel/start` (named/custom).
+fn tunnel_start_requires_url(mode: &str) -> bool {
+    matches!(mode, "named" | "custom")
+}
+
+/// Bentuk respons tunnel control endpoint (murni, tanpa I/O).
+///
+/// `url` memakai URL publik aktif; bila tunnel belum berjalan, URL remote
+/// tersimpan dipakai agar pengguna tetap melihat konfigurasinya.
+fn tunnel_payload_from(view: &TunnelStatusView) -> Value {
+    json!({
+        "tunnel_mode": view.mode,
+        "running": view.status == "running",
+        "url": view.public_url.clone().or_else(|| view.remote_url.clone()),
+        "has_token": view.has_tunnel_token,
+    })
+}
+
+/// Baca status tunnel lewat helper internal (tanpa sesi admin).
+fn tunnel_payload(app: &AppHandle) -> Result<Value, String> {
+    let view = lan_server_cmd::tunnel_status_internal(app)?;
+    Ok(tunnel_payload_from(&view))
+}
+
+/// Response 400 standar untuk parameter tunnel yang tidak valid.
+fn bad_request_response(message: String) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
 /// Query opsional `POST /start?port=N`.
 #[derive(Debug, Default, serde::Deserialize)]
 struct StartQuery {
@@ -383,9 +498,11 @@ fn error_response(message: String) -> Response {
 mod tests {
     use super::{
         authorize_control, constant_time_eq, control_token_matches, resolve_start_port,
+        tunnel_payload_from, tunnel_start_requires_url, validate_tunnel_start_mode,
         write_private_file, CONTROL_HEADER,
     };
     use crate::commands::lan_server_cmd::read_server_port;
+    use crate::lan_types::TunnelStatusView;
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use rusqlite::{params, Connection};
 
@@ -522,5 +639,60 @@ mod tests {
         assert_eq!(resolve_start_port(70000, None), 65535);
         // Port 0 dari query diabaikan (bukan permintaan valid).
         assert_eq!(resolve_start_port(8080, Some(0)), 8080);
+    }
+
+    #[test]
+    fn validate_tunnel_start_mode_accepts_known_modes_only() {
+        assert_eq!(validate_tunnel_start_mode(Some(" quick ")).unwrap(), "quick");
+        assert_eq!(validate_tunnel_start_mode(Some("NAMED")).unwrap(), "named");
+        assert_eq!(validate_tunnel_start_mode(Some("custom")).unwrap(), "custom");
+        // `off` bukan aksi start; endpoint stop dipakai untuk mematikan tunnel.
+        assert!(validate_tunnel_start_mode(Some("off")).is_err());
+        assert!(validate_tunnel_start_mode(Some("chat")).is_err());
+        assert!(validate_tunnel_start_mode(None).is_err());
+        assert!(validate_tunnel_start_mode(Some("")).is_err());
+    }
+
+    #[test]
+    fn tunnel_start_requires_url_only_for_named_and_custom() {
+        assert!(!tunnel_start_requires_url("quick"));
+        assert!(tunnel_start_requires_url("named"));
+        assert!(tunnel_start_requires_url("custom"));
+        // Mode di luar daftar tidak meminta URL; validasi mode yang menolaknya.
+        assert!(!tunnel_start_requires_url("off"));
+    }
+
+    #[test]
+    fn tunnel_payload_from_maps_status_url_and_token_flag() {
+        let running = TunnelStatusView {
+            installed: true,
+            binary_path: Some("/data/bin/cloudflared".to_string()),
+            status: "running".to_string(),
+            mode: "quick".to_string(),
+            public_url: Some("https://abc.trycloudflare.com".to_string()),
+            remote_url: None,
+            has_tunnel_token: true,
+            last_error: None,
+        };
+        let payload = tunnel_payload_from(&running);
+        assert_eq!(payload["tunnel_mode"], "quick");
+        assert_eq!(payload["running"], true);
+        assert_eq!(payload["url"], "https://abc.trycloudflare.com");
+        assert_eq!(payload["has_token"], true);
+        // Field internal (binary_path/last_error) tidak ikut ke CLI.
+        assert!(payload.get("binary_path").is_none());
+
+        // Tunnel berhenti: `running` false dan URL tersimpan tetap terlihat.
+        let stopped = TunnelStatusView {
+            status: "stopped".to_string(),
+            mode: "named".to_string(),
+            public_url: None,
+            remote_url: Some("https://kasir.toko.id".to_string()),
+            ..TunnelStatusView::default()
+        };
+        let payload = tunnel_payload_from(&stopped);
+        assert_eq!(payload["running"], false);
+        assert_eq!(payload["url"], "https://kasir.toko.id");
+        assert_eq!(payload["has_token"], false);
     }
 }
