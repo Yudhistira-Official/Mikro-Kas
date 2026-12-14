@@ -251,6 +251,8 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
     if (nextMode === currentMode) {
       setShowModePicker(false);
       setModeError("");
+      // Client PC yang belum punya IP: buka modal IP alih-alih menutup diam-diam.
+      if (nextMode === "client_pc" && !clientConfigured) onOpenServerConfig?.();
       return;
     }
     setModeError("");
@@ -276,37 +278,32 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
     }
   };
 
-  // Ringkasan banner status Client PC. `client_pc` tanpa IP selalu menang
-  // agar pesan "belum dikonfigurasi" tidak tertutup status probe.
-  let clientBanner;
-  if (!clientConfigured) {
-    clientBanner = {
-      tone: "warning",
-      icon: "settings_ethernet",
-      title: "Client belum dikonfigurasi. Atur IP atau ganti mode.",
-      detail: "",
-    };
-  } else if (clientHealth === "reachable") {
-    clientBanner = {
-      tone: "ok",
-      icon: "check_circle",
-      title: "Host terjangkau",
-      detail: `${runtimeConfig.server_ip}:${clientPort}`,
-    };
-  } else if (clientHealth === "unreachable") {
-    clientBanner = {
-      tone: "error",
-      icon: "cloud_off",
-      title: "Host tidak terjangkau. Periksa IP atau ganti mode.",
-      detail: "",
-    };
-  } else {
-    clientBanner = {
-      tone: "info",
-      icon: "sync",
-      title: clientHealth === "checking" ? "Memeriksa koneksi ke Host…" : "Menunggu pemeriksaan Host",
-      detail: `${runtimeConfig.server_ip}:${clientPort}`,
-    };
+  // Ringkasan banner status Client PC. Client yang belum dikonfigurasi tidak
+  // memakai banner; peringatannya berupa tanda "!" pada opsi Client PC.
+  let clientBanner = null;
+  if (clientConfigured) {
+    if (clientHealth === "reachable") {
+      clientBanner = {
+        tone: "ok",
+        icon: "check_circle",
+        title: "Host terjangkau",
+        detail: `${runtimeConfig.server_ip}:${clientPort}`,
+      };
+    } else if (clientHealth === "unreachable") {
+      clientBanner = {
+        tone: "error",
+        icon: "cloud_off",
+        title: "Host tidak terjangkau. Periksa IP atau ganti mode.",
+        detail: "",
+      };
+    } else {
+      clientBanner = {
+        tone: "info",
+        icon: "sync",
+        title: clientHealth === "checking" ? "Memeriksa koneksi ke Host…" : "Menunggu pemeriksaan Host",
+        detail: `${runtimeConfig.server_ip}:${clientPort}`,
+      };
+    }
   }
 
   // ── Conditional render: CekHarga full-page or Login screen ──
@@ -348,7 +345,7 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
             )}
           </div>
 
-          {isClientPc && (
+          {isClientPc && clientBanner && (
             <div
               className={`client-status-banner client-status-banner--${clientBanner.tone}`}
               role="status"
@@ -634,6 +631,15 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
                       {active ? (
                         <span className="material-symbols-outlined mode-picker__check" aria-hidden="true">
                           check_circle
+                        </span>
+                      ) : null}
+                      {option.value === "client_pc" && !clientConfigured ? (
+                        <span
+                          className="mode-picker__warn"
+                          aria-label="Client PC belum dikonfigurasi"
+                          title="Client PC belum dikonfigurasi"
+                        >
+                          !
                         </span>
                       ) : null}
                     </button>
