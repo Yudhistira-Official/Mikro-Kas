@@ -16,7 +16,16 @@ mod models;
 mod pdf_plugin;
 mod qris;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::Manager;
+
+/// True bila proses ini berjalan dalam mode tray/headless.
+///
+/// Diisi sekali saat `.setup` dari flag `--headless`/`--tray` atau kolom
+/// `app_runtime_config.headless_enabled`. Dipakai `on_window_event` untuk
+/// memutuskan apakah `CloseRequested` menutup jendela atau hanya menyembunyikannya.
+static TRAY_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -26,13 +35,18 @@ pub fn run() {
     // Err berarti provider sudah terpasang — abaikan.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    // Mode headless/tray: `--headless` dengan alias `--tray` (design §4.1).
+    let headless_flag = std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--headless" || arg == "--tray");
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(pdf_plugin::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
+        .setup(move |app| {
             // Fallback jika app_data_dir gagal (misal Android environment blm siap)
             let app_dir = app
                 .path()
@@ -48,6 +62,24 @@ pub fn run() {
                     |row| row.get(0),
                 )
                 .unwrap_or_else(|_| "standalone".to_string());
+
+            // Mode tray: flag CLI atau pilihan tersimpan dari halaman /jaringan.
+            // `db::init_db` di atas sudah memastikan kolomnya ada; guard tetap dipakai
+            // agar DB uji/minimal tanpa kolom itu tidak menggagalkan boot.
+            let headless_stored: i64 =
+                if db::column_exists(&conn, "app_runtime_config", "headless_enabled") {
+                    conn.query_row(
+                        "SELECT headless_enabled FROM app_runtime_config WHERE id = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+            let tray_mode = headless_flag || headless_stored != 0;
+            // Diset sebelum jendela bisa ditutup agar `CloseRequested` langsung konsisten.
+            TRAY_MODE_ACTIVE.store(tray_mode, Ordering::Relaxed);
 
             let auth_state = commands::user_cmd::AuthState(std::sync::Mutex::new(None));
             // R2-N1: Client PC yang restart offline tetap punya AuthState Rust.
@@ -116,8 +148,36 @@ pub fn run() {
                 }
             }
 
+            // Mode tray: buat tray icon lebih dulu, lalu sembunyikan jendela utama.
+            // Kegagalan tray (mis. desktop tanpa AppIndicator di Linux) dicatat, bukan
+            // panic — aplikasi tetap bisa dipakai lewat jendela biasa.
+            #[cfg(not(target_os = "android"))]
+            if tray_mode {
+                match setup_tray(app.handle()) {
+                    Ok(()) => logger::log("TRAY: aktif (mode headless)"),
+                    Err(e) => logger::log(&format!("TRAY: gagal dibuat: {e}")),
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Err(e) = window.hide() {
+                        logger::log(&format!("TRAY: gagal menyembunyikan jendela: {e}"));
+                    }
+                }
+            }
+            #[cfg(target_os = "android")]
+            let _ = tray_mode;
+
             logger::log("APP: setup selesai");
             Ok(())
+        })
+        // Mode tray: menutup jendela hanya menyembunyikan, proses (dan LAN Server)
+        // tetap hidup. Mode normal mempertahankan perilaku lama (tutup = keluar).
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if TRAY_MODE_ACTIVE.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             // Profil toko
@@ -386,6 +446,8 @@ pub fn run() {
             commands::lan_server_cmd::list_paired_devices,
             commands::lan_server_cmd::revoke_paired_device,
             commands::lan_server_cmd::regenerate_server_instance_id,
+            // Headless/tray: toggle "Jalankan Host di tray" di halaman /jaringan
+            commands::lan_server_cmd::set_headless_enabled,
             // Cloudflare Tunnel / akses remote
             commands::lan_server_cmd::ensure_cloudflared_binary,
             commands::lan_server_cmd::start_remote_tunnel,
@@ -472,4 +534,103 @@ fn spawn_update_auto_checker(app: tauri::AppHandle) {
 
 #[cfg(target_os = "android")]
 fn spawn_update_auto_checker(_app: tauri::AppHandle) {}
+
+/// Tampilkan dan fokuskan jendela utama (dipakai menu & klik ganda tray).
+///
+/// Side effects: memanggil `show`/`unminimize`/`set_focus` pada jendela `main`;
+/// tidak melakukan apa pun bila jendela tidak ada (mis. sudah dihancurkan).
+#[cfg(not(target_os = "android"))]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Port LAN Server tersimpan untuk menu tray "Mulai Server".
+///
+/// Returns:
+/// - `server_port` dari `app_runtime_config` (minimal 1), fallback 8080 bila
+///   DB belum siap atau baris config tidak terbaca.
+///
+/// Side effects: hanya SELECT; tidak mengubah `server_port`.
+#[cfg(not(target_os = "android"))]
+fn tray_server_port(app: &tauri::AppHandle) -> u16 {
+    let port = app
+        .try_state::<db::DbState>()
+        .and_then(|state| {
+            let conn = state.0.lock().ok()?;
+            conn.query_row(
+                "SELECT server_port FROM app_runtime_config WHERE id = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+        })
+        .unwrap_or(8080);
+    port.max(1) as u16
+}
+
+/// Buat tray icon + menu untuk mode headless (design §4.2).
+///
+/// Parameters:
+/// - `app`: handle aplikasi; ikon memakai `default_window_icon()`.
+///
+/// Returns:
+/// - `Ok(())` bila tray terpasang (handle disimpan tabel resource Tauri, jadi
+///   aman dilepas di sini).
+/// - `Err(tauri::Error)` bila platform menolak pembuatan tray.
+///
+/// Side effects:
+/// - Mendaftarkan tray icon ke system tray.
+/// - Menu: tampilkan jendela, mulai/hentikan LAN Server, keluar aplikasi.
+#[cfg(not(target_os = "android"))]
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+
+    let show_item =
+        MenuItem::with_id(app, "show_window", "Tampilkan MikroKas", true, None::<&str>)?;
+    let start_item = MenuItem::with_id(app, "start_server", "Mulai Server", true, None::<&str>)?;
+    let stop_item = MenuItem::with_id(app, "stop_server", "Hentikan Server", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit_app", "Keluar", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &start_item, &stop_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("mikrokas-tray")
+        .tooltip("MikroKas")
+        .menu(&menu)
+        // Klik kiri tidak membuka menu: klik ganda tray menampilkan jendela.
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show_window" => show_main_window(app),
+            "start_server" => {
+                let port = tray_server_port(app);
+                match crate::lan_server::start_lan_server(app, port) {
+                    Ok(actual) => logger::log(&format!("LAN_SERVER: tray start di port {actual}")),
+                    Err(e) => logger::log(&format!("LAN_SERVER: tray gagal start: {e}")),
+                }
+            }
+            "stop_server" => {
+                crate::lan_server::stop_lan_server(app);
+                // Server mati berarti tunnel tidak punya target: hentikan juga.
+                crate::lan_server::tunnel::stop_tunnel(app);
+                logger::log("LAN_SERVER: dihentikan dari tray");
+            }
+            "quit_app" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            // `DoubleClick` hanya dikirim di Windows; di Linux tray tetap punya menu.
+            if let TrayIconEvent::DoubleClick { .. } = event {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
 

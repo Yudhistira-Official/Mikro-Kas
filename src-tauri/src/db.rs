@@ -248,6 +248,13 @@ pub fn init_db(app_dir: PathBuf) -> Result<Connection, String> {
     ensure_column(&conn, "app_runtime_config", "remote_url", "TEXT");
     ensure_column(&conn, "app_runtime_config", "tunnel_mode", "TEXT");
     ensure_column(&conn, "app_runtime_config", "tunnel_token", "TEXT");
+    // Headless/tray: 1 = Host berjalan di tray tanpa jendela utama (dibaca saat boot).
+    ensure_column(
+        &conn,
+        "app_runtime_config",
+        "headless_enabled",
+        "INTEGER NOT NULL DEFAULT 0",
+    );
     ensure_column(&conn, "lan_paired_devices", "device_secret_hash", "TEXT");
     ensure_setup_state(&conn);
 

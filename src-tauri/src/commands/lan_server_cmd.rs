@@ -955,6 +955,66 @@ pub fn stop_remote_tunnel(
     }
 }
 
+/// Tulis pilihan headless (tray) ke `app_runtime_config` baris id = 1.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+/// - `enabled`: `true` → Host mulai di tray pada boot berikutnya.
+///
+/// Returns:
+/// - `Ok(())` bila kolom dipastikan ada dan UPDATE berhasil.
+/// - `Err(String)` bila penulisan DB gagal (baris id = 1 hilang, DB read-only).
+///
+/// Side effects:
+/// - `ensure_column` (idempotent) untuk `headless_enabled`.
+/// - `UPDATE app_runtime_config SET headless_enabled, updated_at`.
+pub(crate) fn set_headless_enabled_db(conn: &Connection, enabled: bool) -> Result<(), String> {
+    db::ensure_column(
+        conn,
+        "app_runtime_config",
+        "headless_enabled",
+        "INTEGER NOT NULL DEFAULT 0",
+    );
+    let updated = conn
+        .execute(
+            "UPDATE app_runtime_config SET headless_enabled = ?1, updated_at = datetime('now')
+             WHERE id = 1",
+            params![if enabled { 1i64 } else { 0i64 }],
+        )
+        .map_err(|e| format!("Gagal menyimpan pengaturan headless: {e}"))?;
+    if updated == 0 {
+        return Err("baris app_runtime_config id = 1 tidak ditemukan".to_string());
+    }
+    Ok(())
+}
+
+/// Simpan toggle "Jalankan Host di tray (headless)" dari halaman /jaringan (admin only).
+///
+/// Parameters:
+/// - `app`: handle aplikasi untuk mengakses `DbState`.
+/// - `auth`: sesi lokal; wajib admin aktif.
+/// - `enabled`: nilai toggle.
+///
+/// Returns:
+/// - `Ok(())` bila tersimpan.
+/// - `Err(String)` bila bukan admin atau penulisan DB gagal.
+///
+/// Side effects:
+/// - Menulis `headless_enabled`/`updated_at`. Tray proses yang sedang berjalan
+///   tidak berubah: nilai baru berlaku saat aplikasi dijalankan ulang, karena
+///   tray dan perilaku tutup-jendela ditentukan sekali saat boot.
+#[tauri::command]
+pub fn set_headless_enabled(
+    app: AppHandle,
+    auth: State<AuthState>,
+    enabled: bool,
+) -> Result<(), String> {
+    require_admin(&auth)?;
+    let state = app.state::<DbState>();
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    set_headless_enabled_db(&conn, enabled)
+}
+
 /// Simpan pengaturan akses remote tanpa mengirim token mentah ke frontend (admin only).
 #[tauri::command]
 pub fn save_remote_access_config(
@@ -1364,7 +1424,7 @@ mod tests {
     use super::{
         apply_firewall_rule, apply_mode_db, guard_mode_change, is_client_mode, platform_name,
         read_runtime_config, regenerate_server_instance_id_db, reject_client_write,
-        validate_selected_server_ip,
+        set_headless_enabled_db, validate_selected_server_ip,
     };
     use crate::commands::user_cmd::{AuthState, User};
     use crate::lan_types::NetworkInterface;
@@ -1463,6 +1523,40 @@ mod tests {
                 "mode {mode}"
             );
         }
+    }
+
+    /// Kolom `headless_enabled` belum ada di `test_db` (mensimulasikan DB lama).
+    fn read_headless(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT headless_enabled FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn set_headless_enabled_db_adds_column_and_is_idempotent() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+        assert!(!crate::db::column_exists(
+            &conn,
+            "app_runtime_config",
+            "headless_enabled"
+        ));
+
+        set_headless_enabled_db(&conn, true).unwrap();
+        assert_eq!(read_headless(&conn), 1);
+
+        // Panggilan berikutnya tidak boleh gagal karena kolom sudah ada.
+        set_headless_enabled_db(&conn, false).unwrap();
+        assert_eq!(read_headless(&conn), 0);
+    }
+
+    #[test]
+    fn set_headless_enabled_db_errors_without_config_row() {
+        let conn = test_db();
+        assert!(set_headless_enabled_db(&conn, true).is_err());
     }
 
     #[test]
