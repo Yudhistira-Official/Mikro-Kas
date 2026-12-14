@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="id"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Jaringan &amp; Perangkat — MikroKas</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<style>
+  .tabular-nums { font-variant-numeric: tabular-nums; }
+  .material-symbols-outlined { font-size: 20px; vertical-align: middle; }
+</style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased min-h-screen">
+<main class="max-w-[1200px] mx-auto px-margin py-space-xl space-y-6">
+  <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 pb-2">
+    <div>
+      <h1 class="font-headline-lg text-headline-lg text-on-surface">Jaringan &amp; Perangkat</h1>
+      <p class="font-body-md text-body-md text-on-surface-variant mt-1">Tentukan peran komputer ini, nyalakan Server Kasir, lalu hubungkan HP kasir lewat QR.</p>
+    </div>
+    <div class="inline-flex items-center gap-2.5 px-3.5 py-2 rounded-full bg-secondary-container/40 border border-secondary/20">
+      <span class="relative flex h-2.5 w-2.5"><span class="relative inline-flex rounded-full h-2.5 w-2.5 bg-secondary"></span></span>
+      <span class="font-label-md text-label-md text-on-secondary-container font-semibold tabular-nums">Host Aktif • Port 8080</span>
+    </div>
+  </div>
+
+  <section class="bg-surface-container-lowest rounded-xl border border-outline-variant/60 shadow-sm p-space-lg space-y-5">
+    <div>
+      <h2 class="font-headline-sm text-headline-sm text-on-surface">Peran Perangkat</h2>
+      <p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Pilih bagaimana komputer ini beroperasi dalam ekosistem kasir toko Anda.</p>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <button class="text-left p-4 rounded-xl border border-outline-variant bg-surface-container-lowest flex flex-col justify-between gap-3" type="button">
+        <div class="flex items-start justify-between w-full"><div class="w-10 h-10 rounded-lg bg-surface-container flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined">computer</span></div></div>
+        <div><div class="font-title-md text-title-md text-on-surface">Standalone</div><p class="font-body-sm text-body-sm text-on-surface-variant mt-1">Database lokal tanpa jaringan LAN</p></div>
+      </button>
+      <button class="text-left p-4 rounded-xl border-2 border-primary-container bg-surface-container-low/50 flex flex-col justify-between gap-3" type="button">
+        <div class="flex items-start justify-between w-full"><div class="flex items-center gap-2"><div class="w-10 h-10 rounded-lg bg-primary-fixed flex items-center justify-center text-primary"><span class="material-symbols-outlined">dns</span></div><span class="px-2.5 py-0.5 rounded-full bg-primary-fixed text-primary font-label-sm text-label-sm">Host</span></div><span class="text-primary-container"><span class="material-symbols-outlined">check_circle</span></span></div>
+        <div><div class="font-title-md text-title-md text-on-surface">Server Kasir</div><p class="font-body-sm text-body-sm text-on-surface-variant mt-1">Host database utama &amp; QR Pairing</p></div>
+      </button>
+      <button class="text-left p-4 rounded-xl border border-outline-variant bg-surface-container-lowest flex flex-col justify-between gap-3" type="button">
+        <div class="flex items-start justify-between w-full"><div class="w-10 h-10 rounded-lg bg-surface-container flex items-center justify-center text-on-surface-variant"><span class="material-symbols-outlined">devices</span></div></div>
+        <div><div class="font-title-md text-title-md text-on-surface">Client PC</div><p class="font-body-sm text-body-sm text-on-surface-variant mt-1">Terhubung ke IP Server LAN</p></div>
+      </button>
+    </div>
+    <div class="flex flex-col sm:flex-row sm:items-end gap-4 pt-1">
+      <div class="w-full sm:w-64">
+        <label class="block font-label-md text-label-md text-on-surface mb-1.5" for="port-server">Port Server</label>
+        <input class="w-full rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-2.5 font-body-md text-body-md text-on-surface tabular-nums" id="port-server" type="text" value="8080"/>
+        <p class="font-body-sm text-body-sm text-on-surface-variant mt-1.5">Port default 8080 untuk komunikasi LAN &amp; QR Pairing</p>
+      </div>
+      <div class="sm:pb-6">
+        <button class="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-primary-container text-on-primary font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">power_settings_new</span><span>Aktifkan Mode</span></button>
+      </div>
+    </div>
+    <div class="flex items-center gap-3 px-4 py-3 rounded-lg bg-tertiary-fixed/50 border border-tertiary-fixed-dim text-on-tertiary-fixed-variant">
+      <span class="material-symbols-outlined shrink-0">info</span>
+      <span class="font-body-sm text-body-sm font-medium">Perubahan mode akan memulai ulang layanan jaringan lokal.</span>
+    </div>
+  </section>
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-gutter">
+    <section class="bg-surface-container-lowest rounded-xl border border-outline-variant/60 shadow-sm p-space-lg flex flex-col justify-between gap-5">
+      <div class="space-y-5">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-2.5"><h2 class="font-headline-sm text-headline-sm text-on-surface">Server Kasir</h2><span class="px-2.5 py-0.5 rounded-full bg-secondary-container/60 text-on-secondary-container font-label-md text-label-md font-semibold">Aktif</span></div>
+          <span class="font-label-md text-label-md text-on-surface-variant tabular-nums">Port layanan: <strong class="text-on-surface">8080</strong></span>
+        </div>
+        <div class="space-y-2.5">
+          <div class="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-surface-container-low/60 border border-outline-variant/50"><div class="flex items-center gap-2.5"><span class="material-symbols-outlined text-primary">lan</span><span class="font-body-md text-body-md text-on-surface-variant">LAN:</span><span class="font-label-lg text-label-lg text-on-surface font-semibold tabular-nums">192.168.1.105</span></div></div>
+          <div class="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-surface-container-low/60 border border-outline-variant/50"><div class="flex items-center gap-2.5"><span class="material-symbols-outlined text-primary">vpn_lock</span><span class="font-body-md text-body-md text-on-surface-variant">Tailscale:</span><span class="font-label-lg text-label-lg text-on-surface font-semibold tabular-nums">100.84.12.40</span></div></div>
+        </div>
+        <div class="flex items-start justify-between gap-4 pt-1">
+          <div><label class="font-label-lg text-label-lg text-on-surface" for="headless-toggle">Jalankan Host di tray (headless)</label><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Server tetap berjalan di latar belakang meski jendela aplikasi ditutup.</p></div>
+          <label class="relative inline-flex items-center cursor-pointer shrink-0 mt-0.5"><input checked="" class="sr-only peer" id="headless-toggle" type="checkbox"/><div class="w-11 h-6 bg-outline-variant rounded-full peer peer-checked:bg-primary-container"></div></label>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-3 pt-2 border-t border-outline-variant/40">
+        <button class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-error/40 text-error font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">stop_circle</span><span>Hentikan Server</span></button>
+        <button class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">refresh</span><span>Perbarui QR Pairing</span></button>
+      </div>
+    </section>
+
+    <section class="bg-surface-container-lowest rounded-xl border border-outline-variant/60 shadow-sm p-space-lg flex flex-col justify-between gap-5">
+      <div class="space-y-4">
+        <div class="flex items-center justify-between"><h2 class="font-headline-sm text-headline-sm text-on-surface">QR Pairing</h2><span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-tertiary-fixed/70 text-on-tertiary-fixed-variant font-label-md text-label-md font-semibold tabular-nums"><span class="material-symbols-outlined">timer</span><span>Kedaluwarsa dalam 04:42</span></span></div>
+        <div class="flex flex-col sm:flex-row items-center sm:items-start gap-5">
+          <img alt="QR Code Pairing MikroKas" class="w-40 h-40 rounded-lg border border-outline-variant object-contain bg-surface-container-lowest p-2 shrink-0" src=""/>
+          <div class="space-y-2.5 w-full min-w-0">
+            <div><div class="font-label-sm text-label-sm text-on-surface-variant tracking-wider">ALAMAT SERVER UTAMA</div><div class="font-title-md text-title-md text-primary font-bold tabular-nums mt-0.5">192.168.1.105:8080</div></div>
+            <div class="space-y-1.5 pt-1">
+              <div class="text-body-sm font-body-sm text-on-surface-variant truncate"><span class="font-medium text-on-surface">LAN:</span> <span class="tabular-nums">http://192.168.1.105:8080</span></div>
+              <div class="text-body-sm font-body-sm text-on-surface-variant truncate"><span class="font-medium text-on-surface">Tailscale:</span> <span class="tabular-nums">http://100.84.12.40:8080</span></div>
+              <div class="text-body-sm font-body-sm text-on-surface-variant truncate"><span class="font-medium text-on-surface">Cloudflare Tunnel:</span> <span class="tabular-nums">https://kasir-mikrokas.trycloudflare.com</span></div>
+            </div>
+          </div>
+        </div>
+        <p class="font-body-sm text-body-sm text-on-surface-variant">Pindai kode QR ini dari aplikasi MikroKas Android untuk menghubungkan perangkat kasir.</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-3 pt-2 border-t border-outline-variant/40">
+        <button class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary-container text-on-primary font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">qr_code_2</span><span>Buat QR Pairing</span></button>
+        <button class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">autorenew</span><span>Perbarui QR</span></button>
+      </div>
+    </section>
+  </div>
+
+  <section class="bg-surface-container-lowest rounded-xl border border-outline-variant/60 shadow-sm p-space-lg space-y-5">
+    <div class="flex items-center justify-between">
+      <div><h2 class="font-headline-sm text-headline-sm text-on-surface">Akses Luar Jaringan</h2><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Kelola akses jarak jauh melalui Cloudflare Tunnel atau domain kustom.</p></div>
+      <span class="px-3 py-1 rounded-full bg-secondary-container/60 text-on-secondary-container font-label-md text-label-md font-semibold">Running</span>
+    </div>
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <label class="cursor-pointer p-3.5 rounded-xl border border-outline-variant bg-surface-container-lowest flex items-start gap-3"><input class="mt-0.5 text-primary-container" name="tunnel_mode" type="radio" value="off"/><div><div class="font-label-lg text-label-lg text-on-surface font-semibold">Off</div><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Hanya akses jaringan lokal</p></div></label>
+      <label class="cursor-pointer p-3.5 rounded-xl border-2 border-primary-container bg-surface-container-low/50 flex items-start gap-3"><input checked="" class="mt-0.5 text-primary-container" name="tunnel_mode" type="radio" value="quick"/><div><div class="font-label-lg text-label-lg text-on-surface font-semibold">Quick Tunnel (gratis)</div><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">URL sementara via trycloudflare.com</p></div></label>
+      <label class="cursor-pointer p-3.5 rounded-xl border border-outline-variant bg-surface-container-lowest flex items-start gap-3"><input class="mt-0.5 text-primary-container" name="tunnel_mode" type="radio" value="named"/><div><div class="font-label-lg text-label-lg text-on-surface font-semibold">Named Tunnel (domain tetap)</div><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Membutuhkan token Cloudflare</p></div></label>
+      <label class="cursor-pointer p-3.5 rounded-xl border border-outline-variant bg-surface-container-lowest flex items-start gap-3"><input class="mt-0.5 text-primary-container" name="tunnel_mode" type="radio" value="custom"/><div><div class="font-label-lg text-label-lg text-on-surface font-semibold">Custom URL</div><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Gunakan domain atau reverse proxy sendiri</p></div></label>
+    </div>
+    <div class="space-y-4">
+      <div><label class="block font-label-md text-label-md text-on-surface mb-1.5" for="cf-token">Token Cloudflare (untuk Named Tunnel)</label><input class="w-full rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-2.5 font-body-md text-body-md text-on-surface" id="cf-token" placeholder="Masukkan token Cloudflare Tunnel Anda..." type="password"/></div>
+      <div class="flex flex-wrap items-center gap-3">
+        <button class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">download</span><span>Pasang Cloudflare Tunnel</span></button>
+        <button class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-primary-container text-on-primary font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">play_arrow</span><span>Mulai Tunnel</span></button>
+        <button class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">stop</span><span>Hentikan Tunnel</span></button>
+      </div>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-outline-variant/40">
+      <div class="p-3.5 rounded-lg bg-surface-container-low/60 border border-outline-variant/50 flex items-center justify-between gap-3"><div class="min-w-0"><div class="font-label-sm text-label-sm text-on-surface-variant">URL Publik Aktif</div><div class="font-body-md text-body-md text-primary font-medium truncate tabular-nums mt-0.5">https://kasir-mikrokas.trycloudflare.com</div></div></div>
+      <div class="p-3.5 rounded-lg bg-surface-container-low/60 border border-outline-variant/50"><div class="font-label-sm text-label-sm text-on-surface-variant">Pesan Error Terakhir</div><div class="font-body-md text-body-md text-on-secondary-container font-medium mt-0.5 flex items-center gap-1.5"><span class="material-symbols-outlined">check_circle</span><span>Tidak ada error. Koneksi tunnel stabil.</span></div></div>
+    </div>
+  </section>
+
+  <section class="bg-surface-container-lowest rounded-xl border border-outline-variant/60 shadow-sm p-space-lg space-y-4">
+    <div class="flex items-center justify-between">
+      <div><h2 class="font-headline-sm text-headline-sm text-on-surface">Perangkat Terhubung</h2><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Daftar perangkat kasir dan dapur yang terhubung ke Server Kasir ini.</p></div>
+      <button class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">refresh</span><span>Muat ulang</span></button>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full text-left border-collapse">
+        <thead><tr class="border-b border-outline-variant text-on-surface-variant font-label-md text-label-md"><th class="py-3 px-3 font-semibold">Nama Perangkat</th><th class="py-3 px-3 font-semibold">Tipe</th><th class="py-3 px-3 font-semibold">Alamat Terakhir</th><th class="py-3 px-3 font-semibold">Status</th><th class="py-3 px-3 font-semibold">Aktif Terakhir</th><th class="py-3 px-3 font-semibold text-right">Aksi</th></tr></thead>
+        <tbody class="divide-y divide-outline-variant/50 font-body-md text-body-md">
+          <tr class="hover:bg-surface-container-low/50"><td class="py-3.5 px-3 font-medium text-on-surface">HP Kasir Depan</td><td class="py-3.5 px-3 text-on-surface-variant">Android</td><td class="py-3.5 px-3 text-on-surface tabular-nums">192.168.1.112</td><td class="py-3.5 px-3"><span class="px-2.5 py-0.5 rounded-full bg-secondary-container/60 text-on-secondary-container font-label-md text-label-md font-semibold">Terhubung</span></td><td class="py-3.5 px-3 text-on-surface-variant tabular-nums">Baru saja</td><td class="py-3.5 px-3 text-right"><button class="px-3 py-1.5 rounded-lg border border-error/40 text-error font-label-md text-label-md" type="button">Cabut Akses</button></td></tr>
+          <tr class="hover:bg-surface-container-low/50"><td class="py-3.5 px-3 font-medium text-on-surface">Tablet Dapur</td><td class="py-3.5 px-3 text-on-surface-variant">Android</td><td class="py-3.5 px-3 text-on-surface tabular-nums">192.168.1.118</td><td class="py-3.5 px-3"><span class="px-2.5 py-0.5 rounded-full bg-secondary-container/60 text-on-secondary-container font-label-md text-label-md font-semibold">Terhubung</span></td><td class="py-3.5 px-3 text-on-surface-variant tabular-nums">2 menit lalu</td><td class="py-3.5 px-3 text-right"><button class="px-3 py-1.5 rounded-lg border border-error/40 text-error font-label-md text-label-md" type="button">Cabut Akses</button></td></tr>
+          <tr class="hover:bg-surface-container-low/50"><td class="py-3.5 px-3 font-medium text-on-surface">HP Kasir Cadangan</td><td class="py-3.5 px-3 text-on-surface-variant">Android</td><td class="py-3.5 px-3 text-on-surface tabular-nums">100.84.12.55</td><td class="py-3.5 px-3"><span class="px-2.5 py-0.5 rounded-full bg-primary-fixed text-primary font-label-md text-label-md font-semibold">Terdaftar</span></td><td class="py-3.5 px-3 text-on-surface-variant tabular-nums">Kemarin, 18:40</td><td class="py-3.5 px-3 text-right"><button class="px-3 py-1.5 rounded-lg border border-error/40 text-error font-label-md text-label-md" type="button">Cabut Akses</button></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="font-body-sm text-body-sm text-on-surface-variant pt-1">Perangkat baru akan muncul otomatis di sini setelah memindai QR Pairing.</p>
+  </section>
+
+  <section class="bg-surface-container-lowest rounded-xl border border-outline-variant/60 shadow-sm p-space-lg space-y-6">
+    <div><h2 class="font-headline-sm text-headline-sm text-on-surface">Diagnostik &amp; Bantuan</h2><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Periksa antarmuka jaringan, status firewall, dan panduan cepat pemecahan masalah.</p></div>
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div class="p-4 rounded-xl bg-surface-container-low/50 border border-outline-variant/50 space-y-3">
+        <h3 class="font-title-md text-title-md text-on-surface">Antarmuka Jaringan &amp; Koneksi Masuk</h3>
+        <div class="divide-y divide-outline-variant/40 font-body-sm text-body-sm">
+          <div class="py-2 flex items-center justify-between"><span class="text-on-surface-variant">Wi-Fi (<span class="tabular-nums text-on-surface font-medium">192.168.1.105</span>)</span><span class="text-on-secondary-container font-semibold">Terhubung</span></div>
+          <div class="py-2 flex items-center justify-between"><span class="text-on-surface-variant">Ethernet</span><span class="text-on-surface-variant">Tidak tersambung</span></div>
+          <div class="py-2 flex items-center justify-between"><span class="text-on-surface-variant">Tailscale (<span class="tabular-nums text-on-surface font-medium">100.84.12.40</span>)</span><span class="text-on-secondary-container font-semibold">Aktif</span></div>
+        </div>
+      </div>
+      <div class="p-4 rounded-xl bg-surface-container-low/50 border border-outline-variant/50 space-y-3">
+        <div class="flex items-center justify-between gap-3"><h3 class="font-title-md text-title-md text-on-surface">Windows Firewall</h3><button class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md" type="button"><span class="material-symbols-outlined">security</span><span>Perbaiki Firewall</span></button></div>
+        <p class="font-body-sm text-body-sm text-on-surface-variant">Jika HP kasir gagal terhubung, jalankan perintah berikut di Command Prompt (Administrator):</p>
+        <pre class="p-3 rounded-lg bg-inverse-surface text-inverse-on-surface font-body-sm text-body-sm overflow-x-auto tabular-nums"><code>netsh advfirewall firewall add rule name="MikroKas Server" dir=in action=allow protocol=TCP localport=8080</code></pre>
+      </div>
+    </div>
+    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div class="p-4 rounded-xl border border-outline-variant/60 bg-surface-container-lowest space-y-1.5"><div class="flex items-center gap-2 font-title-md text-title-md text-on-surface"><span class="material-symbols-outlined text-primary">terminal</span><span>Linux / macOS</span></div><p class="font-body-sm text-body-sm text-on-surface-variant">Pastikan port <span class="tabular-nums font-medium text-on-surface">8080</span> dibuka pada UFW (<code class="text-primary">ufw allow 8080/tcp</code>) atau izinkan aplikasi di System Settings &gt; Firewall.</p></div>
+      <div class="p-4 rounded-xl border border-outline-variant/60 bg-surface-container-lowest space-y-1.5"><div class="flex items-center gap-2 font-title-md text-title-md text-on-surface"><span class="material-symbols-outlined text-primary">router</span><span>Router WiFi</span></div><p class="font-body-sm text-body-sm text-on-surface-variant">Pastikan fitur AP Isolation / Client Isolation dalam keadaan nonaktif agar perangkat di jaringan WiFi yang sama dapat saling berkomunikasi.</p></div>
+      <div class="p-4 rounded-xl border border-outline-variant/60 bg-surface-container-lowest space-y-1.5"><div class="flex items-center gap-2 font-title-md text-title-md text-on-surface"><span class="material-symbols-outlined text-primary">fact_check</span><span>Cek Cepat</span></div><p class="font-body-sm text-body-sm text-on-surface-variant">Pastikan komputer server dan HP kasir berada pada SSID WiFi yang sama atau terhubung ke jaringan Tailscale yang sama.</p></div>
+    </div>
+  </section>
+
+  <section class="bg-surface-container-lowest rounded-xl border border-outline-variant/60 shadow-sm p-space-lg space-y-4">
+    <div><h2 class="font-headline-sm text-headline-sm text-on-surface">Mode Client</h2><p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Konfigurasi alamat Server Kasir tujuan apabila komputer ini digunakan sebagai Client PC.</p></div>
+    <div class="flex flex-col sm:flex-row sm:items-end gap-4">
+      <div class="w-full sm:w-64"><label class="block font-label-md text-label-md text-on-surface mb-1.5" for="client-ip">IP Server</label><input class="w-full rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-2.5 font-body-md text-body-md text-on-surface tabular-nums" id="client-ip" type="text" value="192.168.1.105"/></div>
+      <div class="w-full sm:w-32"><label class="block font-label-md text-label-md text-on-surface mb-1.5" for="client-port">Port</label><input class="w-full rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-2.5 font-body-md text-body-md text-on-surface tabular-nums" id="client-port" type="text" value="8080"/></div>
+      <button class="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface font-label-lg text-label-lg" type="button"><span class="material-symbols-outlined">sync</span><span>Perbarui Alamat Server</span></button>
+    </div>
+    <div class="flex items-center gap-2.5 px-4 py-3 rounded-lg bg-surface-container-low border border-outline-variant/50 text-on-surface-variant"><span class="material-symbols-outlined text-primary">cloud_done</span><span class="font-body-sm text-body-sm">Antrean Offline: <strong class="text-on-surface tabular-nums">0 transaksi</strong> menunggu sinkronisasi</span></div>
+  </section>
+</main>
+</body></html>
