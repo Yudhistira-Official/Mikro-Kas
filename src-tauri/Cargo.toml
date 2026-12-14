@@ -40,6 +40,9 @@ serde_json = "1"
 rusqlite = { version = "0.31", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
+# QR terminal untuk `mikrokas-host qr`: blok setengah Unicode + warna terbalik
+# (ANSI), dirancang agar tetap tanpa celah dan scan di PowerShell/CMD Windows.
+qr2term = "0.3.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 anyhow = "1"
 thiserror = "2"

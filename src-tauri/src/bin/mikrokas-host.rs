@@ -18,7 +18,7 @@
 //! skrip: exit code dan output tidak berubah.
 //!
 //! Parsing arg manual, HTTP memakai `std::net::TcpStream` + `serde_json`, QR
-//! ASCII memakai crate `qrcode` yang sudah ada.
+//! terminal memakai crate `qr2term` (blok setengah Unicode + warna terbalik).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -831,13 +831,13 @@ fn print_status<W: Write>(out: &mut W, status: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// `qr`: tampilkan info + QR ASCII, dan/atau simpan PNG dari endpoint `/qr`.
+/// `qr`: tampilkan info + QR terminal, dan/atau simpan PNG dari endpoint `/qr`.
 ///
 /// Mode output:
-/// - default: info + ASCII.
-/// - `--ascii`: hanya ASCII.
-/// - `--png <path>`: simpan PNG + info (tanpa ASCII).
-/// - `--png` + `--ascii`: simpan PNG + ASCII (tanpa info).
+/// - default: info + QR terminal (blok setengah + warna terbalik).
+/// - `--ascii`: hanya QR terminal.
+/// - `--png <path>`: simpan PNG + info (tanpa QR terminal).
+/// - `--png` + `--ascii`: simpan PNG + QR terminal (tanpa info).
 fn cmd_qr<W: Write>(
     out: &mut W,
     path: &Path,
@@ -874,8 +874,10 @@ fn cmd_qr<W: Write>(
         print_qr_info(out, &value)?;
     }
     if png.is_none() || ascii_only {
-        writeln!(out, "{}", render_ascii_qr(payload)?)
-            .map_err(|e| format!("gagal menulis output: {e}"))?;
+        let qr = render_terminal_qr(payload)?;
+        // String `qr2term` sudah diakhiri newline; tulis apa adanya supaya
+        // tidak ada baris kosong tambahan di terminal.
+        write!(out, "{qr}").map_err(|e| format!("gagal menulis output: {e}"))?;
     }
     Ok(())
 }
@@ -907,22 +909,30 @@ fn print_qr_info<W: Write>(out: &mut W, qr: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Render `payload_json` menjadi QR ASCII (blok `█`) untuk terminal.
+/// Render `payload_json` menjadi QR terminal memakai crate `qr2term`.
 ///
-/// Lebar modul 2 karakter dan tinggi 1 baris agar proporsi QR mendekati persegi
-/// di terminal (karakter terminal ±2x lebih tinggi daripada lebarnya).
+/// qr2term menggambar dua baris modul per baris teks memakai blok setengah
+/// (`▄`) dengan warna terbalik (ANSI). Blok bawah itu tidak menyisakan celah
+/// antar baris, sehingga pola QR menyambung dan scan di Windows
+/// Terminal/PowerShell/CMD — berbeda dengan grid kotak kecil versi lama.
+///
+/// Parameters:
+/// - `payload`: string yang dikodekan menjadi QR (payload pairing dari `/qr`).
 ///
 /// Returns:
-/// - `Ok(String)` QR multi-baris siap cetak.
-/// - `Err(String)` bila payload terlalu besar untuk QR.
-fn render_ascii_qr(payload: &str) -> Result<String, String> {
-    let code = qrcode::QrCode::new(payload.as_bytes())
-        .map_err(|e| format!("QR gagal dibuat: {e}"))?;
-    Ok(code
-        .render::<char>()
-        .quiet_zone(true)
-        .module_dimensions(2, 1)
-        .build())
+/// - `Ok(String)` QR multi-baris berisi escape ANSI, siap dicetak apa adanya.
+/// - `Err(String)` pesan actionable bila payload tidak bisa dikodekan.
+///
+/// Side effects: tidak ada; string dikembalikan, pencetakan ditangani pemanggil
+/// lewat writer `out` (CLI maupun buffer TUI).
+fn render_terminal_qr(payload: &str) -> Result<String, String> {
+    qr2term::generate_qr_string(payload.as_bytes()).map_err(|error| {
+        format!(
+            "QR pairing gagal dibuat: {error} (payload {} byte). Pastikan `payload_json` \
+             dari endpoint /qr valid; mulai ulang server lalu coba lagi.",
+            payload.len()
+        )
+    })
 }
 
 /// Cetak bantuan singkat.
@@ -1608,10 +1618,38 @@ mod tests {
     }
 
     #[test]
-    fn render_ascii_qr_produces_block_rows() {
-        let rendered = render_ascii_qr("mikrokas://pair?token=abc").unwrap();
-        assert!(rendered.contains('█'));
+    fn render_terminal_qr_uses_half_blocks_and_ansi() {
+        let rendered = render_terminal_qr(r#"{"v":1,"token":"abc"}"#).unwrap();
+        // qr2term menggambar dua baris modul per baris teks dengan `▄`; ini
+        // pola yang scan di terminal, bukan grid kotak kecil versi lama.
+        assert!(rendered.contains('▄'), "harus memakai blok setengah Unicode");
+        assert!(
+            rendered.contains("\u{1b}["),
+            "harus memuat escape ANSI warna terbalik"
+        );
+        assert!(!rendered.contains('█'), "tidak boleh memakai blok penuh");
         assert!(rendered.lines().count() > 5);
+    }
+
+    #[test]
+    fn cmd_qr_prints_info_and_terminal_qr_from_endpoint() {
+        let body: &'static str = r#"{"payload_json":"{\"v\":1,\"token\":\"abc\"}","server_ip":"192.168.1.10","port":8080,"endpoints":["http://192.168.1.10:8080"],"ttl_seconds":300,"expires_at":"2026-12-14T10:05:00Z","qr_png_base64":""}"#;
+        let path = temp_control_path("qr");
+        let port = spawn_mock_control(1, 200, body);
+        write_control(&path, port);
+
+        let mut out = Vec::new();
+        cmd_qr(&mut out, &path, None, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("MikroKas Pairing Android"));
+        assert!(text.contains("Endpoint: http://192.168.1.10:8080"));
+        assert!(text.contains("Alamat  : http://192.168.1.10:8080"));
+        assert!(text.contains("Berlaku : 5 menit"));
+        assert!(text.contains("Kedaluwarsa: 2026-12-14T10:05:00Z"));
+        assert!(text.contains('▄'));
+        assert!(text.contains("\u{1b}["));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
