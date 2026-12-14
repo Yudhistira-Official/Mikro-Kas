@@ -2762,12 +2762,13 @@ select optgroup {
 .lan-card {
   background: var(--color-surface-container-lowest, #FFFFFF);
   border: 1px solid var(--color-surface-border, #E2E8F0);
-  border-radius: 12px;
-  padding: 16px;
+  border-radius: 16px;
+  padding: 20px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
   min-width: 0;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 .lan-card__hint {
@@ -2786,8 +2787,9 @@ select optgroup {
 }
 
 .lan-card__title {
-  font-size: 16px;
-  font-weight: 600;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 24px;
   color: var(--color-text-primary, #1E293B);
   margin: 0;
 }
@@ -2800,23 +2802,29 @@ select optgroup {
 
 .lan-mode-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
 }
 
 .lan-mode-option {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding: 12px;
-  min-height: 88px;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px;
+  min-height: 128px;
   border-radius: 12px;
   border: 1px solid var(--color-surface-border, #E2E8F0);
-  background: var(--color-surface-container-low, #F8FAFC);
+  background: var(--color-surface-container-lowest, #FFFFFF);
   color: var(--color-text-primary, #1E293B);
   text-align: left;
   cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.lan-mode-option:hover {
+  border-color: var(--color-primary-fixed-dim, #BFDBFE);
 }
 
 .lan-mode-option:focus-visible {
@@ -2825,13 +2833,75 @@ select optgroup {
 }
 
 .lan-mode-option.is-selected {
-  border-color: var(--color-primary, #3B82F6);
+  border-color: var(--color-primary-container, #2563EB);
+  background: var(--color-surface-container-low, #F8FAFC);
+  box-shadow: 0 0 0 1px var(--color-primary-container, #2563EB);
+}
+
+.lan-mode-option__top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.lan-mode-option__icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--color-surface-container, #F1F5F9);
+  color: var(--color-on-surface-variant, #475569);
+  flex: 0 0 auto;
+}
+
+.lan-mode-option.is-selected .lan-mode-option__icon {
   background: var(--color-primary-fixed, #EFF6FF);
+  color: var(--color-primary, #3B82F6);
+}
+
+.lan-mode-option__pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--color-primary-fixed, #EFF6FF);
+  color: var(--color-primary-container, #2563EB);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  margin-right: auto;
+}
+
+.lan-mode-option__check {
+  display: inline-flex;
+  color: var(--color-primary-container, #2563EB);
+}
+
+.lan-mode-option__check .material-symbols-outlined {
+  font-size: 22px;
+  line-height: 1;
+}
+
+.lan-mode-option__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lan-mode-option__copy strong {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--color-on-surface, #1E293B);
 }
 
 .lan-mode-option span:last-child {
-  font-size: 12px;
-  line-height: 17px;
+  font-size: 13px;
+  line-height: 18px;
   color: var(--color-on-surface-variant);
 }
 
@@ -3096,8 +3166,8 @@ select optgroup {
 }
 
 .qr-pairing-img {
-  width: 220px;
-  height: 220px;
+  width: 176px;
+  height: 176px;
   border-radius: 12px;
   border: 1px solid var(--color-surface-border, #E2E8F0);
   background: #FFFFFF;
@@ -3105,8 +3175,8 @@ select optgroup {
 }
 
 .qr-pairing-placeholder {
-  width: 220px;
-  height: 220px;
+  width: 176px;
+  height: 176px;
   border-radius: 12px;
   border: 1px dashed var(--color-outline, #94A3B8);
   display: flex;
@@ -3116,7 +3186,8 @@ select optgroup {
   gap: 8px;
   color: var(--color-text-secondary, #64748B);
   font-size: 12px;
-  padding: 16px;
+  padding: 14px;
+  text-align: center;
 }
 
 .lan-status-bar {
@@ -3185,18 +3256,18 @@ select optgroup {
 
 .lan-remote-modes {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
 }
 
 .lan-remote-mode {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 12px;
+  padding: 14px;
   border: 1px solid var(--color-surface-border);
   border-radius: 12px;
-  background: var(--color-surface-container-low);
+  background: var(--color-surface-container-lowest);
   color: var(--color-text-primary);
   cursor: pointer;
 }
@@ -3207,7 +3278,8 @@ select optgroup {
 
 .lan-remote-mode.is-selected {
   border-color: var(--color-primary-container);
-  background: var(--color-primary-fixed);
+  background: var(--color-surface-container-low);
+  box-shadow: 0 0 0 1px var(--color-primary-container);
 }
 
 .lan-remote-mode-radio {
@@ -3388,6 +3460,676 @@ select optgroup {
 
 .lan-remote-admin-note strong {
   color: var(--color-text-primary);
+}
+
+/* ============================================================
+   Stitch redesign — Jaringan & Perangkat layout
+   ============================================================ */
+.lan-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+.lan-card--col {
+  height: 100%;
+}
+
+.lan-card__title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lan-card__meta {
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-card__meta strong {
+  color: var(--color-text-primary);
+}
+
+.lan-card__footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 14px;
+  margin-top: auto;
+  border-top: 1px solid var(--color-surface-border);
+}
+
+/* Badge status di header halaman (Host Aktif • Port 8080). */
+.lan-header-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--color-surface-border);
+  background: var(--color-surface-container-low);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-header-status__dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--color-outline);
+  flex: 0 0 auto;
+}
+
+.lan-header-status--success {
+  background: var(--color-success-surface);
+  border-color: var(--color-success-on);
+  color: var(--color-success-on);
+}
+
+.lan-header-status--success .lan-header-status__dot {
+  background: var(--color-income-green);
+}
+
+.lan-header-status--danger {
+  background: var(--color-danger-surface);
+  border-color: var(--color-danger-border);
+  color: var(--color-danger-on);
+}
+
+.lan-header-status--danger .lan-header-status__dot {
+  background: var(--color-expense-red);
+}
+
+.lan-header-status--info {
+  background: var(--color-primary-fixed);
+  border-color: var(--color-primary-fixed-dim);
+  color: var(--color-primary-container);
+}
+
+.lan-header-status--info .lan-header-status__dot {
+  background: var(--color-primary);
+}
+
+/* Field dengan label + helper di bawah input. */
+.lan-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lan-field--port {
+  width: 100%;
+  max-width: 256px;
+}
+
+.lan-field--narrow {
+  max-width: 128px;
+}
+
+.lan-field__label {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--color-text-primary);
+}
+
+.lan-field__help {
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-mode-footer {
+  align-items: flex-end;
+}
+
+.lan-mode-footer__action {
+  min-height: 44px;
+}
+
+.lan-info-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--color-warning-surface);
+  border: 1px solid var(--color-warning-border);
+  color: var(--color-warning-on);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 19px;
+}
+
+.lan-info-banner .material-symbols-outlined {
+  font-size: 20px;
+  flex: 0 0 auto;
+}
+
+/* Baris endpoint nyata (LAN / Tailscale) pada kartu Server Kasir. */
+.lan-endpoint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lan-endpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--color-surface-container-low);
+  border: 1px solid var(--color-surface-border);
+}
+
+.lan-endpoint-row__main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.lan-endpoint-row__main .material-symbols-outlined {
+  font-size: 20px;
+  color: var(--color-primary);
+}
+
+.lan-endpoint-row__label {
+  font-size: 14px;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-endpoint-row__value {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.lan-endpoint-row__port {
+  font-size: 13px;
+  color: var(--color-text-secondary);
+  flex: 0 0 auto;
+}
+
+.lan-kv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Toggle switch headless. */
+.lan-switch-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 4px;
+}
+
+.lan-switch-row__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lan-switch-row__title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+
+.lan-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  margin-top: 2px;
+  cursor: pointer;
+}
+
+.lan-switch__input {
+  position: absolute;
+  opacity: 0;
+  width: 44px;
+  height: 24px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.lan-switch__track {
+  width: 44px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--color-surface-container-highest);
+  transition: background 0.15s;
+  position: relative;
+}
+
+.lan-switch__track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: #FFFFFF;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
+  transition: transform 0.15s;
+}
+
+.lan-switch__input:checked + .lan-switch__track {
+  background: var(--color-primary-container);
+}
+
+.lan-switch__input:checked + .lan-switch__track::after {
+  transform: translateX(20px);
+}
+
+.lan-switch__input:focus-visible + .lan-switch__track {
+  outline: 2px solid var(--color-primary-container);
+  outline-offset: 2px;
+}
+
+.lan-switch__input:disabled + .lan-switch__track {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* QR Pairing: QR di kiri, alamat nyata di kanan. */
+.lan-qr-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.lan-qr-media {
+  flex: 0 0 auto;
+}
+
+.lan-qr-info {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.lan-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--color-on-surface-variant);
+  text-transform: uppercase;
+}
+
+.lan-qr-address {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 24px;
+  color: var(--color-primary);
+  margin-top: 2px;
+  word-break: break-all;
+}
+
+.lan-qr-endpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 4px 0 0;
+}
+
+.lan-qr-endpoint {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-qr-endpoint__label {
+  font-weight: 600;
+  color: var(--color-text-primary);
+  flex: 0 0 auto;
+}
+
+.lan-qr-endpoint__url {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lan-badge--timer {
+  gap: 6px;
+  background: var(--color-warning-surface);
+  color: var(--color-warning-on);
+  border: 1px solid var(--color-warning-border);
+}
+
+.lan-badge--timer .material-symbols-outlined {
+  font-size: 16px;
+  line-height: 1;
+}
+
+/* Tombol aksi berbahaya (Hentikan Server / Cabut Akses). */
+.lan-btn-danger {
+  border-color: var(--color-danger-border);
+  color: var(--color-danger-on);
+  background: var(--color-surface-bright);
+}
+
+.lan-btn-danger:hover {
+  background: var(--color-danger-surface);
+}
+
+.lan-btn-danger:active {
+  background: var(--color-danger-surface);
+}
+
+.lan-btn-sm {
+  padding: 6px 12px;
+  font-size: 13px;
+  line-height: 18px;
+  min-height: 32px;
+}
+
+/* Ringkasan bawah kartu Akses Luar Jaringan. */
+.lan-remote-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-surface-border);
+}
+
+@media (max-width: 767px) {
+  .lan-remote-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.lan-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--color-surface-container-low);
+  border: 1px solid var(--color-surface-border);
+  min-width: 0;
+}
+
+.lan-summary-box__label {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 17px;
+  color: var(--color-on-surface-variant);
+}
+
+.lan-summary-box__ok {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--color-success-on);
+}
+
+.lan-summary-box__ok .material-symbols-outlined {
+  font-size: 18px;
+}
+
+.lan-summary-box__error {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-danger-on);
+  overflow-wrap: anywhere;
+}
+
+.lan-remote-url-box--inline {
+  padding: 0;
+  border: none;
+  background: transparent;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lan-remote-url-box--inline .lan-remote-url-copy code {
+  color: var(--color-primary);
+  font-weight: 500;
+  font-size: 14px;
+}
+
+/* Diagnostik & Bantuan. */
+.lan-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+@media (max-width: 1023px) {
+  .lan-diag-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.lan-diag-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--color-surface-container-low);
+  border: 1px solid var(--color-surface-border);
+  min-width: 0;
+}
+
+.lan-diag-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lan-diag-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.lan-diag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--color-surface-border);
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.lan-diag-row:last-child {
+  border-bottom: none;
+}
+
+.lan-diag-row__label {
+  color: var(--color-on-surface-variant);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lan-diag-row__label strong {
+  color: var(--color-text-primary);
+}
+
+.lan-diag-row__value {
+  color: var(--color-on-surface-variant);
+  flex: 0 0 auto;
+}
+
+.lan-diag-row__value.is-ok {
+  color: var(--color-success-on);
+  font-weight: 600;
+}
+
+.lan-code-block {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: #0F172A;
+  color: #F8FAFC;
+  font-size: 12px;
+  line-height: 18px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-variant-numeric: tabular-nums;
+}
+
+.lan-help-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 899px) {
+  .lan-help-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.lan-help-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--color-surface-border);
+  background: var(--color-surface-container-lowest);
+  min-width: 0;
+}
+
+.lan-help-card__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--color-text-primary);
+}
+
+.lan-help-card__title .material-symbols-outlined {
+  font-size: 20px;
+  color: var(--color-primary);
+}
+
+.lan-help-card code {
+  font-size: 12px;
+  color: var(--color-primary);
+  overflow-wrap: anywhere;
+}
+
+/* Mode Client. */
+.lan-client-fields {
+  display: flex;
+  align-items: flex-end;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.lan-client-fields .lan-field:not(.lan-field--narrow) {
+  flex: 1 1 220px;
+  max-width: 280px;
+}
+
+.lan-client-fields__action {
+  min-height: 42px;
+}
+
+.lan-client-queue {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--color-surface-container-low);
+  border: 1px solid var(--color-surface-border);
+  color: var(--color-on-surface-variant);
+  font-size: 13px;
+  line-height: 19px;
+}
+
+.lan-client-queue .material-symbols-outlined {
+  font-size: 20px;
+  color: var(--color-primary);
+  flex: 0 0 auto;
+}
+
+.lan-client-queue strong {
+  color: var(--color-text-primary);
+}
+
+.lan-card .lan-btn-danger:focus-visible {
+  outline: 2px solid var(--color-primary-container);
+  outline-offset: 2px;
+}
+
+.lan-card .lan-btn-danger {
+  min-height: 40px;
+}
+
+.lan-card .lan-btn-sm {
+  min-height: 32px;
+}
+
+@media (max-width: 767px) {
+  .lan-card {
+    padding: 16px;
+  }
+
+  .lan-mode-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .lan-field--port {
+    max-width: none;
+  }
+
+  .lan-mode-footer__action {
+    width: 100%;
+  }
+
+  .lan-card__footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .lan-card__footer .btn-primary,
+  .lan-card__footer .btn-secondary {
+    width: 100%;
+  }
+
+  .lan-client-fields__action {
+    width: 100%;
+  }
 }
 
 .offline-banner {
