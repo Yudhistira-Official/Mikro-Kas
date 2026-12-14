@@ -14,6 +14,13 @@ edition = "2021"
 name = "mikrokas_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# CLI kontrol Host (`start`/`stop`/`status`/`qr`): binary terpisah dari aplikasi
+# Tauri agar tidak memuat webview, dan tidak pernah membuka SQLite.
+# Desain: docs/designs/host-headless-cli-design.md §6.
+[[bin]]
+name = "mikrokas-host"
+path = "src/bin/mikrokas-host.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
