@@ -122,6 +122,23 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      # Tauri menyalin sidecar ini ke samping binari utama (NSIS: $INSTDIR,
+      # Linux deb/rpm: /usr/bin, macOS .app: Contents/MacOS). Harus dibuat
+      # SEBELUM tauri-action karena `bundle.externalBin` memeriksa keberadaannya.
+      - name: Build CLI sidecar (mikrokas-host)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin mikrokas-host --target "$TARGET"
+          EXE=""
+          case "$TARGET" in
+            *windows*) EXE=".exe" ;;
+          esac
+          mkdir -p src-tauri/binaries
+          cp "src-tauri/target/$TARGET/release/mikrokas-host$EXE" \
+             "src-tauri/binaries/mikrokas-host-$TARGET$EXE"
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
@@ -151,6 +168,42 @@ jobs:
           releaseDraft: false
           prerelease: false
           args: --target ${{ matrix.target }}
+
+      # .dmg/.app tidak menjalankan skrip apa pun, jadi CLI pada PATH macOS
+      # memerlukan paket .pkg: memasang .app hasil tauri-action lalu menjalankan
+      # installer/macos/postinstall untuk membuat /usr/local/bin/mikrokas-host.
+      - name: Build dan unggah paket CLI macOS (.pkg)
+        if: matrix.platform == 'macos-latest' || matrix.platform == 'macos-15-intel'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+
+          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          APP_BUNDLE=$(ls -d "$APP_DIR"/*.app 2>/dev/null | head -n 1 || true)
+          if [ -z "$APP_BUNDLE" ]; then
+            echo "::error::Bundle .app tidak ditemukan; paket CLI macOS tidak bisa dibuat."
+            exit 1
+          fi
+
+          # --root memetakan isi direktori ke titik pasang (/), jadi app harus
+          # berada di root/Applications agar terpasang ke /Applications.
+          STAGE="$RUNNER_TEMP/mikrokas-cli-root"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Applications"
+          cp -R "$APP_BUNDLE" "$STAGE/Applications/"
+
+          chmod +x src-tauri/installer/macos/postinstall
+          pkgbuild --root "$STAGE" \
+            --scripts src-tauri/installer/macos \
+            --identifier com.yudhis.mikrokas.cli \
+            --version "$VERSION" \
+            mikrokas-cli.pkg
+
+          gh release upload "$TAG" mikrokas-cli.pkg --clobber
 
   build-android-apk:
     needs: build-and-release

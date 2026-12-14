@@ -244,6 +244,20 @@ mikrokas-host stop              # hentikan Server; aplikasi tetap hidup
 
 CLI **tidak pernah membuka atau menulis database**: semua aksi dikirim ke aplikasi lewat endpoint kontrol lokal. Satu-satunya penulisan adalah token pairing sementara saat `qr` diminta — sama seperti tombol **Buat / Perbarui QR** di aplikasi; data toko, produk, dan transaksi tidak berubah.
 
+#### Setelah install: `mikrokas-host` sudah di PATH
+
+Installer resmi menaruh `mikrokas-host` di PATH sehingga bisa langsung dipanggil:
+
+- **Windows:** installer NSIS memasang `mikrokas-host.exe` di folder aplikasi dan menambahkan folder itu ke PATH pengguna; uninstall menghapusnya kembali.
+- **Linux (.deb/.rpm):** binary terpasang di `/usr/bin/mikrokas-host`. AppImage tidak mengubah PATH global — panggil lewat path absolut di dalam AppImage atau gunakan `.deb`/`.rpm`.
+- **macOS:** unduh `mikrokas-cli.pkg` dari halaman rilis; paket ini membuat symlink `/usr/local/bin/mikrokas-host` ke dalam `mikrokas.app`.
+
+```bash
+mikrokas-host start|stop|status|qr
+```
+
+Terminal yang sudah terbuka sebelum instalasi perlu **ditutup lalu dibuka lagi** (Windows: buka Command Prompt/PowerShell baru; macOS/Linux: buka terminal/login baru) agar PATH baru terbaca. Jika perintah tetap tidak dikenali, periksa PATH pengguna dan pastikan folder instalasi ada di dalamnya.
+
 ## Struktur Project
 
 ```text

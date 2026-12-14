@@ -1,0 +1,32 @@
+#!/bin/sh
+# postinstall — paket macOS MikroKas CLI.
+#
+# Tujuan: membuat symlink /usr/local/bin/mikrokas-host ke binary CLI di dalam
+# MikroKas.app, supaya `mikrokas-host start|stop|status|qr` bisa dipanggil dari
+# terminal tanpa path absolut.
+#
+# pkgbuild menjalankan skrip ini sebagai root saat paket dipasang. Skrip harus
+# idempoten (aman bila paket dipasang ulang / di-upgrade) dan tidak boleh gagal
+# hanya karena .app tidak ditemukan (mis. pengguna memasang app di lokasi lain).
+
+set -eu
+
+APP_BUNDLE=""
+for candidate in /Applications/*.app; do
+    if [ -x "$candidate/Contents/MacOS/mikrokas-host" ]; then
+        APP_BUNDLE="$candidate"
+        break
+    fi
+done
+
+if [ -z "$APP_BUNDLE" ]; then
+    echo "mikrokas: MikroKas.app (atau binari mikrokas-host) tidak ditemukan di /Applications; symlink CLI dilewati." >&2
+    exit 0
+fi
+
+mkdir -p /usr/local/bin
+ln -sf "$APP_BUNDLE/Contents/MacOS/mikrokas-host" /usr/local/bin/mikrokas-host
+chmod 755 "$APP_BUNDLE/Contents/MacOS/mikrokas-host"
+chmod 755 /usr/local/bin/mikrokas-host
+
+echo "mikrokas: /usr/local/bin/mikrokas-host -> $APP_BUNDLE/Contents/MacOS/mikrokas-host"
