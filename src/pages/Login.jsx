@@ -43,12 +43,15 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
   const [showModePicker, setShowModePicker] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
   const [modeError, setModeError] = useState("");
-  // Form kredensial admin untuk mengaktifkan mode Host dari Login.
+  // Form kredensial admin untuk mengubah mode perangkat dari Login.
   const [adminPrompt, setAdminPrompt] = useState(false);
   const [adminUser, setAdminUser] = useState("");
   const [adminPass, setAdminPass] = useState("");
   const [adminBusy, setAdminBusy] = useState(false);
   const [adminError, setAdminError] = useState("");
+  // Mode tujuan yang menunggu autentikasi admin (mis. keluar dari Host ke
+  // Client PC). Null berarti belum ada permintaan yang tertunda.
+  const [pendingMode, setPendingMode] = useState(null);
   // Status probe Host: "unknown" | "checking" | "reachable" | "unreachable".
   const [clientHealth, setClientHealth] = useState("unknown");
 
@@ -250,7 +253,8 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
    * - Memancarkan `runtime-config-changed` agar App memuat ulang konfigurasi.
    * - Untuk `client_pc`, membuka `ServerConfigModal` lewat `onOpenServerConfig`
    *   agar IP Server bisa diisi; bila modal ditutup, pengguna tetap di Login.
-   * - Mode `server` tanpa sesi admin hanya menampilkan pesan dan tidak menulis.
+   * - Perubahan yang melibatkan mode `server` (masuk atau keluar) menuntut sesi
+   *   admin: tanpa sesi admin, `pendingMode` disimpan dan form admin dibuka.
    */
   const handleModeSelect = async (nextMode) => {
     if (modeBusy) return;
@@ -264,11 +268,14 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
     setModeError("");
     setModeBusy(true);
     try {
-      if (nextMode === "server") {
+      // Masuk ke Host maupun keluar dari Host sama-sama mengubah peran
+      // perangkat, jadi keduanya wajib sesi admin (desain §3 keputusan 1C).
+      if (nextMode === "server" || currentMode === "server") {
         // Login dirender saat `currentUser` null, tetapi sesi bisa masih
-        // tersimpan di backend; cek eksplisit sebelum menyalakan Host.
+        // tersimpan di backend; cek eksplisit sebelum mengubah mode.
         const session = await invoke("get_current_user").catch(() => null);
         if (!session || session.role !== "admin") {
+          setPendingMode(nextMode);
           setAdminError("");
           setAdminUser("");
           setAdminPass("");
@@ -288,7 +295,7 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
   };
 
   /**
-   * Autentikasi admin dari Login lalu aktifkan mode Host.
+   * Autentikasi admin dari Login lalu terapkan mode perangkat yang tertunda.
    *
    * Parameters:
    * - `event`: submit form kredensial admin.
@@ -297,10 +304,10 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
    * - Promise<void>
    *
    * Side effects:
-   * - `login_user` membuat sesi admin, `set_runtime_mode` menulis mode server
-   *   (dan menyalakan LAN server), lalu `onLogin` + navigasi ke aplikasi.
+   * - `login_user` membuat sesi admin, `set_runtime_mode` menulis mode tujuan
+   *   (`pendingMode`, default `server`), lalu `onLogin` + navigasi ke aplikasi.
    */
-  const handleAdminHostSubmit = async (event) => {
+  const handleAdminSubmit = async (event) => {
     event.preventDefault();
     if (!adminUser.trim() || !adminPass) {
       setAdminError("Username dan password wajib diisi");
@@ -316,14 +323,16 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
       if (user?.role !== "admin") {
         await invoke("logout_user").catch(() => {});
         setAdminError(
-          "Akun ini bukan admin. Gunakan akun admin untuk mengaktifkan mode Host.",
+          "Akun ini bukan admin. Gunakan akun admin untuk mengubah mode perangkat.",
         );
         return;
       }
-      await invoke("set_runtime_mode", { mode: "server" });
+      const target = pendingMode || "server";
+      await invoke("set_runtime_mode", { mode: target });
       window.dispatchEvent(new Event("runtime-config-changed"));
       setShowModePicker(false);
       setAdminPrompt(false);
+      setPendingMode(null);
       onLogin(user);
       navigate("/", { replace: true });
     } catch (err) {
@@ -663,9 +672,9 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
             ) : null}
 
             {adminPrompt ? (
-              <form className="mode-picker__admin" onSubmit={handleAdminHostSubmit}>
+              <form className="mode-picker__admin" onSubmit={handleAdminSubmit}>
                 <p className="mode-picker__desc">
-                  Masuk sebagai admin untuk mengaktifkan mode Host.
+                  Masuk sebagai admin untuk mengubah mode perangkat.
                 </p>
                 <label className="login-label" htmlFor="mode-admin-username">
                   Username admin
@@ -709,7 +718,7 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
                     Batal
                   </button>
                   <button type="submit" className="btn-primary" disabled={adminBusy}>
-                    {adminBusy ? "Memproses…" : "Aktifkan Host"}
+                    {adminBusy ? "Memproses…" : "Terapkan Mode"}
                   </button>
                 </div>
               </form>
