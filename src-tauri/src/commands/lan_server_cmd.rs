@@ -645,6 +645,53 @@ pub fn set_runtime_mode(
     Ok(config)
 }
 
+/// Baca `server_port` tersimpan dari `app_runtime_config` (read-only).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+///
+/// Returns:
+/// - `server_port` baris id = 1, atau 8080 bila baris/tabel tidak terbaca.
+///
+/// Side effects: hanya SELECT; `server_port` tidak pernah ditulis. Dipakai
+/// control endpoint (`POST /start`) yang wajib bebas tulisan DB.
+pub(crate) fn read_server_port(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT server_port FROM app_runtime_config WHERE id = 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(8080)
+}
+
+/// Baca `server_instance_id` yang SUDAH ada tanpa membuat baru (read-only).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `app_runtime_config`.
+///
+/// Returns:
+/// - `Ok(String)`: UUID identitas Server yang tersimpan (ter-trim).
+/// - `Err(String)`: pesan Indonesia baku bila identitas belum ada.
+///
+/// Side effects: hanya SELECT; tidak memanggil `ensure_server_instance_id`
+/// sehingga tidak pernah menulis kolom `server_instance_id`.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn read_server_instance_id(conn: &Connection) -> Result<String, String> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT server_instance_id FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|e| format!("baca server_instance_id gagal: {e}"))?
+        .flatten();
+    existing
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "Jalankan aplikasi sekali untuk menyiapkan identitas server.".to_string())
+}
+
 fn paired_devices_count(app: &AppHandle) -> i64 {
     let state = app.state::<DbState>();
     let conn = match state.0.lock() {
@@ -659,7 +706,10 @@ fn paired_devices_count(app: &AppHandle) -> i64 {
     .unwrap_or(0)
 }
 
-fn build_status(app: &AppHandle) -> LanServerStatusView {
+/// Status LAN Server untuk control endpoint lokal (`GET /status`).
+///
+/// Read-only: hanya membaca state server, adapter, dan tunnel.
+pub(crate) fn build_status(app: &AppHandle) -> LanServerStatusView {
     let running_port = running_port(app);
 
     // Desktop: deteksi adapter sekali, lalu turunkan `local_ips`/`primary_ip` dari hasil
@@ -1257,6 +1307,89 @@ fn generate_pairing_qr_desktop(
     })
 }
 
+/// Bangun payload QR pairing untuk control endpoint lokal (`GET /qr`).
+///
+/// Parameters:
+/// - `app`: handle aplikasi (akses `DbState` dan status tunnel live).
+///
+/// Returns:
+/// - `Ok(PairingQrResponse)`: payload QR + PNG base64 + endpoint.
+/// - `Err(String)`: tidak ada IP LAN, `server_instance_id` belum ada, atau
+///   pembuatan token/QR gagal.
+///
+/// Side effects:
+/// - Hanya SELECT untuk identitas server & port (TIDAK memanggil
+///   `ensure_server_instance_id`).
+/// - Menulis satu token pairing sementara (`lan_pairing_tokens`, TTL 5 menit)
+///   dan me-reset hitungan percobaan masuk pra-QR (state memori).
+#[cfg(not(target_os = "android"))]
+pub fn generate_pairing_qr_control(app: &AppHandle) -> Result<PairingQrResponse, String> {
+    let interfaces = crate::lan_server::detect_ranked_interfaces();
+    let selected_ip = interfaces
+        .first()
+        .map(|iface| iface.ip.clone())
+        .ok_or_else(|| "Tidak ada IPv4 LAN aktif yang terdeteksi".to_string())?;
+
+    let state = app.state::<DbState>();
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    // Read-only: CLI tidak boleh menyiapkan identitas server sendiri.
+    let server_id = read_server_instance_id(&conn)?;
+    let port = read_server_port(&conn);
+    let (pairing_token, expires_at) = crate::lan_server::auth::create_pairing_token(
+        &conn,
+        None,
+        crate::lan_server::auth::PAIRING_TTL_SECONDS,
+    )
+    .map_err(|e| e.message)?;
+    let tunnel_view = crate::lan_server::tunnel::build_tunnel_status(app, &conn);
+    let active_remote_url = if tunnel_view.status == "running" {
+        tunnel_view.public_url.clone()
+    } else if tunnel_view.mode == "custom" {
+        tunnel_view.remote_url.clone()
+    } else {
+        None
+    };
+    drop(conn);
+
+    let candidate_ips = crate::lan_server::select_candidate_ips(&interfaces, Some(&selected_ip), 3);
+    let endpoints = build_qr_endpoints(&candidate_ips, port, active_remote_url.as_deref());
+    let health_url = format!("http://{}:{}/api/health", selected_ip, port);
+
+    let payload = serde_json::json!({
+        "app": "mikrokas",
+        "server_ip": selected_ip,
+        "port": port,
+        "pairing_token": pairing_token,
+        "candidates": &candidate_ips,
+        "endpoints": &endpoints,
+        "remote_url": &active_remote_url,
+        "server_id": &server_id,
+    });
+    let payload_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let qr_png_base64 = crate::qris::generate_qr_image_base64(&payload_json)
+        .map_err(|e| format!("Gagal membuat QR: {e:?}"))?;
+
+    // QR baru = baseline baru, sama seperti jalur GUI.
+    if let Some(lan_state) = app.try_state::<crate::lan_server::LanServerState>() {
+        lan_state.reset_inbound_attempts();
+    }
+
+    Ok(PairingQrResponse {
+        payload_json,
+        qr_png_base64,
+        expires_at,
+        ttl_seconds: crate::lan_server::auth::PAIRING_TTL_SECONDS,
+        server_ip: selected_ip,
+        port,
+        pairing_token,
+        candidate_ips,
+        endpoints,
+        remote_url: active_remote_url,
+        health_url,
+        server_id,
+    })
+}
+
 /// Ganti `server_instance_id` Server dengan UUID v4 baru (desktop only).
 ///
 /// Parameters:
@@ -1423,8 +1556,9 @@ pub fn revoke_paired_device(
 mod tests {
     use super::{
         apply_firewall_rule, apply_mode_db, guard_mode_change, is_client_mode, platform_name,
-        read_runtime_config, regenerate_server_instance_id_db, reject_client_write,
-        set_headless_enabled_db, validate_selected_server_ip,
+        read_runtime_config, read_server_instance_id, read_server_port,
+        regenerate_server_instance_id_db, reject_client_write, set_headless_enabled_db,
+        validate_selected_server_ip,
     };
     use crate::commands::user_cmd::{AuthState, User};
     use crate::lan_types::NetworkInterface;
@@ -1831,5 +1965,63 @@ mod tests {
             guard_mode_change(&conn, &anonymous(), "server").is_ok(),
             "retry mode server (mis. port baru) bukan masuk/keluar Host"
         );
+    }
+
+    /// Baca `server_instance_id` mentah (None bila NULL).
+    fn read_server_id(conn: &Connection) -> Option<String> {
+        conn.query_row(
+            "SELECT server_instance_id FROM app_runtime_config WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn read_server_instance_id_errors_when_null_without_writing() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+        let err = read_server_instance_id(&conn).unwrap_err();
+        assert_eq!(
+            err, "Jalankan aplikasi sekali untuk menyiapkan identitas server.",
+            "CLI/control tidak boleh membuat identitas server sendiri"
+        );
+        assert_eq!(
+            read_server_id(&conn),
+            None,
+            "identitas server tidak boleh dibuat oleh jalur read-only"
+        );
+    }
+
+    #[test]
+    fn read_server_instance_id_returns_existing_value() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+        conn.execute(
+            "UPDATE app_runtime_config SET server_instance_id = 'srv-123' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read_server_instance_id(&conn).unwrap(), "srv-123");
+    }
+
+    #[test]
+    fn read_server_port_is_read_only() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+        conn.execute(
+            "UPDATE app_runtime_config SET server_port = 9191 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read_server_port(&conn), 9191);
+        let port: i64 = conn
+            .query_row(
+                "SELECT server_port FROM app_runtime_config WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(port, 9191, "server_port tidak boleh berubah");
     }
 }

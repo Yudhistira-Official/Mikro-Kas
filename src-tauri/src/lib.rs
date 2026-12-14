@@ -6,6 +6,8 @@
 mod commands;
 mod db;
 #[cfg(not(target_os = "android"))]
+mod host_control;
+#[cfg(not(target_os = "android"))]
 mod lan_server;
 mod lan_client;
 // DTO LAN dipakai bersama desktop & Android: deklarasi wajib tanpa cfg agar
@@ -104,6 +106,12 @@ pub fn run() {
                 // TunnelHandle::drop ikut mematikan cloudflared saat state dilepas;
                 // RunEvent::Exit di bawah memastikan hal itu terjadi sebelum proses keluar.
                 app.manage(lan_server::tunnel::TunnelHandle::default());
+                // Control endpoint lokal (CLI `mikrokas-host`): harus hidup di semua
+                // mode desktop, termasuk saat jendela disembunyikan/ditutup di tray.
+                match host_control::spawn(app.handle().clone()) {
+                    Ok(port) => logger::log(&format!("HOST_CONTROL: aktif di 127.0.0.1:{port}")),
+                    Err(e) => logger::log(&format!("HOST_CONTROL: gagal start: {e}")),
+                }
                 if runtime_mode == "server" {
                     // Baca mode/port/flag setup dalam satu query di bawah mutex DB, lalu
                     // pastikan identitas server terisi SEBELUM lock dilepas.
