@@ -44,6 +44,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 anyhow = "1"
 thiserror = "2"
 base64 = "0.22"
+# TUI layar penuh untuk binary `mikrokas-host` (raw mode + alternate screen).
+# Hanya binari CLI yang memakainya; aplikasi Tauri tidak menyentuh modul ini.
+crossterm = "0.28"
 tauri-plugin-fs = "2"
 bcrypt = "0.15"
 zip = { version = "2", default-features = false, features = ["deflate"] }

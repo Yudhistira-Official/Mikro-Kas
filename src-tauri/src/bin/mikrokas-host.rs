@@ -13,20 +13,27 @@
 //! mikrokas-host qr [--png <path>] [--ascii]
 //! ```
 //!
-//! Tanpa argumen CLI membuka menu interaktif di stdin/stdout (tanpa dependency
-//! baru, teks ASCII agar terbaca di cmd.exe/PowerShell/terminal POSIX).
-//! Subcommand tetap ada untuk skrip: exit code dan output tidak berubah.
+//! Tanpa argumen CLI membuka TUI layar penuh (raw mode + alternate screen,
+//! `crossterm`) seperti agent harness di terminal. Subcommand tetap ada untuk
+//! skrip: exit code dan output tidak berubah.
 //!
-//! Tanpa dependency baru: parsing arg manual, HTTP memakai `std::net::TcpStream`
-//! + `serde_json`, QR ASCII memakai crate `qrcode` yang sudah ada.
+//! Parsing arg manual, HTTP memakai `std::net::TcpStream` + `serde_json`, QR
+//! ASCII memakai crate `qrcode` yang sudah ada.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::style::{Attribute, Print, SetAttribute};
+use crossterm::terminal::{
+    self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use crossterm::{execute, queue};
 use serde_json::Value;
 
 /// Header wajib pada setiap request control endpoint (sama dengan WP-B).
@@ -61,8 +68,9 @@ enum Command {
     Stop,
     Status { json: bool },
     Qr { png: Option<PathBuf>, ascii: bool },
-    /// Tanpa argumen perintah: menu interaktif di stdin/stdout.
-    Tui,
+    /// Tanpa argumen perintah: TUI layar penuh. `tray` diteruskan ke spawn
+    /// supaya `mikrokas-host --tray` tetap memilih tray saat mulai dari menu.
+    Tui { tray: bool },
     Help,
 }
 
@@ -123,7 +131,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     // Tanpa perintah: buka menu interaktif (bukan error) agar ramah pengguna.
     // `help` eksplisit tetap mencetak bantuan untuk skrip/dokumentasi.
     let command = match name.as_deref() {
-        None => Command::Tui,
+        None => Command::Tui { tray },
         Some("help") => Command::Help,
         Some("start") => Command::Start { port, tray },
         Some("stop") => {
@@ -474,9 +482,13 @@ fn gui_executable() -> Result<PathBuf, String> {
 
 /// Jalankan aplikasi GUI dalam mode headless (`--headless`, alias `--tray`).
 ///
+/// Parameters:
+/// - `out`: tujuan pesan status (stdout CLI atau buffer TUI).
+/// - `tray`: `true` memakai `--tray`; selain itu `--headless`.
+///
 /// Side effects: membuat proses anak yang hidup mandiri (stdio dibuang), lalu
 /// langsung kembali tanpa menunggu proses selesai.
-fn spawn_gui(tray: bool) -> Result<(), String> {
+fn spawn_gui<W: Write>(out: &mut W, tray: bool) -> Result<(), String> {
     let executable = gui_executable()?;
     let flag = if tray { "--tray" } else { "--headless" };
     ProcessCommand::new(&executable)
@@ -486,35 +498,121 @@ fn spawn_gui(tray: bool) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("gagal menjalankan {}: {e}", executable.display()))?;
-    println!("Menjalankan {} {flag} ...", executable.display());
+    writeln!(out, "Menjalankan {} {flag} ...", executable.display())
+        .map_err(|e| format!("gagal menulis output: {e}"))?;
     Ok(())
 }
 
-/// Tunggu sampai control endpoint menjawab `GET /status` dengan 200.
+/// Hasil pemeriksaan `host_control.json` sebelum memulai server.
+#[derive(Debug)]
+enum ControlProbe {
+    /// `GET /status` menjawab 200: aplikasi hidup dan port ini boleh dipakai.
+    Alive(ControlFile),
+    /// Endpoint menjawab tetapi `/status` bukan 200 (mis. token salah / 500):
+    /// jangan spawn; coba `POST /start` dan laporkan hasil aslinya.
+    Rejected(ControlFile),
+    /// File ada tetapi endpoint tidak menjawab: file basi dari proses lama.
+    Dead(String),
+}
+
+/// Cek apakah control endpoint yang tercantum di `path` benar-benar hidup.
 ///
 /// Returns:
-/// - `Ok(ControlFile)` berisi port+token yang sudah terbukti hidup.
-/// - `Err(String)` setelah [`STARTUP_TIMEOUT`] dengan error terakhir.
+/// - `Alive`: port+token terbukti melayani `/status`.
+/// - `Rejected`: koneksi berhasil tetapi respons bukan 200.
+/// - `Dead`: file tidak terbaca/valid atau koneksi gagal (file basi).
+fn probe_control(path: &Path) -> ControlProbe {
+    let control = match read_control_file(path) {
+        Ok(control) => control,
+        Err(message) => return ControlProbe::Dead(message),
+    };
+    match http_request(control.port, "GET", "/status", &control.token) {
+        Ok(response) if response.status == 200 => ControlProbe::Alive(control),
+        Ok(_response) => ControlProbe::Rejected(control),
+        Err(message) => ControlProbe::Dead(message),
+    }
+}
+
+/// Path karantina control file basi: `<file>.stale`.
+fn stale_control_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".stale");
+    PathBuf::from(name)
+}
+
+/// Singkirkan control file basi agar aplikasi baru bisa menulis file segar.
+///
+/// Returns:
+/// - `Ok(())` bila file lama sudah dipindah/dihapus (atau memang tidak ada).
+/// - `Err(String)` bila file lama masih ada dan tidak bisa disingkirkan.
+///
+/// Side effects: me-rename (atau menghapus) `path` bila ada.
+fn quarantine_stale_control<W: Write>(out: &mut W, path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let stale = stale_control_path(path);
+    // Windows menolak rename bila tujuan sudah ada; buang salinan lama dulu.
+    let _ = std::fs::remove_file(&stale);
+    match std::fs::rename(path, &stale) {
+        Ok(()) => {
+            let _ = writeln!(out, "Control file lama dipindahkan ke {}", stale.display());
+            Ok(())
+        }
+        Err(rename_error) => {
+            std::fs::remove_file(path).map_err(|remove_error| {
+                format!(
+                    "control file lama tidak bisa disingkirkan (rename: {rename_error}; \
+                     hapus: {remove_error}); hapus {} lalu coba lagi",
+                    path.display()
+                )
+            })?;
+            let _ = writeln!(out, "Control file lama dihapus (rename gagal: {rename_error})");
+            Ok(())
+        }
+    }
+}
+
+/// Apakah control file lebih baru dari waktu `after`?
+///
+/// File basi sudah dikarantina sebelum spawn; pemeriksaan mtime ini mencegah
+/// port lama dipakai bila file lama sempat muncul lagi.
+fn control_file_is_fresh(path: &Path, after: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .map(|modified| modified >= after)
+        .unwrap_or(false)
+}
+
+/// Tunggu control file **baru** (mtime setelah spawn) yang menjawab `/status`.
+///
+/// Returns:
+/// - `Ok(ControlFile)` berisi port+token dari file baru yang sudah hidup.
+/// - `Err(String)` setelah [`STARTUP_TIMEOUT`] dengan pesan actionable.
 ///
 /// Side effects: polling file kontrol + koneksi loopback setiap
 /// [`POLL_INTERVAL`] sampai batas waktu.
-fn wait_for_control(path: &Path) -> Result<ControlFile, String> {
+fn wait_for_fresh_control(path: &Path, fresh_after: SystemTime) -> Result<ControlFile, String> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
-    let mut last_error = "control endpoint belum siap".to_string();
+    let mut last_error = "control file baru belum muncul".to_string();
     while Instant::now() < deadline {
-        match read_control_file(path) {
-            Ok(control) => match http_request(control.port, "GET", "/status", &control.token) {
-                Ok(response) if response.status == 200 => return Ok(control),
-                Ok(response) => last_error = error_message(&response),
+        if control_file_is_fresh(path, fresh_after) {
+            match read_control_file(path) {
+                Ok(control) => match http_request(control.port, "GET", "/status", &control.token) {
+                    Ok(response) if response.status == 200 => return Ok(control),
+                    Ok(response) => last_error = error_message(&response),
+                    Err(e) => last_error = e,
+                },
                 Err(e) => last_error = e,
-            },
-            Err(e) => last_error = e,
+            }
+        } else {
+            last_error = "control file masih yang lama / belum ditulis ulang".to_string();
         }
         std::thread::sleep(POLL_INTERVAL);
     }
     Err(format!(
-        "aplikasi tidak siap dalam {} detik ({last_error}); jalankan ulang aplikasi",
-        STARTUP_TIMEOUT.as_secs()
+        "GUI tidak menulis control file baru. Pastikan mikrokas.exe di folder yang sama \
+         adalah build terbaru yang mendukung --headless/--tray. ({last_error})"
     ))
 }
 
@@ -524,29 +622,67 @@ fn wait_for_control(path: &Path) -> Result<ControlFile, String> {
 
 /// `start`: nyalakan server; spawn aplikasi headless bila belum berjalan.
 ///
+/// Alur anti-port-basi:
+/// 1. Bila `host_control.json` ada, probe `GET /status`.
+/// 2. Hidup → jangan spawn; cukup `POST /start` (token salah → error, bukan spawn).
+/// 3. Mati → karantina file lama (`.stale`) supaya port lama tidak pernah dipakai.
+/// 4. Spawn GUI, tunggu file **baru** (mtime setelah spawn) + `/status` 200.
+///
 /// Side effects:
-/// - Bila aplikasi belum berjalan: menjalankan proses `mikrokas --headless`.
+/// - Bila perlu: menjalankan proses `mikrokas --headless`/`--tray`.
 /// - Meminta control endpoint menyalakan LAN Server (DB tidak diubah CLI).
-fn cmd_start(path: &Path, port: Option<u16>, tray: bool) -> Result<(), String> {
-    // 1) Coba endpoint yang sudah ada. Gagal konek = aplikasi belum berjalan.
-    if let Ok(control) = read_control_file(path) {
-        if let Ok(response) = http_request(control.port, "POST", &start_path(port), &control.token) {
-            // 401/500: aplikasi hidup tapi menolak (token salah, bind gagal).
-            let value = ensure_success(&response)?;
-            return print_started(&value, path);
+fn cmd_start<W: Write>(
+    out: &mut W,
+    path: &Path,
+    port: Option<u16>,
+    tray: bool,
+) -> Result<(), String> {
+    // 1) Bila control file ada, pastikan endpoint-nya benar-benar hidup.
+    if path.exists() {
+        match probe_control(path) {
+            ControlProbe::Alive(control) => {
+                // Aplikasi sudah jalan: jangan spawn; cukup minta mulai server.
+                let response =
+                    http_request(control.port, "POST", &start_path(port), &control.token)?;
+                let value = ensure_success(&response)?;
+                return print_started(out, &value, path);
+            }
+            ControlProbe::Rejected(control) => {
+                // Endpoint hidup (menjawab) tetapi `/status` bukan 200. Jangan
+                // spawn; coba `POST /start` dan laporkan hasil aslinya
+                // (mis. token salah / server gagal bind).
+                let response =
+                    http_request(control.port, "POST", &start_path(port), &control.token)?;
+                let value = ensure_success(&response)?;
+                return print_started(out, &value, path);
+            }
+            ControlProbe::Dead(message) => {
+                // File basi: port lama sudah mati. Singkirkan sebelum spawn.
+                writeln!(
+                    out,
+                    "Control file lama tidak merespons ({message}); menyingkirkannya..."
+                )
+                .map_err(|e| format!("gagal menulis output: {e}"))?;
+                quarantine_stale_control(out, path)?;
+            }
         }
     }
 
-    // 2) Jalankan aplikasi headless, tunggu endpoint, lalu minta start.
-    spawn_gui(tray)?;
-    let control = wait_for_control(path)?;
+    // 2) Spawn GUI headless, lalu tunggu file kontrol BARU (bukan port lama).
+    let fresh_after = SystemTime::now();
+    spawn_gui(out, tray)?;
+    let control = wait_for_fresh_control(path, fresh_after)?;
     let response = http_request(control.port, "POST", &start_path(port), &control.token)?;
     let value = ensure_success(&response)?;
-    print_started(&value, path)
+    print_started(out, &value, path)
 }
 
 /// Cetak `Host aktif di <alamat>` memakai `/status` (IP LAN, bukan loopback).
-fn print_started(start_response: &Value, path: &Path) -> Result<(), String> {
+fn print_started<W: Write>(
+    out: &mut W,
+    start_response: &Value,
+    path: &Path,
+) -> Result<(), String> {
     let started_port = start_response.get("port").and_then(Value::as_u64);
     let status = fetch_status(path).ok();
 
@@ -557,7 +693,7 @@ fn print_started(start_response: &Value, path: &Path) -> Result<(), String> {
             let port = started_port.unwrap_or(0);
             format!("http://127.0.0.1:{port}")
         });
-    println!("Host aktif di {address}");
+    writeln!(out, "Host aktif di {address}").map_err(|e| format!("gagal menulis output: {e}"))?;
 
     // Endpoint tambahan (mis. IP kandidat lain) membantu bila LAN multi-adapter.
     if let Some(status) = status.as_ref() {
@@ -567,7 +703,8 @@ fn print_started(start_response: &Value, path: &Path) -> Result<(), String> {
             .map(|list| list.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         for endpoint in extras.into_iter().filter(|endpoint| *endpoint != address) {
-            println!("  - {endpoint}");
+            writeln!(out, "  - {endpoint}")
+                .map_err(|e| format!("gagal menulis output: {e}"))?;
         }
     }
     Ok(())
@@ -589,7 +726,7 @@ fn host_address(status: &Value) -> Option<String> {
 }
 
 /// `stop`: hentikan LAN Server + tunnel; aplikasi tetap hidup.
-fn cmd_stop(path: &Path) -> Result<(), String> {
+fn cmd_stop<W: Write>(out: &mut W, path: &Path) -> Result<(), String> {
     let control = read_control_file(path)?;
     let response = http_request(control.port, "POST", "/stop", &control.token)?;
     let value = ensure_success(&response)?;
@@ -597,26 +734,32 @@ fn cmd_stop(path: &Path) -> Result<(), String> {
         .get("running")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    println!("Server {}", if running { "masih berjalan" } else { "dihentikan" });
+    writeln!(
+        out,
+        "Server {}",
+        if running { "masih berjalan" } else { "dihentikan" }
+    )
+    .map_err(|e| format!("gagal menulis output: {e}"))?;
 
     // Status terbaru bersifat informatif; kegagalan di sini tidak fatal.
     if let Ok(response) = http_request(control.port, "GET", "/status", &control.token) {
         if let Ok(status) = json_body(&response) {
-            print_status(&status);
+            print_status(out, &status)?;
         }
     }
     Ok(())
 }
 
 /// `status`: cetak status server; `--json` mencetak body mentah.
-fn cmd_status(path: &Path, json: bool) -> Result<(), String> {
+fn cmd_status<W: Write>(out: &mut W, path: &Path, json: bool) -> Result<(), String> {
     let control = read_control_file(path)?;
     let response = http_request(control.port, "GET", "/status", &control.token)?;
     let value = ensure_success(&response)?;
     if json {
-        println!("{}", response.body.trim());
+        writeln!(out, "{}", response.body.trim())
+            .map_err(|e| format!("gagal menulis output: {e}"))?;
     } else {
-        print_status(&value);
+        print_status(out, &value)?;
     }
     Ok(())
 }
@@ -636,7 +779,7 @@ fn fetch_status(path: &Path) -> Result<Value, String> {
 }
 
 /// Tampilkan payload `/status` dalam format yang mudah dibaca.
-fn print_status(status: &Value) {
+fn print_status<W: Write>(out: &mut W, status: &Value) -> Result<(), String> {
     let running = status
         .get("running")
         .and_then(Value::as_bool)
@@ -647,13 +790,22 @@ fn print_status(status: &Value) {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    println!("MikroKas Host");
-    println!("Status  : {}", if running { "AKTIF" } else { "NONAKTIF" });
-    println!("Mode    : {mode}");
-    println!("Setup   : {}", if setup { "selesai" } else { "belum" });
+    let write = |out: &mut W, line: String| -> Result<(), String> {
+        writeln!(out, "{line}").map_err(|e| format!("gagal menulis output: {e}"))
+    };
+    write(out, "MikroKas Host".to_string())?;
+    write(
+        out,
+        format!("Status  : {}", if running { "AKTIF" } else { "NONAKTIF" }),
+    )?;
+    write(out, format!("Mode    : {mode}"))?;
+    write(
+        out,
+        format!("Setup   : {}", if setup { "selesai" } else { "belum" }),
+    )?;
     match status.get("port").and_then(Value::as_u64) {
-        Some(port) => println!("Port    : {port}"),
-        None => println!("Port    : -"),
+        Some(port) => write(out, format!("Port    : {port}"))?,
+        None => write(out, "Port    : -".to_string())?,
     }
 
     let endpoints: Vec<&str> = status
@@ -662,20 +814,21 @@ fn print_status(status: &Value) {
         .map(|list| list.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     if endpoints.is_empty() {
-        println!("Alamat  : -");
+        write(out, "Alamat  : -".to_string())?;
     } else {
-        println!("Alamat  :");
+        write(out, "Alamat  :".to_string())?;
         for endpoint in endpoints {
-            println!("  - {endpoint}");
+            write(out, format!("  - {endpoint}"))?;
         }
     }
 
     if let Some(clients) = status.get("connected_ws_clients").and_then(Value::as_u64) {
-        println!("Client  : {clients} terhubung");
+        write(out, format!("Client  : {clients} terhubung"))?;
     }
     if let Some(error) = status.get("last_lan_error").and_then(Value::as_str) {
-        println!("Error   : {error}");
+        write(out, format!("Error   : {error}"))?;
     }
+    Ok(())
 }
 
 /// `qr`: tampilkan info + QR ASCII, dan/atau simpan PNG dari endpoint `/qr`.
@@ -685,7 +838,12 @@ fn print_status(status: &Value) {
 /// - `--ascii`: hanya ASCII.
 /// - `--png <path>`: simpan PNG + info (tanpa ASCII).
 /// - `--png` + `--ascii`: simpan PNG + ASCII (tanpa info).
-fn cmd_qr(path: &Path, png: Option<PathBuf>, ascii_only: bool) -> Result<(), String> {
+fn cmd_qr<W: Write>(
+    out: &mut W,
+    path: &Path,
+    png: Option<PathBuf>,
+    ascii_only: bool,
+) -> Result<(), String> {
     let control = read_control_file(path)?;
     let response = http_request(control.port, "GET", "/qr", &control.token)?;
     let value = ensure_success(&response)?;
@@ -708,39 +866,45 @@ fn cmd_qr(path: &Path, png: Option<PathBuf>, ascii_only: bool) -> Result<(), Str
         }
         std::fs::write(target, &bytes)
             .map_err(|e| format!("gagal menulis {}: {e}", target.display()))?;
-        println!("PNG QR disimpan di {}", target.display());
+        writeln!(out, "PNG QR disimpan di {}", target.display())
+            .map_err(|e| format!("gagal menulis output: {e}"))?;
     }
 
     if !ascii_only {
-        print_qr_info(&value);
+        print_qr_info(out, &value)?;
     }
     if png.is_none() || ascii_only {
-        println!("{}", render_ascii_qr(payload)?);
+        writeln!(out, "{}", render_ascii_qr(payload)?)
+            .map_err(|e| format!("gagal menulis output: {e}"))?;
     }
     Ok(())
 }
 
 /// Info ringkas pairing dari payload `/qr`.
-fn print_qr_info(qr: &Value) {
-    println!("MikroKas Pairing Android");
+fn print_qr_info<W: Write>(out: &mut W, qr: &Value) -> Result<(), String> {
+    let write = |out: &mut W, line: String| -> Result<(), String> {
+        writeln!(out, "{line}").map_err(|e| format!("gagal menulis output: {e}"))
+    };
+    write(out, "MikroKas Pairing Android".to_string())?;
     if let Some(endpoints) = qr.get("endpoints").and_then(Value::as_array) {
         for endpoint in endpoints.iter().filter_map(Value::as_str) {
-            println!("Endpoint: {endpoint}");
+            write(out, format!("Endpoint: {endpoint}"))?;
         }
     }
     if let Some(ip) = qr.get("server_ip").and_then(Value::as_str) {
         if let Some(port) = qr.get("port").and_then(Value::as_u64) {
-            println!("Alamat  : http://{ip}:{port}");
+            write(out, format!("Alamat  : http://{ip}:{port}"))?;
         }
     }
     if let Some(ttl) = qr.get("ttl_seconds").and_then(Value::as_i64) {
         // Token pairing berumur pendek (default 5 menit, design §5.3).
-        println!("Berlaku : {} menit", (ttl / 60).max(1));
+        write(out, format!("Berlaku : {} menit", (ttl / 60).max(1)))?;
     }
     if let Some(expires) = qr.get("expires_at").and_then(Value::as_str) {
-        println!("Kedaluwarsa: {expires}");
+        write(out, format!("Kedaluwarsa: {expires}"))?;
     }
-    println!("Scan QR di bawah dari layar Client Android.");
+    write(out, "Scan QR di bawah dari layar Client Android.".to_string())?;
+    Ok(())
 }
 
 /// Render `payload_json` menjadi QR ASCII (blok `█`) untuk terminal.
@@ -766,12 +930,13 @@ fn print_help() {
     println!("mikrokas-host - kontrol MikroKas Host (desktop)");
     println!();
     println!("Pemakaian:");
-    println!("  mikrokas-host                    menu interaktif (TUI)");
+    println!("  mikrokas-host                    TUI layar penuh (menu interaktif)");
     println!("  mikrokas-host start [--port N] [--tray]");
     println!("  mikrokas-host stop");
     println!("  mikrokas-host status [--json]");
     println!("  mikrokas-host qr [--png <path>] [--ascii]");
     println!();
+    println!("TUI: panah atas/bawah pilih, Enter jalankan, 1-5 aksi, r segarkan, q keluar.");
     println!("Mode headless: server berjalan di tray; antarmuka di terminal (TUI).");
     println!("Opsi global:");
     println!("  --control-file <path>  pakai file kontrol lain (uji/manual)");
@@ -779,14 +944,29 @@ fn print_help() {
 }
 
 // ---------------------------------------------------------------------------
-// Menu interaktif (TUI)
+// TUI layar penuh (crossterm)
 // ---------------------------------------------------------------------------
 
-/// Teks menu. ASCII murni agar sama di cmd.exe, PowerShell, dan terminal POSIX.
-const TUI_MENU: &str = "1) Mulai server\n2) Hentikan server\n3) Status\n4) QR pairing\n5) Keluar\n";
+/// Item menu berurutan; indeks sama dengan aksi di [`MENU_ACTIONS`].
+const MENU_ITEMS: [&str; 5] = [
+    "Mulai server",
+    "Hentikan server",
+    "Status",
+    "QR pairing",
+    "Keluar",
+];
 
-/// Pilihan menu hasil parsing satu baris input.
-#[derive(Debug, PartialEq, Eq)]
+/// Aksi untuk tiap item menu (indeks sejajar [`MENU_ITEMS`]).
+const MENU_ACTIONS: [TuiAction; 5] = [
+    TuiAction::Start,
+    TuiAction::Stop,
+    TuiAction::Status,
+    TuiAction::Qr,
+    TuiAction::Exit,
+];
+
+/// Pilihan menu / aksi yang bisa dijalankan TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TuiAction {
     Start,
     Stop,
@@ -796,10 +976,23 @@ enum TuiAction {
     Invalid,
 }
 
+/// Tombol yang sudah diterjemahkan dari event terminal.
+#[derive(Debug, PartialEq, Eq)]
+enum TuiKey {
+    Up,
+    Down,
+    Enter,
+    Quit,
+    Refresh,
+    /// Angka 1..5: pilih item sekaligus jalankan.
+    Select(usize),
+    Ignored,
+}
+
 /// Parse satu baris input menu (murni: trim + abaikan besar/kecil huruf).
 ///
 /// Parameters:
-/// - `line`: satu baris mentah dari stdin (boleh berisi `\r\n` Windows).
+/// - `line`: teks pilihan (di TUI: satu karakter tombol).
 ///
 /// Returns:
 /// - `TuiAction` sesuai pilihan; input lain menjadi `Invalid`.
@@ -814,19 +1007,88 @@ fn parse_menu_choice(line: &str) -> TuiAction {
     }
 }
 
-/// Susun header TUI: status server, alamat/endpoint, dan mode bila tersedia.
+/// Posisi aksi di menu; `Invalid` tidak punya posisi yang bisa dipilih.
+fn action_index(action: TuiAction) -> Option<usize> {
+    match action {
+        TuiAction::Start => Some(0),
+        TuiAction::Stop => Some(1),
+        TuiAction::Status => Some(2),
+        TuiAction::Qr => Some(3),
+        TuiAction::Exit => Some(4),
+        TuiAction::Invalid => None,
+    }
+}
+
+/// Terjemahkan `KeyCode` menjadi [`TuiKey`] (murni, mudah diuji).
+///
+/// Pemetaan:
+/// - `Up`/`Down` geser seleksi, `Enter` jalankan item terpilih.
+/// - `1..5` langsung menjalankan item; `5` = Keluar.
+/// - `q`/`Esc` keluar, `r` segarkan status.
+fn map_key(code: KeyCode) -> TuiKey {
+    match code {
+        KeyCode::Up => TuiKey::Up,
+        KeyCode::Down => TuiKey::Down,
+        KeyCode::Enter => TuiKey::Enter,
+        KeyCode::Esc => TuiKey::Quit,
+        KeyCode::Char('r') | KeyCode::Char('R') => TuiKey::Refresh,
+        KeyCode::Char(character) => match parse_menu_choice(&character.to_string()) {
+            TuiAction::Exit => TuiKey::Quit,
+            action => match action_index(action) {
+                Some(index) => TuiKey::Select(index),
+                None => TuiKey::Ignored,
+            },
+        },
+        _ => TuiKey::Ignored,
+    }
+}
+
+/// Geser seleksi dengan pembungkusan (menu melingkar: bawah → atas).
+fn move_selection(selected: usize, delta: isize) -> usize {
+    let length = MENU_ITEMS.len() as isize;
+    (((selected as isize + delta) % length + length) % length) as usize
+}
+
+/// Snapshot data header TUI (status terakhir + error terakhir).
+#[derive(Debug, Default)]
+struct TuiState {
+    status: Option<Value>,
+    error: Option<String>,
+}
+
+/// Ambil status terbaru; kegagalan disimpan untuk ditampilkan di header.
+///
+/// Side effects: membaca file kontrol + satu request `GET /status`.
+fn refresh_tui_state(path: &Path) -> TuiState {
+    match fetch_status(path) {
+        Ok(status) => TuiState {
+            status: Some(status),
+            error: None,
+        },
+        Err(error) => TuiState {
+            status: None,
+            error: Some(error),
+        },
+    }
+}
+
+/// Susun header TUI: status server, alamat/endpoint, dan error bila ada.
 ///
 /// Parameters:
 /// - `status`: payload `/status`, atau `None` bila aplikasi belum berjalan /
 ///   control endpoint tidak terjangkau.
+/// - `error`: pesan file kontrol/HTTP terakhir (ditampilkan di baris `Error`).
 ///
 /// Returns:
 /// - `String` multi-baris siap tulis (ASCII saja).
-fn render_tui_header(status: Option<&Value>) -> String {
+fn render_tui_header(status: Option<&Value>, error: Option<&str>) -> String {
     let mut out = String::from("=== MikroKas Host ===\n");
     out.push_str("Mode headless: server berjalan di tray; antarmuka di terminal (TUI).\n");
     let Some(status) = status else {
         out.push_str("Aplikasi : belum berjalan / control endpoint tidak terjangkau\n");
+        if let Some(error) = error {
+            out.push_str(&format!("Error    : {error}\n"));
+        }
         return out;
     };
 
@@ -856,107 +1118,256 @@ fn render_tui_header(status: Option<&Value>) -> String {
     {
         out.push_str(&format!("           - {endpoint}\n"));
     }
+    if let Some(error) = error {
+        out.push_str(&format!("Error    : {error}\n"));
+    }
     out
+}
+
+/// Susun baris layar: `(teks, disorot)` agar penggambar dan unit test berbagi
+/// susunan yang sama. Item terpilih ditandai `>` dan disorot (reverse video).
+fn render_tui_frame(state: &TuiState, selected: usize) -> Vec<(String, bool)> {
+    let mut lines: Vec<(String, bool)> =
+        render_tui_header(state.status.as_ref(), state.error.as_deref())
+            .lines()
+            .map(|line| (line.to_string(), false))
+            .collect();
+    lines.push((String::new(), false));
+
+    let selected = selected.min(MENU_ITEMS.len() - 1);
+    for (index, item) in MENU_ITEMS.iter().enumerate() {
+        let marker = if index == selected { ">" } else { " " };
+        lines.push((
+            format!("{marker} {}) {item}", index + 1),
+            index == selected,
+        ));
+    }
+
+    lines.push((String::new(), false));
+    lines.push((
+        "Panah Atas/Bawah pilih | Enter jalankan | 1-5 aksi | r segarkan | q keluar"
+            .to_string(),
+        false,
+    ));
+    lines
+}
+
+/// Pulihkan terminal: alternate screen keluar, kursor tampil, raw mode mati.
+///
+/// Best effort: dipanggil dari Drop dan panic hook, jadi error diabaikan.
+fn restore_terminal() {
+    let mut stdout = std::io::stdout();
+    let _ = execute!(
+        stdout,
+        SetAttribute(Attribute::Reset),
+        LeaveAlternateScreen,
+        Show
+    );
+    let _ = terminal::disable_raw_mode();
+}
+
+/// Guard RAII: masuk raw mode + alternate screen, pulihkan saat drop.
+///
+/// Drop berjalan baik saat `run` sukses maupun saat error (`?`), sehingga
+/// terminal tidak ditinggal dalam raw mode.
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    /// Aktifkan raw mode dan alternate screen.
+    ///
+    /// Returns:
+    /// - `Ok(TerminalGuard)` bila terminal mendukung mode interaktif.
+    /// - `Err(String)` bila bukan TTY / ioctl gagal (mis. output dipipe).
+    fn enter() -> Result<Self, String> {
+        terminal::enable_raw_mode()
+            .map_err(|e| format!("TUI butuh terminal interaktif (raw mode gagal: {e})"))?;
+        let mut stdout = std::io::stdout();
+        if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide, Clear(ClearType::All)) {
+            let _ = terminal::disable_raw_mode();
+            return Err(format!("gagal menyiapkan layar TUI: {error}"));
+        }
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            restore_terminal();
+            self.active = false;
+        }
+    }
+}
+
+/// Error IO crossterm → pesan pengguna.
+fn tui_io_error(error: std::io::Error) -> String {
+    format!("gagal menggambar TUI: {error}")
+}
+
+/// Bersihkan layar lalu gambar header + menu; baris terpilih disorot.
+fn draw_tui<W: Write>(out: &mut W, state: &TuiState, selected: usize) -> Result<(), String> {
+    queue!(out, Clear(ClearType::All), MoveTo(0, 0)).map_err(tui_io_error)?;
+    for (row, (text, highlight)) in render_tui_frame(state, selected).into_iter().enumerate() {
+        queue!(out, MoveTo(0, row as u16)).map_err(tui_io_error)?;
+        if highlight {
+            queue!(out, SetAttribute(Attribute::Reverse)).map_err(tui_io_error)?;
+        }
+        queue!(out, Print(text), SetAttribute(Attribute::Reset)).map_err(tui_io_error)?;
+    }
+    out.flush().map_err(tui_io_error)
+}
+
+/// Tunggu Enter (atau Esc) untuk kembali ke menu.
+fn wait_for_return_key() -> Result<(), String> {
+    loop {
+        match event::read().map_err(|e| format!("gagal membaca tombol: {e}"))? {
+            Event::Key(key)
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Tampilkan output aksi + error (bila ada), lalu tunggu Enter.
+fn show_tui_output<W: Write>(
+    out: &mut W,
+    text: &str,
+    error: Option<&str>,
+) -> Result<(), String> {
+    let mut body = String::new();
+    if !text.trim().is_empty() {
+        body.push_str(text.trim_end());
+        body.push_str("\n\n");
+    }
+    if let Some(error) = error {
+        body.push_str("Gagal: ");
+        body.push_str(error);
+        body.push_str("\n\n");
+    }
+    body.push_str("Tekan Enter untuk kembali...");
+
+    // Raw mode: `\n` saja tidak kembali ke kolom 0; pakai `\r\n`.
+    let normalized = body.replace("\r\n", "\n").replace('\n', "\r\n");
+    queue!(out, Clear(ClearType::All), MoveTo(0, 0), Print(normalized))
+        .map_err(tui_io_error)?;
+    out.flush().map_err(tui_io_error)?;
+    wait_for_return_key()
 }
 
 /// Jalankan satu aksi menu memakai perintah yang sama dengan subcommand CLI.
 ///
 /// Returns:
-/// - `Ok(())` bila aksi berhasil (perintah mencetak hasilnya sendiri).
+/// - `Ok(())` bila aksi berhasil (perintah menulis hasilnya ke `out`).
 /// - `Err(String)` pesan actionable (mis. aplikasi belum berjalan untuk stop).
-fn run_tui_action(path: &Path, action: TuiAction) -> Result<(), String> {
+fn run_tui_action<W: Write>(
+    out: &mut W,
+    path: &Path,
+    action: TuiAction,
+    tray: bool,
+) -> Result<(), String> {
     match action {
-        TuiAction::Start => cmd_start(path, None, false),
-        TuiAction::Stop => cmd_stop(path),
-        TuiAction::Status => cmd_status(path, false),
-        TuiAction::Qr => cmd_qr(path, None, false),
+        // `tray` hanya bisa diminta lewat `mikrokas-host --tray`. Tanpa itu
+        // spawn memakai `--headless`, jadi jendela GUI tidak pernah muncul.
+        TuiAction::Start => cmd_start(out, path, None, tray),
+        TuiAction::Stop => cmd_stop(out, path),
+        TuiAction::Status => cmd_status(out, path, false),
+        TuiAction::Qr => cmd_qr(out, path, None, false),
         // Bukan aksi: ditangani langsung oleh loop.
         TuiAction::Exit | TuiAction::Invalid => Ok(()),
     }
 }
 
-/// Tulis `text` ke `output` lalu flush; error IO diubah menjadi `String`.
-fn write_out<W: Write>(output: &mut W, text: &str) -> Result<(), String> {
-    output
-        .write_all(text.as_bytes())
-        .and_then(|_| output.flush())
-        .map_err(|e| format!("gagal menulis output TUI: {e}"))
+/// Jalankan aksi CLI sambil menangkap outputnya untuk layar TUI.
+fn capture_tui_action(
+    path: &Path,
+    action: TuiAction,
+    tray: bool,
+) -> (Result<(), String>, String) {
+    let mut buffer: Vec<u8> = Vec::new();
+    let result = run_tui_action(&mut buffer, path, action, tray);
+    (result, String::from_utf8_lossy(&buffer).into_owned())
 }
 
-/// Tampilkan "Tekan Enter ..." lalu tunggu satu baris.
-///
-/// Returns:
-/// - `Ok(true)` bila pengguna menekan Enter.
-/// - `Ok(false)` bila stdin EOF (pemanggil keluar agar tidak menggantung).
-fn tui_pause<R: BufRead, W: Write>(input: &mut R, output: &mut W) -> Result<bool, String> {
-    write_out(output, "Tekan Enter untuk kembali ke menu...")?;
-    let mut line = String::new();
-    match input.read_line(&mut line) {
-        Ok(0) => Ok(false),
-        Ok(_) => Ok(true),
-        Err(e) => Err(format!("gagal membaca input TUI: {e}")),
-    }
-}
-
-/// Loop TUI: render header + menu, baca satu baris, jalankan aksi.
+/// Loop TUI layar penuh sampai pengguna memilih Keluar / `q` / Esc.
 ///
 /// Parameters:
 /// - `path`: path `host_control.json`; semua aksi memakai control endpoint ini.
-/// - `input`: sumber baris (stdin di produksi, buffer pada unit test).
-/// - `output`: tujuan teks header/menu/prompt (stdout di produksi).
+/// - `tray`: `true` bila CLI dijalankan dengan `--tray`.
 ///
 /// Returns:
-/// - `Ok(())` saat pengguna memilih keluar (`5`/`q`/`quit`) atau stdin habis.
-/// - `Err(String)` bila membaca/menulis stdin/stdout gagal.
+/// - `Ok(())` saat pengguna keluar.
+/// - `Err(String)` bila terminal/IO gagal (terminal tetap dipulihkan guard).
 ///
 /// Side effects: aksi 1-4 memakai side effect perintah CLI yang sama (spawn
 /// aplikasi headless, HTTP ke control endpoint); TUI sendiri tidak membuka DB.
-fn tui_loop<R: BufRead, W: Write>(
-    path: &Path,
-    input: &mut R,
-    output: &mut W,
-) -> Result<(), String> {
-    loop {
-        // Gagal mengambil status bukan error: header menjelaskan aplikasi mati.
-        let status = fetch_status(path).ok();
-        write_out(output, &render_tui_header(status.as_ref()))?;
-        write_out(output, TUI_MENU)?;
-        write_out(output, "Pilihan> ")?;
+fn tui_loop(path: &Path, tray: bool) -> Result<(), String> {
+    let _guard = TerminalGuard::enter()?;
 
-        let mut line = String::new();
-        match input.read_line(&mut line) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {}
-            Err(e) => return Err(format!("gagal membaca input TUI: {e}")),
+    // Panic di tengah raw mode tidak boleh meninggalkan terminal rusak.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous_hook(info);
+    }));
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut state = refresh_tui_state(path);
+    let mut selected = 0usize;
+
+    loop {
+        draw_tui(&mut out, &state, selected)?;
+
+        let event = event::read().map_err(|e| format!("gagal membaca tombol: {e}"))?;
+        let Event::Key(key) = event else {
+            // Resize dan event lain hanya memicu render ulang di loop berikutnya.
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
         }
 
-        let action = parse_menu_choice(&line);
-        match action {
-            TuiAction::Exit => return Ok(()),
-            TuiAction::Invalid => {
-                write_out(output, "Pilihan tidak dikenal. Ketik 1-5 lalu Enter.\n")?;
-                continue;
-            }
-            action => {
-                // Perintah mencetak hasil sukses ke stdout; error dilaporkan di sini.
-                if let Err(message) = run_tui_action(path, action) {
-                    write_out(output, &format!("Gagal: {message}\n"))?;
-                }
-                if !tui_pause(input, output)? {
+        match map_key(key.code) {
+            TuiKey::Quit => return Ok(()),
+            TuiKey::Up => selected = move_selection(selected, -1),
+            TuiKey::Down => selected = move_selection(selected, 1),
+            TuiKey::Refresh => state = refresh_tui_state(path),
+            TuiKey::Ignored => {}
+            TuiKey::Enter => {
+                let action = MENU_ACTIONS[selected];
+                if action == TuiAction::Exit {
                     return Ok(());
                 }
+                let (result, text) = capture_tui_action(path, action, tray);
+                let error = result.err();
+                show_tui_output(&mut out, &text, error.as_deref())?;
+                state = refresh_tui_state(path);
+            }
+            TuiKey::Select(index) => {
+                selected = index.min(MENU_ITEMS.len() - 1);
+                let action = MENU_ACTIONS[selected];
+                if action == TuiAction::Exit {
+                    return Ok(());
+                }
+                let (result, text) = capture_tui_action(path, action, tray);
+                let error = result.err();
+                show_tui_output(&mut out, &text, error.as_deref())?;
+                state = refresh_tui_state(path);
             }
         }
     }
 }
 
-/// Titik masuk TUI memakai stdin/stdout proses.
-fn cmd_tui(path: &Path) -> Result<(), String> {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut input = stdin.lock();
-    let mut output = stdout.lock();
-    tui_loop(path, &mut input, &mut output)
+/// Titik masuk TUI layar penuh.
+fn cmd_tui(path: &Path, tray: bool) -> Result<(), String> {
+    tui_loop(path, tray)
 }
 
 /// Titik masuk: parse argumen, jalankan perintah, keluar dengan kode 1 saat gagal.
@@ -968,14 +1379,16 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let path = control_file_path(cli.control_file.as_deref())?;
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
     match cli.command {
         // Sudah ditangani di atas; cabang ini hanya untuk kelengkapan match.
         Command::Help => Ok(()),
-        Command::Tui => cmd_tui(&path),
-        Command::Start { port, tray } => cmd_start(&path, port, tray),
-        Command::Stop => cmd_stop(&path),
-        Command::Status { json } => cmd_status(&path, json),
-        Command::Qr { png, ascii } => cmd_qr(&path, png, ascii),
+        Command::Tui { tray } => cmd_tui(&path, tray),
+        Command::Start { port, tray } => cmd_start(&mut out, &path, port, tray),
+        Command::Stop => cmd_stop(&mut out, &path),
+        Command::Status { json } => cmd_status(&mut out, &path, json),
+        Command::Qr { png, ascii } => cmd_qr(&mut out, &path, png, ascii),
     }
 }
 
@@ -1042,11 +1455,19 @@ mod tests {
 
     #[test]
     fn parse_without_command_starts_tui() {
-        assert_eq!(parse_args(&[]).unwrap().command, Command::Tui);
+        assert_eq!(
+            parse_args(&[]).unwrap().command,
+            Command::Tui { tray: false }
+        );
         // `--control-file` tanpa perintah tetap membuka TUI (dipakai smoke test).
         let cli = parse_args(&args(&["--control-file", "/tmp/kontrol.json"])).unwrap();
-        assert_eq!(cli.command, Command::Tui);
+        assert_eq!(cli.command, Command::Tui { tray: false });
         assert_eq!(cli.control_file, Some(PathBuf::from("/tmp/kontrol.json")));
+        // `--tray` diteruskan ke TUI supaya `start` dari menu memakai tray.
+        assert_eq!(
+            parse_args(&args(&["--tray"])).unwrap().command,
+            Command::Tui { tray: true }
+        );
     }
 
     #[test]
@@ -1215,7 +1636,7 @@ mod tests {
             "port": 8080,
             "endpoints": ["http://192.168.1.10:8080", "http://10.0.0.2:8080"]
         });
-        let header = render_tui_header(Some(&status));
+        let header = render_tui_header(Some(&status), None);
         assert!(header.contains("AKTIF"));
         assert!(!header.contains("NONAKTIF"));
         assert!(header.contains("Mode     : server"));
@@ -1227,66 +1648,275 @@ mod tests {
 
     #[test]
     fn render_tui_header_explains_missing_app() {
-        let header = render_tui_header(None);
+        let header = render_tui_header(None, None);
         assert!(header.contains("belum berjalan"));
         assert!(header.contains("Mode headless"));
         assert!(header.is_ascii());
 
         let stopped = serde_json::json!({ "running": false, "mode": "client" });
-        let header = render_tui_header(Some(&stopped));
+        let header = render_tui_header(Some(&stopped), None);
         assert!(header.contains("NONAKTIF"));
         assert!(header.contains("Mode     : client"));
         assert!(header.contains("Alamat   : -"));
     }
 
-    /// Path file kontrol yang tidak ada: semua aksi gagal dengan pesan, bukan
-    /// menyentuh jaringan atau menjalankan GUI.
-    fn missing_control_path() -> PathBuf {
-        PathBuf::from("/nonexistent/mikrokas-host-tui/host_control.json")
+    /// Direktori unik di temp untuk file kontrol test.
+    fn temp_control_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mikrokas-host-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("host_control.json")
+    }
+
+    /// Tulis file kontrol minimal untuk test.
+    fn write_control(path: &Path, port: u16) {
+        std::fs::write(path, format!(r#"{{"port":{port},"token":"test-token"}}"#)).unwrap();
+    }
+
+    /// Server HTTP loopback mini: balas `body` untuk `requests` koneksi.
+    fn spawn_mock_control(requests: usize, status: u16, body: &'static str) -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        port
+    }
+
+    /// Port loopback yang sudah dilepas: koneksi ke sana ditolak.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
     }
 
     #[test]
-    fn tui_loop_exits_on_five_and_prints_menu() {
-        let mut input = std::io::Cursor::new(b"5\n".to_vec());
-        let mut output: Vec<u8> = Vec::new();
-        tui_loop(&missing_control_path(), &mut input, &mut output).unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("=== MikroKas Host ==="));
-        assert!(text.contains("1) Mulai server"));
-        assert!(text.contains("5) Keluar"));
-        assert!(text.contains("Pilihan> "));
-        // Sekali render saja: `5` langsung keluar tanpa pause.
-        assert_eq!(text.matches("Pilihan> ").count(), 1);
+    fn control_file_is_fresh_compares_mtime() {
+        let path = temp_control_path("fresh");
+        write_control(&path, 1234);
+        let after_write = SystemTime::now();
+
+        assert!(control_file_is_fresh(
+            &path,
+            after_write - Duration::from_secs(60)
+        ));
+        assert!(!control_file_is_fresh(
+            &path,
+            after_write + Duration::from_secs(60)
+        ));
+        assert!(!control_file_is_fresh(
+            &path.with_file_name("missing.json"),
+            after_write
+        ));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
-    fn tui_loop_exits_on_eof_without_hanging() {
-        let mut input = std::io::Cursor::new(Vec::new());
-        let mut output: Vec<u8> = Vec::new();
-        tui_loop(&missing_control_path(), &mut input, &mut output).unwrap();
-        assert!(String::from_utf8(output).unwrap().contains("Mode headless"));
+    fn quarantine_moves_stale_control_to_dot_stale() {
+        let path = temp_control_path("quarantine");
+        write_control(&path, 4321);
+        let mut out = Vec::new();
+        quarantine_stale_control(&mut out, &path).unwrap();
+
+        assert!(!path.exists());
+        assert!(stale_control_path(&path).exists());
+        assert_eq!(
+            stale_control_path(&path),
+            PathBuf::from(format!("{}.stale", path.display()))
+        );
+        assert!(String::from_utf8(out).unwrap().contains("dipindahkan"));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
-    fn tui_loop_reports_invalid_choice_then_rerenders() {
-        let mut input = std::io::Cursor::new(b"9\n5\n".to_vec());
-        let mut output: Vec<u8> = Vec::new();
-        tui_loop(&missing_control_path(), &mut input, &mut output).unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("Pilihan tidak dikenal"));
-        assert_eq!(text.matches("1) Mulai server").count(), 2);
+    fn probe_control_classifies_alive_rejected_and_dead() {
+        let alive_path = temp_control_path("probe-alive");
+        let port = spawn_mock_control(1, 200, r#"{"running":true,"port":8080}"#);
+        write_control(&alive_path, port);
+        assert!(matches!(probe_control(&alive_path), ControlProbe::Alive(_)));
+
+        let rejected_path = temp_control_path("probe-rejected");
+        let port = spawn_mock_control(1, 401, r#"{"error":"Token kontrol tidak cocok"}"#);
+        write_control(&rejected_path, port);
+        match probe_control(&rejected_path) {
+            ControlProbe::Rejected(control) => assert_eq!(control.port, port),
+            other => panic!("harus Rejected, dapat {other:?}"),
+        }
+
+        // Port yang sudah ditutup: file dianggap basi, bukan dipakai.
+        let dead_path = temp_control_path("probe-dead");
+        write_control(&dead_path, closed_port());
+        assert!(matches!(probe_control(&dead_path), ControlProbe::Dead(_)));
+
+        for path in [alive_path, rejected_path, dead_path] {
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
     }
 
     #[test]
-    fn tui_loop_reports_action_error_then_pauses() {
-        // `2` (stop) gagal karena file kontrol tidak ada; loop harus lanjut
-        // menunggu Enter, lalu keluar pada `5`.
-        let mut input = std::io::Cursor::new(b"2\n\n5\n".to_vec());
-        let mut output: Vec<u8> = Vec::new();
-        tui_loop(&missing_control_path(), &mut input, &mut output).unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains("Gagal: gagal membaca"));
-        assert!(text.contains("Tekan Enter untuk kembali ke menu..."));
-        assert_eq!(text.matches("1) Mulai server").count(), 2);
+    fn cmd_start_uses_live_endpoint_without_spawning() {
+        let path = temp_control_path("start-live");
+        let body: &'static str = r#"{"port":8080,"running":true,"mode":"server","endpoints":["http://192.168.1.10:8080"]}"#;
+        // probe GET /status, POST /start, lalu GET /status dari print_started.
+        let port = spawn_mock_control(3, 200, body);
+        write_control(&path, port);
+
+        let mut out = Vec::new();
+        cmd_start(&mut out, &path, None, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Host aktif di http://192.168.1.10:8080"));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn cmd_start_reports_rejected_endpoint_without_spawning() {
+        let path = temp_control_path("start-rejected");
+        // probe GET /status (401) lalu POST /start (401): keduanya ditolak token.
+        let port = spawn_mock_control(2, 401, r#"{"error":"Token kontrol tidak cocok"}"#);
+        write_control(&path, port);
+
+        let mut out = Vec::new();
+        let error = cmd_start(&mut out, &path, None, false).unwrap_err();
+        assert!(error.contains("Token kontrol tidak cocok"));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn cmd_start_quarantines_stale_control_before_spawn() {
+        let path = temp_control_path("start-stale");
+        write_control(&path, closed_port());
+
+        let mut out = Vec::new();
+        let error = cmd_start(&mut out, &path, None, false).unwrap_err();
+        // Di test tidak ada `mikrokas`/`mikrokas.exe` di samping binary test.
+        assert!(
+            error.contains("executable aplikasi tidak ditemukan"),
+            "{error}"
+        );
+        assert!(!path.exists());
+        assert!(stale_control_path(&path).exists());
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn cmd_status_prints_text_and_json() {
+        let body: &'static str = r#"{"running":true,"mode":"server","port":8080,"setup_completed":true,"endpoints":["http://192.168.1.10:8080"],"connected_ws_clients":2}"#;
+        let path = temp_control_path("status");
+        let port = spawn_mock_control(2, 200, body);
+        write_control(&path, port);
+
+        let mut out = Vec::new();
+        cmd_status(&mut out, &path, false).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Status  : AKTIF"));
+        assert!(text.contains("Mode    : server"));
+        assert!(text.contains("Alamat  :\n  - http://192.168.1.10:8080"));
+        assert!(text.contains("Client  : 2 terhubung"));
+
+        let mut json_out = Vec::new();
+        cmd_status(&mut json_out, &path, true).unwrap();
+        assert_eq!(String::from_utf8(json_out).unwrap().trim(), body);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn render_tui_header_shows_control_error() {
+        let header = render_tui_header(None, Some("gagal membaca host_control.json"));
+        assert!(header.contains("belum berjalan"));
+        assert!(header.contains("Error    : gagal membaca host_control.json"));
+
+        let status = serde_json::json!({ "running": true, "mode": "server" });
+        let header = render_tui_header(Some(&status), Some("control endpoint menjawab HTTP 500"));
+        assert!(header.contains("AKTIF"));
+        assert!(header.contains("Error    : control endpoint menjawab HTTP 500"));
+    }
+
+    #[test]
+    fn map_key_maps_navigation_shortcuts_and_digits() {
+        assert_eq!(map_key(KeyCode::Up), TuiKey::Up);
+        assert_eq!(map_key(KeyCode::Down), TuiKey::Down);
+        assert_eq!(map_key(KeyCode::Enter), TuiKey::Enter);
+        assert_eq!(map_key(KeyCode::Esc), TuiKey::Quit);
+        assert_eq!(map_key(KeyCode::Char('q')), TuiKey::Quit);
+        assert_eq!(map_key(KeyCode::Char('r')), TuiKey::Refresh);
+        assert_eq!(map_key(KeyCode::Char('1')), TuiKey::Select(0));
+        assert_eq!(map_key(KeyCode::Char('4')), TuiKey::Select(3));
+        assert_eq!(map_key(KeyCode::Char('5')), TuiKey::Quit);
+        assert_eq!(map_key(KeyCode::Char('x')), TuiKey::Ignored);
+        assert_eq!(map_key(KeyCode::Tab), TuiKey::Ignored);
+    }
+
+    #[test]
+    fn move_selection_wraps_both_directions() {
+        assert_eq!(move_selection(0, 1), 1);
+        assert_eq!(move_selection(4, 1), 0);
+        assert_eq!(move_selection(0, -1), 4);
+        assert_eq!(move_selection(2, -1), 1);
+    }
+
+    #[test]
+    fn render_tui_frame_marks_and_highlights_selection() {
+        let state = TuiState {
+            status: Some(serde_json::json!({
+                "running": true,
+                "mode": "server",
+                "port": 8080,
+                "endpoints": ["http://192.168.1.10:8080"]
+            })),
+            error: None,
+        };
+        let frame = render_tui_frame(&state, 1);
+        let joined = frame
+            .iter()
+            .map(|(line, _)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(joined.contains("> 2) Hentikan server"));
+        assert!(joined.contains("  1) Mulai server"));
+        assert!(joined.contains("AKTIF"));
+        assert!(joined.contains("Alamat   : http://192.168.1.10:8080"));
+        assert!(joined.contains("q keluar"));
+        assert!(frame
+            .iter()
+            .find(|(line, _)| line.contains("Hentikan server"))
+            .unwrap()
+            .1);
+        assert!(!frame
+            .iter()
+            .find(|(line, _)| line.contains("Mulai server"))
+            .unwrap()
+            .1);
+    }
+
+    #[test]
+    fn render_tui_frame_clamps_out_of_range_selection() {
+        let frame = render_tui_frame(&TuiState::default(), 99);
+        assert!(frame
+            .iter()
+            .any(|(line, highlight)| *highlight && line.contains("5) Keluar")));
     }
 }
