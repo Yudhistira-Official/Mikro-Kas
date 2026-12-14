@@ -6022,6 +6022,12 @@ select optgroup {
   pointer-events: none;
 }
 
+.mode-picker__admin {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .mode-picker__actions {
   display: flex;
   justify-content: flex-end;

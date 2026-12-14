@@ -43,6 +43,12 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
   const [showModePicker, setShowModePicker] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
   const [modeError, setModeError] = useState("");
+  // Form kredensial admin untuk mengaktifkan mode Host dari Login.
+  const [adminPrompt, setAdminPrompt] = useState(false);
+  const [adminUser, setAdminUser] = useState("");
+  const [adminPass, setAdminPass] = useState("");
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [adminError, setAdminError] = useState("");
   // Status probe Host: "unknown" | "checking" | "reachable" | "unreachable".
   const [clientHealth, setClientHealth] = useState("unknown");
 
@@ -263,7 +269,10 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
         // tersimpan di backend; cek eksplisit sebelum menyalakan Host.
         const session = await invoke("get_current_user").catch(() => null);
         if (!session || session.role !== "admin") {
-          setModeError("Masuk sebagai admin untuk mengaktifkan mode Host");
+          setAdminError("");
+          setAdminUser("");
+          setAdminPass("");
+          setAdminPrompt(true);
           return;
         }
       }
@@ -275,6 +284,52 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
       setModeError(String(err?.message || err));
     } finally {
       setModeBusy(false);
+    }
+  };
+
+  /**
+   * Autentikasi admin dari Login lalu aktifkan mode Host.
+   *
+   * Parameters:
+   * - `event`: submit form kredensial admin.
+   *
+   * Returns:
+   * - Promise<void>
+   *
+   * Side effects:
+   * - `login_user` membuat sesi admin, `set_runtime_mode` menulis mode server
+   *   (dan menyalakan LAN server), lalu `onLogin` + navigasi ke aplikasi.
+   */
+  const handleAdminHostSubmit = async (event) => {
+    event.preventDefault();
+    if (!adminUser.trim() || !adminPass) {
+      setAdminError("Username dan password wajib diisi");
+      return;
+    }
+    setAdminBusy(true);
+    setAdminError("");
+    try {
+      const user = await invoke("login_user", {
+        username: adminUser.trim(),
+        password: adminPass,
+      });
+      if (user?.role !== "admin") {
+        await invoke("logout_user").catch(() => {});
+        setAdminError(
+          "Akun ini bukan admin. Gunakan akun admin untuk mengaktifkan mode Host.",
+        );
+        return;
+      }
+      await invoke("set_runtime_mode", { mode: "server" });
+      window.dispatchEvent(new Event("runtime-config-changed"));
+      setShowModePicker(false);
+      setAdminPrompt(false);
+      onLogin(user);
+      navigate("/", { replace: true });
+    } catch (err) {
+      setAdminError(String(err?.message || err));
+    } finally {
+      setAdminBusy(false);
     }
   };
 
@@ -607,7 +662,60 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
               </p>
             ) : null}
 
-            <ul className="mode-picker__list">
+            {adminPrompt ? (
+              <form className="mode-picker__admin" onSubmit={handleAdminHostSubmit}>
+                <p className="mode-picker__desc">
+                  Masuk sebagai admin untuk mengaktifkan mode Host.
+                </p>
+                <label className="login-label" htmlFor="mode-admin-username">
+                  Username admin
+                </label>
+                <input
+                  id="mode-admin-username"
+                  className="login-input"
+                  autoComplete="username"
+                  value={adminUser}
+                  onChange={(e) => setAdminUser(e.target.value)}
+                  placeholder="admin"
+                  autoFocus
+                />
+                <label className="login-label" htmlFor="mode-admin-password">
+                  Password admin
+                </label>
+                <input
+                  id="mode-admin-password"
+                  className="login-input"
+                  type="password"
+                  autoComplete="current-password"
+                  value={adminPass}
+                  onChange={(e) => setAdminPass(e.target.value)}
+                  placeholder="••••••••"
+                />
+                {adminError ? (
+                  <p role="alert" className="mode-picker__error">
+                    {adminError}
+                  </p>
+                ) : null}
+                <div className="mode-picker__actions">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => {
+                      setAdminPrompt(false);
+                      setAdminError("");
+                    }}
+                    disabled={adminBusy}
+                  >
+                    Batal
+                  </button>
+                  <button type="submit" className="btn-primary" disabled={adminBusy}>
+                    {adminBusy ? "Memproses…" : "Aktifkan Host"}
+                  </button>
+                </div>
+              </form>
+            ) : null}
+
+            <ul className="mode-picker__list" hidden={adminPrompt}>
               {availableModes.map((option) => {
                 const active = option.value === currentMode;
                 return (
