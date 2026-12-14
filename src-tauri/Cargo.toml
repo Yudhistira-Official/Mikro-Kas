@@ -4,6 +4,10 @@ version = "4.1.1"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
+# Ada dua binari (`mikrokas` untuk aplikasi Tauri dan `mikrokas-host` untuk CLI
+# kontrol). Tanpa `default-run`, Tauri tidak bisa menentukan binari utama dan
+# `tauri build` gagal dengan "failed to find main binary".
+default-run = "mikrokas"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

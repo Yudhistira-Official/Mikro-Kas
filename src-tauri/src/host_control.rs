@@ -45,16 +45,46 @@ struct ControlState {
 /// - `false` bila header hilang, bukan teks valid, atau token kosong/berbeda.
 ///
 /// Side effects: tidak ada; dipakai middleware dan unit test.
+///
+/// Perbandingan dilakukan constant-time (lihat [`constant_time_eq`]) agar waktu
+/// respons tidak membocorkan berapa byte awal token yang sudah benar.
 pub fn control_token_matches(headers: &HeaderMap, token: &str) -> bool {
     let expected = token.trim();
     if expected.is_empty() {
         return false;
     }
-    headers
+    let Some(value) = headers
         .get(CONTROL_HEADER)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim() == expected)
-        .unwrap_or(false)
+    else {
+        return false;
+    };
+    constant_time_eq(value.trim().as_bytes(), expected.as_bytes())
+}
+
+/// Bandingkan dua byte-slice tanpa keluar lebih awal saat byte berbeda.
+///
+/// Parameters:
+/// - `left`, `right`: byte yang dibandingkan (boleh beda panjang).
+///
+/// Returns:
+/// - `true` bila panjang dan seluruh byte identik.
+///
+/// Side effects: tidak ada. Selisih panjang dilipat ke akumulator, bukan
+/// `return false` dini, dan loop selalu menempuh panjang terpanjang sehingga
+/// jumlah iterasi hanya bergantung pada panjang, bukan isi token.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    // XOR panjang: nol hanya bila panjang sama. `usize` penuh, bukan cast ke u8,
+    // supaya selisih kelipatan 256 tidak salah dianggap sama.
+    let mut diff = left.len() ^ right.len();
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        // Byte di luar batas dibaca sebagai 0; tidak ada panic.
+        let l = left.get(index).copied().unwrap_or(0);
+        let r = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(l ^ r);
+    }
+    diff == 0
 }
 
 /// Tentukan port efektif `POST /start` (murni, tanpa I/O).
@@ -160,14 +190,71 @@ fn write_control_file(app: &AppHandle, port: u16, token: &str) -> Result<std::pa
     let path = dir.join(CONTROL_FILE);
     let payload = json!({ "port": port, "token": token, "pid": std::process::id() });
     let bytes = serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?;
-    std::fs::write(&path, bytes).map_err(|e| format!("gagal menulis {CONTROL_FILE}: {e}"))?;
+    write_private_file(&path, &bytes)?;
+    Ok(path)
+}
+
+/// Tulis `bytes` ke `path` dengan izin 0600 sejak file dibuat (Unix).
+///
+/// Parameters:
+/// - `path`: tujuan tulis (file lama ditimpa).
+/// - `bytes`: isi file.
+///
+/// Returns:
+/// - `Ok(())` bila seluruh byte tertulis.
+/// - `Err(String)` bila file tidak bisa dibuka/ditulis.
+///
+/// Side effects: membuat/menimpa file. Di Unix file dibuka dengan `mode(0o600)`
+/// sehingga tidak pernah ada jendela waktu di mana token sudah tertulis tetapi
+/// masih bisa dibaca pengguna lain (pola lama `write` lalu `chmod`). `chmod`
+/// susulan lewat handle menutup kasus file lama yang dibuat versi sebelumnya
+/// dengan izin lebih longgar. Windows tetap memakai `fs::write` (ACL, bukan mode).
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("gagal membuka {CONTROL_FILE}: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("gagal menulis {CONTROL_FILE}: {e}"))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("gagal mengatur izin {CONTROL_FILE}: {e}"))?;
+        Ok(())
     }
-    Ok(path)
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|e| format!("gagal menulis {CONTROL_FILE}: {e}"))
+    }
+}
+
+/// Keputusan otorisasi control endpoint (murni, tanpa I/O).
+///
+/// Parameters:
+/// - `headers`: header request masuk.
+/// - `token`: token proses.
+///
+/// Returns:
+/// - `Ok(())` bila [`control_token_matches`] menerima header → request dilanjutkan.
+/// - `Err(Response)` berstatus 401 berisi pesan siap kirim.
+///
+/// Side effects: tidak ada. Dipisah dari middleware agar jalur penolakan bisa
+/// diuji tanpa menjalankan server HTTP atau membuat `AppHandle`.
+fn authorize_control(headers: &HeaderMap, token: &str) -> Result<(), Response> {
+    if control_token_matches(headers, token) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Token kontrol tidak cocok; jalankan ulang aplikasi" })),
+    )
+        .into_response())
 }
 
 /// Middleware token: tolak request tanpa header yang cocok dengan 401.
@@ -177,14 +264,9 @@ async fn require_control_token(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if control_token_matches(&headers, &state.token) {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Token kontrol tidak cocok; jalankan ulang aplikasi" })),
-        )
-            .into_response()
+    match authorize_control(&headers, &state.token) {
+        Ok(()) => next.run(request).await,
+        Err(response) => response,
     }
 }
 
@@ -299,9 +381,12 @@ fn error_response(message: String) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{control_token_matches, resolve_start_port, CONTROL_HEADER};
+    use super::{
+        authorize_control, constant_time_eq, control_token_matches, resolve_start_port,
+        write_private_file, CONTROL_HEADER,
+    };
     use crate::commands::lan_server_cmd::read_server_port;
-    use axum::http::{HeaderMap, HeaderValue};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use rusqlite::{params, Connection};
 
     /// DB uji minimal: kolom config yang dipakai control endpoint.
@@ -360,6 +445,65 @@ mod tests {
         assert!(!control_token_matches(&headers(Some("token-salah")), token));
         // Token kosong tidak boleh lolos walaupun header juga kosong.
         assert!(!control_token_matches(&headers(Some("")), ""));
+    }
+
+    /// Kasus terdekat: beda satu byte terakhir, prefix, dan panjang berbeda.
+    /// Menutup jalur constant-time di [`constant_time_eq`].
+    #[test]
+    fn control_token_matches_rejects_near_miss_tokens() {
+        let token = "0123456789abcdef";
+        assert!(!control_token_matches(&headers(Some("0123456789abcdee")), token));
+        assert!(!control_token_matches(&headers(Some("0123456789abcde")), token));
+        assert!(!control_token_matches(&headers(Some("z123456789abcdef")), token));
+        assert!(control_token_matches(&headers(Some(token)), token));
+    }
+
+    #[test]
+    fn constant_time_eq_handles_all_lengths() {
+        assert!(constant_time_eq(b"abcdef", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
+        assert!(!constant_time_eq(b"abcdef", b"abcde"));
+        assert!(!constant_time_eq(b"abcde", b"abcdef"));
+        assert!(!constant_time_eq(b"abcdef", b"zbcdef"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    /// F6: jalur penolakan middleware (401) tanpa menjalankan server HTTP.
+    #[test]
+    fn authorize_control_returns_401_for_missing_or_wrong_token() {
+        let token = "token-benar";
+        let missing = authorize_control(&headers(None), token).expect_err("header hilang harus 401");
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let wrong =
+            authorize_control(&headers(Some("token-salah")), token).expect_err("token salah harus 401");
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(authorize_control(&headers(Some(token)), token).is_ok());
+    }
+
+    /// F3: file token harus 0600 sejak dibuat, juga saat menimpa file lama.
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_creates_token_with_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "mikrokas-host-control-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+
+        write_private_file(&path, b"{\"token\":\"baru\"}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "file token baru harus 0600 sejak dibuat");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"token\":\"baru\"}");
+
+        // File lama ber-0644 (versi sebelumnya) harus ikut dipersempit saat ditimpa.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, b"{\"token\":\"lagi\"}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "file token lama harus dipersempit ke 0600");
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

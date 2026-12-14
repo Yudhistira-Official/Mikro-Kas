@@ -79,7 +79,10 @@ pub fn run() {
                 } else {
                     0
                 };
-            let tray_mode = headless_flag || headless_stored != 0;
+            // Design §4.3: opsi tersimpan hanya berlaku di mode `server` — client PC
+            // tidak menjalankan Host, jadi tidak perlu tray. Flag CLI selalu menang
+            // agar `mikrokas-host start` bisa memaksa mode headless.
+            let tray_mode = resolve_tray_mode(headless_flag, headless_stored, &runtime_mode);
             // Diset sebelum jendela bisa ditutup agar `CloseRequested` langsung konsisten.
             TRAY_MODE_ACTIVE.store(tray_mode, Ordering::Relaxed);
 
@@ -158,16 +161,24 @@ pub fn run() {
 
             // Mode tray: buat tray icon lebih dulu, lalu sembunyikan jendela utama.
             // Kegagalan tray (mis. desktop tanpa AppIndicator di Linux) dicatat, bukan
-            // panic — aplikasi tetap bisa dipakai lewat jendela biasa.
+            // panic — dan jendela TETAP terlihat: menyembunyikannya tanpa tray membuat
+            // proses tanpa jendela dan tanpa cara membukanya kembali.
             #[cfg(not(target_os = "android"))]
             if tray_mode {
                 match setup_tray(app.handle()) {
-                    Ok(()) => logger::log("TRAY: aktif (mode headless)"),
-                    Err(e) => logger::log(&format!("TRAY: gagal dibuat: {e}")),
-                }
-                if let Some(window) = app.get_webview_window("main") {
-                    if let Err(e) = window.hide() {
-                        logger::log(&format!("TRAY: gagal menyembunyikan jendela: {e}"));
+                    Ok(()) => {
+                        logger::log("TRAY: aktif (mode headless)");
+                        if let Some(window) = app.get_webview_window("main") {
+                            if let Err(e) = window.hide() {
+                                logger::log(&format!("TRAY: gagal menyembunyikan jendela: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        logger::log(&format!("TRAY: gagal dibuat: {e}"));
+                        // Tanpa tray tidak ada jalan kembali ke jendela; batalkan mode
+                        // tray agar `CloseRequested` menutup jendela seperti biasa.
+                        TRAY_MODE_ACTIVE.store(false, Ordering::Relaxed);
                     }
                 }
             }
@@ -543,6 +554,22 @@ fn spawn_update_auto_checker(app: tauri::AppHandle) {
 #[cfg(target_os = "android")]
 fn spawn_update_auto_checker(_app: tauri::AppHandle) {}
 
+/// Tentukan apakah proses berjalan dalam mode tray/headless (design §4.1 & §4.3).
+///
+/// Parameters:
+/// - `headless_flag`: `--headless`/`--tray` ada di argumen CLI.
+/// - `headless_stored`: nilai `app_runtime_config.headless_enabled` (0 = mati).
+/// - `runtime_mode`: `app_runtime_config.mode` (`standalone`/`server`/`client_pc`).
+///
+/// Returns:
+/// - `true` bila flag CLI ada, atau opsi tersimpan aktif **dan** mode `server`.
+///   Client PC tidak menjalankan Host, jadi toggle tersimpan diabaikan di sana.
+///
+/// Side effects: tidak ada (murni); dipakai `.setup` dan unit test.
+fn resolve_tray_mode(headless_flag: bool, headless_stored: i64, runtime_mode: &str) -> bool {
+    headless_flag || (headless_stored != 0 && runtime_mode == "server")
+}
+
 /// Tampilkan dan fokuskan jendela utama (dipakai menu & klik ganda tray).
 ///
 /// Side effects: memanggil `show`/`unminimize`/`set_focus` pada jendela `main`;
@@ -640,5 +667,27 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     }
     builder.build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tray_mode_tests {
+    use super::resolve_tray_mode;
+
+    /// Flag CLI selalu menang, termasuk di mode non-server.
+    #[test]
+    fn flag_cli_selalu_mengaktifkan_tray() {
+        assert!(resolve_tray_mode(true, 0, "standalone"));
+        assert!(resolve_tray_mode(true, 0, "client_pc"));
+        assert!(resolve_tray_mode(true, 0, "server"));
+    }
+
+    /// Design §4.3: opsi tersimpan hanya berlaku bila mode `server`.
+    #[test]
+    fn opsi_tersimpan_hanya_berlaku_di_mode_server() {
+        assert!(resolve_tray_mode(false, 1, "server"));
+        assert!(!resolve_tray_mode(false, 1, "standalone"));
+        assert!(!resolve_tray_mode(false, 1, "client_pc"));
+        assert!(!resolve_tray_mode(false, 0, "server"));
+    }
 }
 
