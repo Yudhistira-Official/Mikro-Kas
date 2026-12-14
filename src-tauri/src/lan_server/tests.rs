@@ -640,6 +640,61 @@ fn select_candidate_ips_packs_physical_first_then_virtual_up_to_cap() {
 }
 
 #[test]
+fn select_candidate_ips_reserves_slot_for_tailscale_with_many_physical() {
+    let ranked = interfaces(&[
+        ("Wi-Fi", "192.168.1.20"),
+        ("Ethernet", "192.168.1.10"),
+        ("Ethernet 2", "10.0.0.5"),
+        ("Tailscale", "100.64.1.2"),
+    ]);
+    let ips = select_candidate_ips(&ranked, None, 3);
+    assert_eq!(ips.len(), 3, "dibatasi max_count");
+    assert_eq!(ips[0], "192.168.1.10");
+    assert!(
+        ips.iter().any(|ip| ip == "100.64.1.2"),
+        "satu slot disisihkan untuk Tailscale: {ips:?}"
+    );
+    let physical_count = ips
+        .iter()
+        .filter(|ip| ranked.iter().any(|i| &i.ip == *ip && !i.is_virtual))
+        .count();
+    assert!(
+        physical_count >= 2,
+        "fisik tetap mendapat slot selain Tailscale: {ips:?}"
+    );
+}
+
+#[test]
+fn qr_endpoints_include_lan_tailscale_and_remote() {
+    let ranked = interfaces(&[
+        ("Wi-Fi", "192.168.1.20"),
+        ("Ethernet", "192.168.1.10"),
+        ("Ethernet 2", "10.0.0.5"),
+        ("Tailscale", "100.64.1.2"),
+    ]);
+    let candidates = select_candidate_ips(&ranked, Some("192.168.1.10"), 3);
+    let endpoints = crate::commands::lan_server_cmd::build_qr_endpoints(
+        &candidates,
+        8080,
+        Some("https://toko.trycloudflare.com"),
+    );
+    assert!(
+        endpoints.iter().any(|e| e == "http://192.168.1.10:8080"),
+        "harus memuat IP LAN fisik: {endpoints:?}"
+    );
+    assert!(
+        endpoints.iter().any(|e| e == "http://100.64.1.2:8080"),
+        "harus memuat IP Tailscale: {endpoints:?}"
+    );
+    assert_eq!(
+        endpoints.last().map(String::as_str),
+        Some("https://toko.trycloudflare.com"),
+        "URL remote harus ditambahkan di akhir"
+    );
+    assert!(endpoints.len() <= crate::lan_client::MAX_ENDPOINT_CANDIDATES);
+}
+
+#[test]
 fn select_candidate_ips_puts_explicit_selection_first_and_keeps_cap() {
     let ranked = interfaces(&[
         ("Wi-Fi", "192.168.1.20"),

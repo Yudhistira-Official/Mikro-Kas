@@ -345,15 +345,26 @@ pub fn detect_local_ipv4() -> Vec<String> {
         .collect()
 }
 
+/// True bila IP berada di rentang CGNAT `100.64.0.0/10` (lazim dipakai Tailscale).
+fn is_tailscale_cgnat(ip: &str) -> bool {
+    let Ok(addr) = ip.trim().parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let octets = addr.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
 /// Susun kandidat IP QR (maksimal `max_count`) tanpa menggeser adapter fisik.
 ///
 /// Parameters:
 /// - `ranked`: hasil `rank_interfaces`/`detect_ranked_interfaces`.
 /// - `selected_ip`: IP pilihan pengguna; bila ada, selalu di posisi pertama.
-/// - `max_count`: batas jumlah kandidat (biasanya 4).
+/// - `max_count`: batas jumlah kandidat (biasanya 3-4).
 ///
 /// Returns:
-/// - `Vec<String>` unik; slot sisa baru diisi adapter virtual setelah semua fisik.
+/// - `Vec<String>` unik; fisik dulu, tetapi satu slot disisihkan untuk IP
+///   virtual Tailscale (`100.64/10`) bila ada agar QR tetap memuat jalur VPN
+///   walau ada beberapa adapter fisik.
 #[allow(dead_code)] // Dikonsumsi generate_pairing_qr pada T1.3.
 pub fn select_candidate_ips(
     ranked: &[NetworkInterface],
@@ -375,9 +386,32 @@ pub fn select_candidate_ips(
     } else if let Some(primary) = ranked.first() {
         push(&primary.ip, &mut out);
     }
+
+    // Sisihkan satu slot untuk Tailscale bila ada dan belum terpilih: tanpa ini
+    // multi-NIC fisik (Wi-Fi + Ethernet) menghabiskan kuota sebelum adapter VPN.
+    let tailscale_ip = ranked
+        .iter()
+        .find(|iface| {
+            iface.is_virtual
+                && is_tailscale_cgnat(&iface.ip)
+                && !out.iter().any(|existing| existing == &iface.ip)
+        })
+        .map(|iface| iface.ip.as_str());
+    let physical_limit = if tailscale_ip.is_some() && max_count >= 2 {
+        max_count - 1
+    } else {
+        max_count
+    };
+
     // Fisik dulu agar multi-NIC tidak kehilangan adapter asli karena virtual NIC.
     for iface in ranked.iter().filter(|iface| !iface.is_virtual) {
+        if out.len() >= physical_limit {
+            break;
+        }
         push(&iface.ip, &mut out);
+    }
+    if let Some(tailscale_ip) = tailscale_ip {
+        push(tailscale_ip, &mut out);
     }
     for iface in ranked.iter().filter(|iface| iface.is_virtual) {
         push(&iface.ip, &mut out);

@@ -934,6 +934,24 @@ pub(crate) fn save_remote_access_config_db(
     Ok(())
 }
 
+/// Pasang biner cloudflared resmi ke direktori data aplikasi (tanpa cek admin).
+///
+/// Parameters:
+/// - `app`: handle aplikasi untuk resolver/penyimpanan biner dan status tunnel.
+///
+/// Returns:
+/// - `Ok(TunnelStatusView)` status tunnel terbaru setelah biner tersedia.
+/// - `Err(String)` bila unduhan/pemasangan gagal.
+///
+/// Side effects: mengunduh dan menulis `<app_data>/bin/cloudflared` bila belum ada.
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn ensure_cloudflared_internal(
+    app: &AppHandle,
+) -> Result<TunnelStatusView, String> {
+    let _installed_path = crate::lan_server::tunnel::ensure_cloudflared_binary(app).await?;
+    tunnel_status_internal(app)
+}
+
 /// Pasang biner cloudflared resmi ke direktori data aplikasi (admin only).
 #[tauri::command]
 pub async fn ensure_cloudflared_binary(
@@ -943,10 +961,7 @@ pub async fn ensure_cloudflared_binary(
     require_admin(&auth)?;
     #[cfg(not(target_os = "android"))]
     {
-        let _installed_path = crate::lan_server::tunnel::ensure_cloudflared_binary(&app).await?;
-        let state = app.state::<DbState>();
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        Ok(crate::lan_server::tunnel::build_tunnel_status(&app, &conn))
+        ensure_cloudflared_internal(&app).await
     }
     #[cfg(target_os = "android")]
     {
@@ -1050,6 +1065,21 @@ pub(crate) async fn start_remote_tunnel_internal(
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .unwrap_or(configured_mode);
+    // Quick/named butuh biner cloudflared. Pasang otomatis bila belum ada agar
+    // TUI/CLI `tunnel start` tidak harus memanggil tombol "Pasang" terpisah.
+    let normalized_mode = requested_mode.trim().to_ascii_lowercase();
+    if matches!(normalized_mode.as_str(), "quick" | "named")
+        && crate::lan_server::tunnel::resolve_cloudflared_binary(app).is_none()
+    {
+        crate::lan_server::tunnel::ensure_cloudflared_binary(app)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Cloudflare Tunnel belum terpasang dan pemasangan otomatis gagal: {e}. \
+                     Pasang cloudflared manual ke PATH atau ulangi setelah koneksi internet stabil."
+                )
+            })?;
+    }
     crate::lan_server::tunnel::start_tunnel(
         app,
         &requested_mode,
@@ -1542,6 +1572,49 @@ pub fn regenerate_server_instance_id(
     }
 }
 
+/// Query daftar perangkat terpasang yang belum dicabut (`revoked_at IS NULL`).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite dengan tabel `lan_paired_devices`.
+///
+/// Returns:
+/// - `Ok(Vec<PairedDevice>)` urut `last_seen_at DESC`; semua `connected = false`
+///   (pemanggil mengisi status live dari registry WebSocket).
+/// - `Err(String)` bila query gagal.
+///
+/// Side effects: hanya SELECT; perangkat yang sudah dicabut tidak dikembalikan.
+fn query_paired_devices(conn: &Connection) -> Result<Vec<PairedDevice>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT device_id, device_name, device_type, last_ip, last_seen_at,
+                    revoked_at, created_at
+             FROM lan_paired_devices
+             WHERE revoked_at IS NULL
+             ORDER BY last_seen_at DESC, created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(PairedDevice {
+                device_id: row.get(0)?,
+                device_name: row.get(1)?,
+                device_type: row.get(2)?,
+                last_ip: row.get(3)?,
+                last_seen_at: row.get(4)?,
+                revoked_at: row.get(5)?,
+                created_at: row.get(6)?,
+                connected: false,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut devices = Vec::new();
+    for row in rows {
+        devices.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(devices)
+}
+
 #[tauri::command]
 pub fn list_paired_devices(
     app: AppHandle,
@@ -1550,42 +1623,9 @@ pub fn list_paired_devices(
     require_admin_when_logged_in(auth.inner())?;
     let state = app.state::<DbState>();
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT device_id, device_name, device_type, last_ip, last_seen_at,
-                    revoked_at, created_at
-             FROM lan_paired_devices ORDER BY last_seen_at DESC, created_at DESC",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, String>(6)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut devices = Vec::new();
-    for row in rows {
-        let (device_id, device_name, device_type, last_ip, last_seen_at, revoked_at, created_at) =
-            row.map_err(|e| e.to_string())?;
-        let connected = is_device_connected(&app, &device_id);
-        devices.push(PairedDevice {
-            device_id,
-            device_name,
-            device_type,
-            last_ip,
-            last_seen_at,
-            revoked_at,
-            created_at,
-            connected,
-        });
+    let mut devices = query_paired_devices(&conn)?;
+    for device in &mut devices {
+        device.connected = is_device_connected(&app, &device.device_id);
     }
     Ok(devices)
 }
@@ -1657,7 +1697,7 @@ pub fn revoke_paired_device(
 mod tests {
     use super::{
         apply_firewall_rule, apply_mode_db, guard_mode_change, is_client_mode, platform_name,
-        read_runtime_config, read_server_instance_id, read_server_port,
+        query_paired_devices, read_runtime_config, read_server_instance_id, read_server_port,
         regenerate_server_instance_id_db, reject_client_write, set_headless_enabled_db,
         validate_selected_server_ip,
     };
@@ -2119,6 +2159,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_server_instance_id(&conn).unwrap(), "srv-123");
+    }
+
+    #[test]
+    fn query_paired_devices_excludes_revoked_devices() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE lan_paired_devices (
+                device_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                device_type TEXT NOT NULL,
+                device_secret_hash TEXT,
+                last_ip TEXT,
+                last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+                revoked_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO lan_paired_devices
+                (device_id, device_name, device_type, last_ip, last_seen_at, revoked_at)
+             VALUES
+                ('hp-aktif', 'HP Aktif', 'client_mobile', '192.168.1.30',
+                 '2026-12-14 10:00:00', NULL),
+                ('hp-dicabut', 'HP Dicabut', 'client_mobile', '192.168.1.31',
+                 '2026-12-14 11:00:00', '2026-12-14 12:00:00');",
+        )
+        .unwrap();
+
+        let devices = query_paired_devices(&conn).unwrap();
+        assert_eq!(devices.len(), 1, "perangkat dicabut tidak boleh tampil");
+        assert_eq!(devices[0].device_id, "hp-aktif");
+        assert_eq!(devices[0].device_name, "HP Aktif");
     }
 
     #[test]

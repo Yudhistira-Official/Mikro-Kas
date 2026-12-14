@@ -14,6 +14,7 @@
 //! mikrokas-host tunnel status
 //! mikrokas-host tunnel start --mode quick|named|custom [--url URL] [--token TOKEN]
 //! mikrokas-host tunnel stop
+//! mikrokas-host tunnel install
 //! ```
 //!
 //! Tanpa argumen CLI membuka TUI layar penuh (raw mode + alternate screen,
@@ -52,8 +53,9 @@ const APP_IDENTIFIER: &str = "com.yudhis.mikrokas";
 /// Batas waktu membuka koneksi ke control endpoint (loopback, harus cepat).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Batas waktu baca/tulis setelah koneksi terbuka.
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Batas waktu baca/tulis setelah koneksi terbuka. Cukup panjang untuk unduhan
+/// biner cloudflared (timeout unduhan 120 detik) lewat `POST /tunnel/install`.
+const IO_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Batas waktu menunggu aplikasi headless siap menerima perintah (design §6.2).
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -95,6 +97,8 @@ enum TunnelAction {
     },
     /// `tunnel stop`: hentikan proses cloudflared lewat `/tunnel/stop`.
     Stop,
+    /// `tunnel install`: unduh/pasang biner cloudflared lewat `/tunnel/install`.
+    Install,
 }
 
 /// Hasil parsing argumen: satu perintah + override file kontrol opsional.
@@ -233,6 +237,12 @@ fn parse_tunnel_action(
             }
             Ok(TunnelAction::Stop)
         }
+        Some("install") => {
+            if mode.is_some() || url.is_some() || token.is_some() {
+                return Err("`tunnel install` tidak menerima --mode/--url/--token".to_string());
+            }
+            Ok(TunnelAction::Install)
+        }
         Some("start") => {
             let mode = mode
                 .as_deref()
@@ -255,7 +265,7 @@ fn parse_tunnel_action(
             Ok(TunnelAction::Start { mode, url, token })
         }
         Some(other) => Err(format!("subperintah tunnel tidak dikenal: {other}")),
-        None => Err("`tunnel` membutuhkan subperintah: status|start|stop".to_string()),
+        None => Err("`tunnel` membutuhkan subperintah: status|start|stop|install".to_string()),
     }
 }
 
@@ -887,6 +897,9 @@ const TUNNEL_STATUS_PATH: &str = "/tunnel";
 /// Path control endpoint untuk menghentikan tunnel (`POST`).
 const TUNNEL_STOP_PATH: &str = "/tunnel/stop";
 
+/// Path control endpoint untuk memasang biner cloudflared (`POST`).
+const TUNNEL_INSTALL_PATH: &str = "/tunnel/install";
+
 /// Path `POST /tunnel/start` dengan query ter-encode.
 ///
 /// Parameters:
@@ -943,6 +956,7 @@ fn cmd_tunnel<W: Write>(out: &mut W, path: &Path, action: TunnelAction) -> Resul
     let (method, request_path) = match &action {
         TunnelAction::Status => ("GET", TUNNEL_STATUS_PATH.to_string()),
         TunnelAction::Stop => ("POST", TUNNEL_STOP_PATH.to_string()),
+        TunnelAction::Install => ("POST", TUNNEL_INSTALL_PATH.to_string()),
         TunnelAction::Start { mode, url, token } => (
             "POST",
             tunnel_start_path(mode, url.as_deref(), token.as_deref()),
@@ -1200,6 +1214,7 @@ fn print_help() {
     println!("  mikrokas-host tunnel status");
     println!("  mikrokas-host tunnel start --mode quick|named|custom [--url URL] [--token TOKEN]");
     println!("  mikrokas-host tunnel stop");
+    println!("  mikrokas-host tunnel install");
     println!();
     println!("TUI: panah atas/bawah pilih, Enter jalankan, 1-6 aksi, r segarkan, q keluar.");
     println!("Mode headless: server berjalan di tray; antarmuka di terminal (TUI).");
@@ -1593,12 +1608,13 @@ fn capture_tui_action(
 }
 
 /// Item submenu tunnel; nomor tombol = indeks + 1.
-const TUNNEL_MENU_ITEMS: [&str; 6] = [
+const TUNNEL_MENU_ITEMS: [&str; 7] = [
     "Status",
     "Start Quick",
     "Start Named (URL + token)",
     "Start Custom (URL)",
     "Stop",
+    "Pasang Cloudflare Tunnel",
     "Back",
 ];
 
@@ -1610,13 +1626,14 @@ enum TunnelMenuChoice {
     StartNamed,
     StartCustom,
     Stop,
+    Install,
     Back,
 }
 
 /// Parse satu tombol submenu tunnel (murni, mudah diuji).
 ///
 /// Returns:
-/// - `Some(choice)` untuk `1..6` (`b`/`back` juga Back).
+/// - `Some(choice)` untuk `1..7` (`b`/`back` juga Back).
 /// - `None` untuk tombol lain (diabaikan oleh loop).
 fn parse_tunnel_menu_choice(line: &str) -> Option<TunnelMenuChoice> {
     match line.trim().to_ascii_lowercase().as_str() {
@@ -1625,7 +1642,8 @@ fn parse_tunnel_menu_choice(line: &str) -> Option<TunnelMenuChoice> {
         "3" => Some(TunnelMenuChoice::StartNamed),
         "4" => Some(TunnelMenuChoice::StartCustom),
         "5" => Some(TunnelMenuChoice::Stop),
-        "6" | "b" | "back" => Some(TunnelMenuChoice::Back),
+        "6" => Some(TunnelMenuChoice::Install),
+        "7" | "b" | "back" => Some(TunnelMenuChoice::Back),
         _ => None,
     }
 }
@@ -1636,7 +1654,7 @@ fn render_tunnel_menu() -> String {
     for (index, item) in TUNNEL_MENU_ITEMS.iter().enumerate() {
         menu.push_str(&format!(" {}) {item}\r\n", index + 1));
     }
-    menu.push_str("\r\n1-6 pilih | Esc kembali");
+    menu.push_str("\r\n1-7 pilih | Esc kembali");
     menu
 }
 
@@ -1723,6 +1741,7 @@ fn tunnel_submenu<W: Write>(out: &mut W, path: &Path) -> Result<(), String> {
             TunnelMenuChoice::Back => return Ok(()),
             TunnelMenuChoice::Status => TunnelAction::Status,
             TunnelMenuChoice::Stop => TunnelAction::Stop,
+            TunnelMenuChoice::Install => TunnelAction::Install,
             TunnelMenuChoice::StartQuick => TunnelAction::Start {
                 mode: "quick".to_string(),
                 url: None,
@@ -2459,6 +2478,12 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&args(&["tunnel", "install"])).unwrap().command,
+            Command::Tunnel {
+                action: TunnelAction::Install
+            }
+        );
+        assert_eq!(
             parse_args(&args(&["tunnel", "start", "--mode", "quick"]))
                 .unwrap()
                 .command,
@@ -2504,9 +2529,10 @@ mod tests {
         // `named`/`custom` wajib --url.
         assert!(parse_args(&args(&["tunnel", "start", "--mode", "named"])).is_err());
         assert!(parse_args(&args(&["tunnel", "start", "--mode", "custom"])).is_err());
-        // status/stop menolak opsi mode/url/token.
+        // status/stop/install menolak opsi mode/url/token.
         assert!(parse_args(&args(&["tunnel", "status", "--url", "https://a.b"])).is_err());
         assert!(parse_args(&args(&["tunnel", "stop", "--mode", "quick"])).is_err());
+        assert!(parse_args(&args(&["tunnel", "install", "--mode", "quick"])).is_err());
         // Opsi perintah lain tidak bocor ke tunnel.
         assert!(parse_args(&args(&["tunnel", "status", "--json"])).is_err());
         assert!(parse_args(&args(&["tunnel", "status", "--port", "8080"])).is_err());
@@ -2560,7 +2586,11 @@ mod tests {
             Some(TunnelMenuChoice::StartCustom)
         );
         assert_eq!(parse_tunnel_menu_choice("5"), Some(TunnelMenuChoice::Stop));
-        assert_eq!(parse_tunnel_menu_choice("6"), Some(TunnelMenuChoice::Back));
+        assert_eq!(
+            parse_tunnel_menu_choice("6"),
+            Some(TunnelMenuChoice::Install)
+        );
+        assert_eq!(parse_tunnel_menu_choice("7"), Some(TunnelMenuChoice::Back));
         assert_eq!(parse_tunnel_menu_choice("b"), Some(TunnelMenuChoice::Back));
         assert_eq!(parse_tunnel_menu_choice("9"), None);
         assert_eq!(parse_tunnel_menu_choice("start"), None);
@@ -2575,7 +2605,8 @@ mod tests {
             "3) Start Named",
             "4) Start Custom",
             "5) Stop",
-            "6) Back",
+            "6) Pasang Cloudflare Tunnel",
+            "7) Back",
         ] {
             assert!(menu.contains(line), "menu harus memuat {line}");
         }

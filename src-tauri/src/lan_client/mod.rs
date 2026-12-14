@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 /// Batas waktu permintaan biasa (`GET`/`POST` API). R1: dinaikkan dari 5s ke 15s
 /// agar koneksi HTTPS/Tunnel yang lebih lambat tidak gagal prematur.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// Batas waktu health probe per endpoint. R1: dinaikkan dari 4s ke 8s;
-/// probing paralel + short-circuit mencegah total tunggu 8s saat endpoint utama sehat.
-pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(8);
+/// Batas waktu health probe per endpoint. R1: dinaikkan dari 4s ke 15s agar
+/// endpoint Tailscale (100.x) yang lambat tetap sempat menjawab; probing
+/// paralel + short-circuit mencegah total tunggu 15s saat endpoint utama sehat.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(15);
 pub const LOGO_MAX_BYTES: usize = 200 * 1024;
 pub const METODE_BAYAR_VALID: [&str; 4] = ["tunai", "qris", "transfer", "lainnya"];
 
@@ -973,7 +974,7 @@ pub async fn probe_endpoints_and_select(
     }
 
     // Probe semua kandidat sekaligas; QUEUE hasilnya dan ambil keputusan segera
-    // setelah satu health sah masuk (bukan menunggu 8 detik semua kandidat).
+    // setelah satu health sah masuk (bukan menunggu 15 detik semua kandidat).
     let mut probes = tokio::task::JoinSet::new();
     for (index, url) in urls.iter().cloned().enumerate() {
         probes.spawn(async move {
@@ -990,7 +991,7 @@ pub async fn probe_endpoints_and_select(
 
     while !probes.is_empty() {
         // Tanpa keputusan, tunggu maksimal sedikit lebih lama dari HEALTH_TIMEOUT;
-        // setiap task sendiri sudah punya timeout 8 detik.
+        // setiap task sendiri sudah punya timeout 15 detik.
         let wait = deadline
             .map(|limit| limit.saturating_duration_since(Instant::now()))
             .unwrap_or(HEALTH_TIMEOUT + Duration::from_secs(2));

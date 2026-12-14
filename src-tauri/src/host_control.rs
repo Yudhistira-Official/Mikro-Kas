@@ -146,6 +146,7 @@ pub fn spawn(app: AppHandle) -> Result<u16, String> {
         .route("/tunnel", get(handle_tunnel_status))
         .route("/tunnel/start", post(handle_tunnel_start))
         .route("/tunnel/stop", post(handle_tunnel_stop))
+        .route("/tunnel/install", post(handle_tunnel_install))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_control_token,
@@ -362,6 +363,16 @@ async fn handle_tunnel_start(
 /// `POST /tunnel/stop` → hentikan proses tunnel, lalu kembalikan status.
 async fn handle_tunnel_stop(State(state): State<ControlState>) -> Response {
     match lan_server_cmd::stop_remote_tunnel_internal(&state.app) {
+        Ok(view) => Json(tunnel_payload_from(&view)).into_response(),
+        Err(message) => error_response(message),
+    }
+}
+
+/// `POST /tunnel/install` → unduh/pasang biner cloudflared resmi, lalu status.
+///
+/// Side effects: menulis `<app_data>/bin/cloudflared` bila belum ada.
+async fn handle_tunnel_install(State(state): State<ControlState>) -> Response {
+    match lan_server_cmd::ensure_cloudflared_internal(&state.app).await {
         Ok(view) => Json(tunnel_payload_from(&view)).into_response(),
         Err(message) => error_response(message),
     }

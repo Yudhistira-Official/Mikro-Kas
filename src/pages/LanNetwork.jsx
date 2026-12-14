@@ -1567,9 +1567,7 @@ export default function LanNetwork() {
                             <td data-label="Tipe">{d.device_type}</td>
                             <td data-label="Alamat Terakhir">{d.last_ip || "-"}</td>
                             <td data-label="Status">
-                              {d.revoked_at ? (
-                                <span className="lan-badge lan-badge--danger">Dicabut</span>
-                              ) : d.connected ? (
+                              {d.connected ? (
                                 <span className="lan-badge lan-badge--success">Terhubung</span>
                               ) : (
                                 <span className="lan-badge lan-badge--info">Terdaftar</span>
@@ -1577,16 +1575,14 @@ export default function LanNetwork() {
                             </td>
                             <td data-label="Aktif Terakhir">{d.last_seen_at || "-"}</td>
                             <td data-label="Aksi">
-                              {!d.revoked_at && (
-                                <button
-                                  type="button"
-                                  className="btn-secondary"
-                                  onClick={() => handleRevoke(d.device_id)}
-                                  disabled={busy}
-                                >
-                                  Cabut Akses
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() => handleRevoke(d.device_id)}
+                                disabled={busy}
+                              >
+                                Cabut Akses
+                              </button>
                             </td>
                           </tr>
                         ))

@@ -874,7 +874,7 @@ async fn probe_endpoints_short_circuits_when_primary_is_healthy() {
     assert_eq!(health.store_name, "Toko Uji");
     assert!(
         elapsed < Duration::from_millis(1500),
-        "tidak boleh menunggu hanging endpoint 8 detik: {elapsed:?}"
+        "tidak boleh menunggu hanging endpoint 15 detik: {elapsed:?}"
     );
     healthy_task.abort();
     hanging_task.abort();
@@ -896,7 +896,7 @@ async fn probe_endpoints_falls_back_to_remote_after_lan_hangs() {
     assert_eq!(winner, remote);
     assert!(
         started.elapsed() < Duration::from_millis(2500),
-        "remote harus dipilih setelah jendela kasih 1.2 detik, bukan 8 detik"
+        "remote harus dipilih setelah jendela kasih 1.2 detik, bukan 15 detik"
     );
     lan_task.abort();
     remote_task.abort();
