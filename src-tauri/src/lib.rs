@@ -185,6 +185,22 @@ pub fn run() {
             #[cfg(target_os = "android")]
             let _ = tray_mode;
 
+            // Jendela utama dibuat tersembunyi (`visible: false` di tauri.conf.json)
+            // agar `--headless` tidak sempat menampilkan GUI sebelum tray siap.
+            // Tampilkan di luar mode tray aktif (desktop normal + Android); bila tray
+            // gagal dibuat, TRAY_MODE_ACTIVE sudah direset ke false di atas.
+            #[cfg(not(target_os = "android"))]
+            let show_window = !TRAY_MODE_ACTIVE.load(Ordering::Relaxed);
+            #[cfg(target_os = "android")]
+            let show_window = true;
+            if show_window {
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Err(e) = window.show() {
+                        logger::log(&format!("APP: gagal menampilkan jendela utama: {e}"));
+                    }
+                }
+            }
+
             logger::log("APP: setup selesai");
             Ok(())
         })

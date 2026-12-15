@@ -966,6 +966,48 @@ fn pairing_endpoints_persist_and_failover_updates_active() {
     assert_eq!(updated.server_port, 8080);
 }
 
+#[test]
+fn pairing_saves_lan_tailscale_and_cloudflare_endpoints() {
+    let conn = test_db("three_endpoints");
+    let endpoints = dedupe_candidate_endpoints(
+        "192.168.1.10",
+        8080,
+        &[],
+        &[
+            "http://100.64.0.5:8080".to_string(),
+            "https://toko.trycloudflare.com".to_string(),
+        ],
+        MAX_ENDPOINT_CANDIDATES,
+    );
+    assert_eq!(endpoints.len(), 3);
+    save_pairing_with_endpoints(
+        &conn,
+        &endpoints[0],
+        &endpoints,
+        "Toko Uji",
+        "secret-tidak-dicetak",
+    )
+    .unwrap();
+
+    let snapshot = RuntimeSnapshot::read(&conn).unwrap();
+    for expected in [
+        "http://192.168.1.10:8080",
+        "http://100.64.0.5:8080",
+        "https://toko.trycloudflare.com",
+    ] {
+        assert!(
+            snapshot.server_endpoints.iter().any(|url| url == expected),
+            "endpoint {expected} harus tersimpan di server_endpoints_json: {:?}",
+            snapshot.server_endpoints
+        );
+    }
+    assert_eq!(snapshot.server_endpoints.len(), 3);
+    assert_eq!(
+        snapshot.active_endpoint_url.as_deref(),
+        Some(endpoints[0].as_str())
+    );
+}
+
 // --- Slice 3: daftar harga publik tanpa token ---
 
 /// Mock `GET /api/catalog/public`: tangkap request head dan balas JSON tetap.

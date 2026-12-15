@@ -362,7 +362,42 @@ pub async fn get_public_price_list(
     Ok(resolve_price_list(&conn, &runtime, server))
 }
 
+/// Urutan kandidat failover round-robin mulai setelah endpoint yang gagal.
+///
+/// Parameters:
+/// - `endpoints`: daftar endpoint unik berurutan (mis. `RuntimeSnapshot::all_endpoints`).
+/// - `failed_url`: endpoint yang baru gagal; dikecualikan dari hasil.
+///
+/// Returns:
+/// - `Vec<String>` endpoint selain `failed_url`, dimulai dari entri setelah
+///   `failed_url` lalu melilit ke awal. Bila `failed_url` tidak ada di daftar,
+///   urutan dimulai dari indeks 0.
+///
+/// Side effects: tidak ada (murni); dipakai `failover_endpoint` dan unit test.
+fn failover_round_robin(endpoints: &[String], failed_url: &str) -> Vec<String> {
+    let len = endpoints.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = endpoints
+        .iter()
+        .position(|url| url == failed_url)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut ordered = Vec::with_capacity(len.saturating_sub(1));
+    for offset in 0..len {
+        let url = &endpoints[(start + offset) % len];
+        if url != failed_url && !ordered.contains(url) {
+            ordered.push(url.clone());
+        }
+    }
+    ordered
+}
+
 /// Cari endpoint alternatif yang sehat setelah endpoint aktif gagal jaringan.
+///
+/// Kandidat dicoba berurutan secara round-robin mulai setelah `failed_url`
+/// (bukan paralel) agar urutan prioritas deterministik dan berputar.
 ///
 /// Parameters:
 /// - `app`: AppHandle untuk restart listener WS bila sedang aktif; `None` pada test.
@@ -383,17 +418,15 @@ async fn failover_endpoint(
     runtime: &RuntimeSnapshot,
     failed_url: &str,
 ) -> Option<String> {
-    let alternates: Vec<String> = runtime
-        .all_endpoints()
-        .into_iter()
-        .filter(|url| url != failed_url)
-        .collect();
-    if alternates.is_empty() {
-        return None;
+    let candidates = failover_round_robin(&runtime.all_endpoints(), failed_url);
+    let mut winner: Option<String> = None;
+    for candidate in candidates {
+        if lan_client::test_connection(&candidate).await.is_ok() {
+            winner = Some(candidate);
+            break;
+        }
     }
-    let (winner, _) = lan_client::probe_endpoints_and_select(&alternates, None, true)
-        .await
-        .ok()?;
+    let winner = winner?;
     {
         let conn = state.0.lock().ok()?;
         if let Err(error) = lan_client::update_active_endpoint(&conn, &winner) {
@@ -1077,9 +1110,133 @@ pub fn disconnect_monitoring_ws(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_price, is_retryable_transport_error, resolve_price_list, PublicPriceItem};
+    use super::{
+        effective_price, failover_endpoint, failover_round_robin, is_retryable_transport_error,
+        resolve_price_list, PublicPriceItem,
+    };
+    use crate::db::DbState;
     use crate::lan_client::{ClientError, ClientErrorCode, RuntimeSnapshot};
     use rusqlite::Connection;
+    use std::sync::Mutex;
+
+    #[test]
+    fn failover_round_robin_starts_after_failed_endpoint() {
+        let endpoints: Vec<String> = ["http://a", "http://b", "http://c"]
+            .iter()
+            .map(|url| url.to_string())
+            .collect();
+        assert_eq!(
+            failover_round_robin(&endpoints, "http://b"),
+            vec!["http://c".to_string(), "http://a".to_string()]
+        );
+        assert_eq!(
+            failover_round_robin(&endpoints, "http://c"),
+            vec!["http://a".to_string(), "http://b".to_string()]
+        );
+        assert_eq!(
+            failover_round_robin(&endpoints, "http://a"),
+            vec!["http://b".to_string(), "http://c".to_string()]
+        );
+        // Endpoint gagal tidak dikenal: coba semua dari awal.
+        assert_eq!(
+            failover_round_robin(&endpoints, "http://x"),
+            vec!["http://a".to_string(), "http://b".to_string(), "http://c".to_string()]
+        );
+        assert!(failover_round_robin(&[], "http://a").is_empty());
+        assert!(failover_round_robin(&endpoints, "http://a")
+            .iter()
+            .all(|url| url != "http://a"));
+    }
+
+    /// Mock `GET /api/health` sehat untuk menguji failover sekuensial.
+    async fn spawn_mock_health() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock health");
+        let address = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let body = r#"{"status":"ok","app":"mikrokas","version":"4.1.0","store_name":"Toko Uji","server_id":"srv-uji","server_time":"2026-12-09T00:00:00Z"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    /// Port loopback yang ditutup: koneksi langsung ditolak (transport error).
+    async fn closed_loopback_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed port");
+        let address = listener.local_addr().expect("local addr");
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn failover_endpoint_tries_round_robin_sequentially_and_saves_winner() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                server_ip TEXT,
+                server_port INTEGER,
+                updated_at TEXT
+            );
+            INSERT INTO app_runtime_config (id, updated_at) VALUES (1, '2026-01-01 00:00:00');",
+        )
+        .unwrap();
+        let state = DbState(Mutex::new(conn));
+
+        let dead = closed_loopback_url().await;
+        let (healthy, healthy_task) = spawn_mock_health().await;
+        let runtime = snapshot_for("client_mobile", &[&dead, &healthy]);
+
+        let winner = failover_endpoint(None, &state, &runtime, &dead).await;
+        assert_eq!(winner.as_deref(), Some(healthy.as_str()));
+        {
+            let conn = state.0.lock().unwrap();
+            let active: Option<String> = conn
+                .query_row(
+                    "SELECT active_endpoint_url FROM app_runtime_config WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(active.as_deref(), Some(healthy.as_str()));
+        }
+        healthy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn failover_endpoint_returns_none_when_all_alternates_fail() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_runtime_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                server_ip TEXT,
+                server_port INTEGER,
+                updated_at TEXT
+            );
+            INSERT INTO app_runtime_config (id, updated_at) VALUES (1, '2026-01-01 00:00:00');",
+        )
+        .unwrap();
+        let state = DbState(Mutex::new(conn));
+
+        let dead_a = closed_loopback_url().await;
+        let dead_b = closed_loopback_url().await;
+        let runtime = snapshot_for("client_mobile", &[&dead_a, &dead_b]);
+
+        assert!(failover_endpoint(None, &state, &runtime, &dead_a).await.is_none());
+    }
 
     /// Hanya `status == None` yang boleh memicu failover; semua status HTTP tidak.
     #[test]

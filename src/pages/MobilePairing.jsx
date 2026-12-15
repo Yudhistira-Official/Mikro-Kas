@@ -12,7 +12,9 @@
  * - `pairing_token` hanya disimpan pada state React. Tidak pernah ditulis ke
  *   `localStorage`, `sessionStorage`, `console`, atau `jslog`.
  * - `complete_initial_setup` tidak boleh menelan error; kegagalan selalu
- *   ditampilkan agar pairing tidak berpura-pura berhasil.
+ *   ditampilkan agar pairing tidak berpura-pura berhasil. Pengecualian: error
+ *   "Setup awal sudah selesai" saat pairing ulang Android dianggap sukses
+ *   karena setup memang sudah tersimpan.
  *
  * Semua warna memakai token global `:root`; tidak ada warna heksadesimal.
  */
@@ -443,15 +445,20 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
           input: { mode: "client_mobile" },
         });
       } catch (err) {
-        if (attemptRef.current !== attemptId) return;
-        setVerifying(false);
-        pairedResultRef.current = result;
-        setSetupError(
-          `Pairing tersimpan, tetapi penyiapan aplikasi gagal: ${String(
-            err?.message || err || "tidak diketahui",
-          )}`,
-        );
-        return;
+        const message = String(err?.message || err || "");
+        // Re-pairing Android: backend menolak setup kedua, tetapi setup sudah
+        // selesai dan kredensial pairing baru sudah tersimpan. Anggap sukses.
+        if (!message.includes("Setup awal sudah selesai")) {
+          if (attemptRef.current !== attemptId) return;
+          setVerifying(false);
+          pairedResultRef.current = result;
+          setSetupError(
+            `Pairing tersimpan, tetapi penyiapan aplikasi gagal: ${String(
+              err?.message || err || "tidak diketahui",
+            )}`,
+          );
+          return;
+        }
       }
 
       if (attemptRef.current !== attemptId) return;
@@ -963,20 +970,20 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
             <div className="pairing-field-row pairing-field-row--address">
               <div>
                 <label className="input-label" htmlFor="pairing-server-ip">
-                  Alamat Server (IP atau URL HTTPS)
+                  Alamat Server (IP atau URL http/https)
                 </label>
                 <input
                   id="pairing-server-ip"
                   className="input-field"
                   type="text"
-                  inputMode={isFullUrl ? "url" : "decimal"}
+                  inputMode="url"
                   autoComplete="off"
                   value={serverIp}
                   onChange={(event) => {
                     setServerIp(event.target.value);
                     clearAllStatus();
                   }}
-                  placeholder="192.168.1.10 atau https://toko.trycloudflare.com"
+                  placeholder="IP atau URL (http/https), mis. 192.168.1.10 atau https://toko.trycloudflare.com"
                 />
               </div>
               {!isFullUrl && (

@@ -105,6 +105,25 @@ fn pending_queue_error(pending: i64) -> String {
     )
 }
 
+/// True bila replay setup harus dianggap sukses tanpa menulis apa pun.
+///
+/// Android `client_mobile` boleh memanggil `complete_initial_setup` ulang setelah
+/// pairing (re-pairing atau setup yang sudah selesai) agar alur pairing tidak
+/// berakhir dengan "Penyiapan Gagal". Desktop tetap menolak setup kedua.
+///
+/// Parameters:
+/// - `already`: nilai `setup_completed` saat ini.
+/// - `mode`: mode yang diminta (sudah di-trim + lowercase).
+/// - `is_android`: true saat target build Android.
+///
+/// Returns:
+/// - `true` hanya bila setup sudah selesai, target Android, dan mode `client_mobile`.
+///
+/// Side effects: tidak ada (murni); dipakai `apply_setup` dan unit test.
+fn setup_replay_is_noop(already: i64, mode: &str, is_android: bool) -> bool {
+    already != 0 && is_android && mode == "client_mobile"
+}
+
 /// Inti logika: guard + validasi + tulis, dalam satu transaksi logis di bawah satu lock.
 /// Mengembalikan mode yang ditetapkan.
 fn apply_setup(conn: &Connection, input: &SetupInput) -> Result<String, String> {
@@ -117,11 +136,14 @@ fn apply_setup(conn: &Connection, input: &SetupInput) -> Result<String, String> 
         )
         .map_err(|e| e.to_string())?
     };
+    let mode = input.mode.trim().to_ascii_lowercase();
     if already != 0 {
+        // Android client_mobile idempoten: pairing ulang tetap sukses tanpa menulis ulang.
+        if setup_replay_is_noop(already, &mode, cfg!(target_os = "android")) {
+            return Ok(mode);
+        }
         return Err("Setup awal sudah selesai".to_string());
     }
-
-    let mode = input.mode.trim().to_ascii_lowercase();
 
     #[cfg(target_os = "android")]
     {
@@ -425,7 +447,8 @@ pub fn reset_client_pc_device_config(
 mod tests {
     use super::{
         apply_setup, dismiss_setup_checklist_db, mark_onboarding_tutorial_completed_db,
-        reset_client_pc_device_config_db, validate_admin_password, SetupInput,
+        reset_client_pc_device_config_db, setup_replay_is_noop, validate_admin_password,
+        SetupInput,
     };
     use crate::db;
     use rusqlite::{params, Connection};
@@ -594,6 +617,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("sudah selesai"), "pesan: {err}");
+    }
+
+    #[test]
+    fn replay_setup_android_client_mobile_idempoten() {
+        assert!(setup_replay_is_noop(1, "client_mobile", true));
+        assert!(!setup_replay_is_noop(0, "client_mobile", true), "setup pertama tetap menulis");
+        assert!(!setup_replay_is_noop(1, "client_pc", true));
+        assert!(!setup_replay_is_noop(1, "standalone", true));
+        assert!(
+            !setup_replay_is_noop(1, "client_mobile", false),
+            "desktop tetap menolak setup kedua"
+        );
     }
 
     #[test]
