@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+
+<html class="light" lang="id"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0, viewport-fit=cover" name="viewport"/>
+<title>Hubungkan ke Server Kasir - MikroKas</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-variant": "#dae2fd",
+            "surface-container": "#eaedff",
+            "primary-fixed": "#dbe1ff",
+            "on-tertiary-container": "#ffecea",
+            "on-primary-fixed": "#00174b",
+            "on-tertiary": "#ffffff",
+            "background": "#faf8ff",
+            "primary": "#004ac6",
+            "inverse-on-surface": "#eef0ff",
+            "on-background": "#131b2e",
+            "on-tertiary-fixed-variant": "#93000b",
+            "outline-variant": "#c3c6d7",
+            "inverse-primary": "#b4c5ff",
+            "tertiary": "#ae0010",
+            "outline": "#737686",
+            "surface-container-lowest": "#ffffff",
+            "tertiary-fixed-dim": "#ffb4ab",
+            "on-secondary-container": "#007230",
+            "surface-container-highest": "#dae2fd",
+            "error": "#ba1a1a",
+            "tertiary-fixed": "#ffdad6",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary-container": "#eeefff",
+            "on-error-container": "#93000a",
+            "primary-container": "#2563eb",
+            "on-secondary-fixed": "#002109",
+            "surface": "#faf8ff",
+            "surface-container-high": "#e2e7ff",
+            "on-secondary": "#ffffff",
+            "secondary-fixed": "#7ffc97",
+            "surface-tint": "#0053db",
+            "surface-bright": "#faf8ff",
+            "secondary": "#006e2d",
+            "on-error": "#ffffff",
+            "tertiary-container": "#d52022",
+            "on-surface": "#131b2e",
+            "secondary-container": "#7cf994",
+            "on-primary": "#ffffff",
+            "surface-dim": "#d2d9f4",
+            "primary-fixed-dim": "#b4c5ff",
+            "error-container": "#ffdad6",
+            "on-primary-fixed-variant": "#003ea8",
+            "inverse-surface": "#283044",
+            "on-surface-variant": "#434655",
+            "on-tertiary-fixed": "#410002",
+            "surface-container-low": "#f2f3ff",
+            "on-secondary-fixed-variant": "#005320"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "space-xl": "2rem",
+            "space-lg": "1.5rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-md": "1rem"
+          },
+          "fontFamily": {
+            "display-lg": ["Inter"],
+            "body-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-lg": ["Inter"],
+            "headline-lg": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-md": ["Inter"]
+          },
+          "fontSize": {
+            "display-lg": ["clamp(1.75rem, 4vw, 2.25rem)", { "lineHeight": "1.2", "letterSpacing": "-0.02em", "fontWeight": "700" }],
+            "body-lg": ["1rem", { "lineHeight": "1.5", "fontWeight": "400" }],
+            "headline-sm": ["1.125rem", { "lineHeight": "1.35", "fontWeight": "600" }],
+            "headline-md": ["1.25rem", { "lineHeight": "1.3", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-lg": ["0.9375rem", { "lineHeight": "1.25", "letterSpacing": "0.01em", "fontWeight": "600" }],
+            "headline-lg": ["1.5rem", { "lineHeight": "1.25", "letterSpacing": "-0.015em", "fontWeight": "700" }],
+            "body-md": ["0.875rem", { "lineHeight": "1.45", "fontWeight": "400" }],
+            "label-sm": ["0.6875rem", { "lineHeight": "1.2", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-sm": ["0.75rem", { "lineHeight": "1.4", "fontWeight": "400" }],
+            "label-md": ["0.8125rem", { "lineHeight": "1.25", "letterSpacing": "0.01em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    @keyframes scan-line {
+      0%, 100% {
+        transform: translateY(0);
+        opacity: 0.4;
+      }
+      50% {
+        transform: translateY(11rem);
+        opacity: 1;
+      }
+    }
+    .animate-scan {
+      animation: scan-line 2.6s ease-in-out infinite;
+    }
+  </style>
+<style>
+    body {
+      min-height: max(884px, 100dvh);
+    }
+  </style>
+  </head>
+<body class="bg-surface text-on-surface min-h-screen antialiased selection:bg-primary-fixed selection:text-on-primary-fixed">
+<!-- TopAppBar -->
+<header class="sticky top-0 z-40 w-full bg-surface-container-lowest pt-[env(safe-area-inset-top)]">
+<div class="max-w-lg mx-auto flex justify-between items-center w-full px-4 py-3">
+<div class="flex items-center gap-3">
+<button aria-label="Kembali" class="w-10 h-10 rounded-full flex items-center justify-center text-on-surface hover:bg-surface-container active:scale-95 transition-all duration-200" type="button">
+<span class="material-symbols-outlined">arrow_back</span>
+</button>
+<h1 class="text-headline-md font-headline-md font-bold tracking-tight text-on-surface">
+          Hubungkan ke Server Kasir
+        </h1>
+</div>
+</div>
+</header>
+<!-- Main Content -->
+<main class="max-w-lg mx-auto px-4 pt-2 pb-[calc(2rem+env(safe-area-inset-bottom))] space-y-5">
+<!-- Subtitle -->
+<p class="text-body-md font-body-md text-on-surface-variant leading-relaxed">
+      Pindai QR dari PC Server atau masukkan alamat server secara manual.
+    </p>
+<!-- 2. Segmented Tabs -->
+<div aria-label="Metode Koneksi" class="bg-surface-container-low p-1 rounded-2xl border border-outline-variant flex items-center gap-1" role="tablist">
+<button aria-selected="true" class="flex-1 min-h-[2.75rem] rounded-xl bg-primary-container text-on-primary font-label-lg text-label-lg flex items-center justify-center gap-2 transition-all duration-200 shadow-sm" id="tab-qr" role="tab" type="button">
+<span class="material-symbols-outlined text-[1.125rem]">qr_code_scanner</span>
+<span>Scan QR</span>
+</button>
+<button aria-selected="false" class="flex-1 min-h-[2.75rem] rounded-xl text-on-surface-variant hover:text-on-surface hover:bg-surface-container font-label-lg text-label-lg flex items-center justify-center gap-2 transition-all duration-200" id="tab-manual" role="tab" type="button">
+<span class="material-symbols-outlined text-[1.125rem]">dns</span>
+<span>Manual / URL</span>
+</button>
+</div>
+<!-- 3. Scan QR Tab View -->
+<section class="bg-surface-container-lowest rounded-2xl border border-outline-variant p-4 space-y-4" id="panel-qr">
+<div class="relative w-full aspect-[4/3] bg-inverse-surface rounded-2xl overflow-hidden flex flex-col items-center justify-center p-6">
+<!-- Subtle ambient grid -->
+<div class="absolute inset-0 opacity-15 bg-[radial-gradient(#b4c5ff_1px,transparent_1px)] [background-size:16px_16px]"></div>
+<!-- Viewfinder Frame -->
+<div class="relative w-48 h-48 flex items-center justify-center">
+<!-- Corner Brackets -->
+<div class="absolute top-0 left-0 w-7 h-7 border-t-4 border-l-4 border-primary-container rounded-tl-lg"></div>
+<div class="absolute top-0 right-0 w-7 h-7 border-t-4 border-r-4 border-primary-container rounded-tr-lg"></div>
+<div class="absolute bottom-0 left-0 w-7 h-7 border-b-4 border-l-4 border-primary-container rounded-bl-lg"></div>
+<div class="absolute bottom-0 right-0 w-7 h-7 border-b-4 border-r-4 border-primary-container rounded-br-lg"></div>
+<!-- Animated Scan Line -->
+<div class="absolute top-2 left-2 right-2 h-0.5 bg-primary-container shadow-[0_0_12px_2px_rgba(37,99,235,0.75)] rounded-full animate-scan"></div>
+<!-- Center QR Icon -->
+<span class="material-symbols-outlined text-inverse-on-surface/40 text-5xl">qr_code_2</span>
+</div>
+<!-- Camera Status Badge -->
+<div class="absolute top-3 right-3 bg-on-surface/60 backdrop-blur-sm text-inverse-on-surface px-2.5 py-1 rounded-full flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-secondary-fixed animate-pulse"></span>
+<span class="text-label-sm font-label-sm">Kamera Aktif</span>
+</div>
+</div>
+<div class="flex items-center justify-center gap-2 text-center px-2">
+<span class="material-symbols-outlined text-primary-container text-[1.125rem]">center_focus_strong</span>
+<p class="text-body-md font-body-md text-on-surface-variant">
+          Arahkan kamera ke QR Pairing di layar PC Server
+        </p>
+</div>
+</section>
+<!-- 4. Manual / URL Tab Section -->
+<section class="bg-surface-container-lowest rounded-2xl border border-outline-variant p-4 space-y-4" id="panel-manual">
+<div class="flex items-center justify-between">
+<h2 class="text-headline-sm font-headline-sm text-on-surface">Konfigurasi Manual / URL</h2>
+<span class="text-label-sm font-label-sm text-primary-container bg-primary-fixed px-2.5 py-1 rounded-full">LAN / Tunnel</span>
+</div>
+<form class="space-y-4" onsubmit="event.preventDefault();">
+<!-- Alamat Server -->
+<div class="space-y-1.5">
+<label class="block text-label-md font-label-md text-on-surface" for="server-address">
+            Alamat Server (IP atau URL)
+          </label>
+<div class="relative">
+<span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-on-surface-variant text-[1.25rem]">language</span>
+<input class="w-full pl-10 pr-3 py-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-body-md font-body-md text-on-surface placeholder:text-outline focus:outline-none focus:ring-2 focus:ring-primary-container focus:border-primary-container transition-all" id="server-address" placeholder="192.168.1.10 atau https://toko.trycloudflare.com" type="text"/>
+</div>
+</div>
+<!-- Port & Token Pairing Grid -->
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+<div class="space-y-1.5">
+<label class="block text-label-md font-label-md text-on-surface" for="server-port">
+              Port <span class="text-body-sm font-body-sm text-on-surface-variant">(opsional untuk URL)</span>
+</label>
+<div class="relative">
+<span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-on-surface-variant text-[1.25rem]">settings_ethernet</span>
+<input class="w-full pl-10 pr-3 py-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-body-md font-body-md text-on-surface placeholder:text-outline focus:outline-none focus:ring-2 focus:ring-primary-container focus:border-primary-container transition-all" id="server-port" inputmode="numeric" placeholder="8080" type="number"/>
+</div>
+</div>
+<div class="space-y-1.5">
+<label class="block text-label-md font-label-md text-on-surface" for="pairing-token">
+              Token Pairing
+            </label>
+<div class="relative">
+<span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-on-surface-variant text-[1.25rem]">key</span>
+<input class="w-full pl-10 pr-3 py-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-body-md font-body-md text-on-surface placeholder:text-outline focus:outline-none focus:ring-2 focus:ring-primary-container focus:border-primary-container transition-all" id="pairing-token" placeholder="MK-4829-POS" type="text"/>
+</div>
+</div>
+</div>
+<!-- Helper Text -->
+<div class="flex items-start gap-2 bg-surface-container-low rounded-xl p-3">
+<span class="material-symbols-outlined text-primary-container text-[1.125rem] shrink-0 mt-0.5">info</span>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+            URL Cloudflare Tunnel (https://...) didukung untuk akses jarak jauh tanpa konfigurasi router.
+          </p>
+</div>
+<!-- Action Buttons -->
+<div class="space-y-2.5 pt-1">
+<button class="w-full min-h-[3rem] rounded-2xl bg-primary-container text-on-primary font-label-lg text-label-lg flex items-center justify-center gap-2 hover:bg-primary active:scale-[0.98] transition-all duration-200" type="submit">
+<span class="material-symbols-outlined text-[1.25rem]">link</span>
+<span>Hubungkan ke Server</span>
+</button>
+<button class="w-full min-h-[3rem] rounded-2xl border border-outline-variant bg-surface-container-lowest text-on-surface font-label-lg text-label-lg flex items-center justify-center gap-2 hover:bg-surface-container active:scale-[0.98] transition-all duration-200" type="button">
+<span class="material-symbols-outlined text-[1.25rem] text-primary-container">network_check</span>
+<span>Uji Koneksi</span>
+</button>
+</div>
+</form>
+</section>
+<!-- 5. Connection Status Cards -->
+<div class="space-y-4">
+<!-- Loading / Progress State -->
+<section class="bg-surface-container-lowest rounded-2xl border border-outline-variant p-4 space-y-4">
+<div class="flex items-center gap-3">
+<div class="w-10 h-10 rounded-xl bg-primary-fixed flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-primary-container animate-spin">progress_activity</span>
+</div>
+<div>
+<h3 class="text-headline-sm font-headline-sm text-on-surface">Menyiapkan koneksi...</h3>
+<p class="text-body-sm font-body-sm text-on-surface-variant">Mohon tunggu sebentar</p>
+</div>
+</div>
+<!-- 3 Step Indicators -->
+<div class="space-y-3 pl-1">
+<!-- Step 1: Completed -->
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-secondary text-[1.25rem]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span class="text-body-md font-body-md text-on-surface font-medium">Menghubungi server</span>
+</div>
+<!-- Step 2: In Progress -->
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-primary-container text-[1.25rem] animate-pulse">radio_button_checked</span>
+<span class="text-body-md font-body-md text-primary-container font-semibold">Verifikasi pairing</span>
+</div>
+<!-- Step 3: Pending -->
+<div class="flex items-center gap-3">
+<span class="material-symbols-outlined text-outline text-[1.25rem]">radio_button_unchecked</span>
+<span class="text-body-md font-body-md text-on-surface-variant">Menyimpan konfigurasi</span>
+</div>
+</div>
+</section>
+<!-- Success State Card -->
+<section class="bg-surface-container-lowest rounded-2xl border border-outline-variant p-4 space-y-4">
+<div class="flex items-start gap-3">
+<div class="w-10 h-10 rounded-xl bg-secondary-container flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-on-secondary-container" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</div>
+<div class="space-y-0.5">
+<h3 class="text-headline-sm font-headline-sm text-on-surface">Pairing Tersambung</h3>
+<p class="text-body-md font-body-md text-on-surface-variant">
+              Terhubung ke <span class="font-semibold text-on-surface">Toko Berkah Jaya</span>
+</p>
+</div>
+</div>
+<button class="w-full min-h-[3rem] rounded-2xl bg-primary-container text-on-primary font-label-lg text-label-lg flex items-center justify-center gap-2 hover:bg-primary active:scale-[0.98] transition-all duration-200" type="button">
+<span>Lanjutkan</span>
+<span class="material-symbols-outlined text-[1.25rem]">arrow_forward</span>
+</button>
+</section>
+<!-- 6. Error Card -->
+<section class="bg-surface-container-lowest rounded-2xl border border-error/30 p-4 space-y-4">
+<div class="flex items-start gap-3">
+<div class="w-10 h-10 rounded-xl bg-error-container flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-error" style="font-variation-settings: 'FILL' 1;">error</span>
+</div>
+<div class="space-y-1">
+<h3 class="text-headline-sm font-headline-sm text-error">Penyiapan Gagal</h3>
+<p class="text-body-md font-body-md text-on-surface-variant">
+              Tidak dapat terhubung ke server. Periksa alamat IP, port, atau koneksi jaringan Anda.
+            </p>
+</div>
+</div>
+<button class="w-full min-h-[3rem] rounded-2xl border border-error text-error bg-surface-container-lowest font-label-lg text-label-lg flex items-center justify-center gap-2 hover:bg-error-container/40 active:scale-[0.98] transition-all duration-200" type="button">
+<span class="material-symbols-outlined text-[1.25rem]">refresh</span>
+<span>Coba Lagi</span>
+</button>
+</section>
+</div>
+</main>
+<script>
+    const tabQr = document.getElementById('tab-qr');
+    const tabManual = document.getElementById('tab-manual');
+    const panelQr = document.getElementById('panel-qr');
+    const panelManual = document.getElementById('panel-manual');
+
+    function setActiveTab(activeTab) {
+      if (activeTab === 'qr') {
+        tabQr.classList.add('bg-primary-container', 'text-on-primary', 'shadow-sm');
+        tabQr.classList.remove('text-on-surface-variant', 'hover:text-on-surface', 'hover:bg-surface-container');
+        tabQr.setAttribute('aria-selected', 'true');
+
+        tabManual.classList.remove('bg-primary-container', 'text-on-primary', 'shadow-sm');
+        tabManual.classList.add('text-on-surface-variant', 'hover:text-on-surface', 'hover:bg-surface-container');
+        tabManual.setAttribute('aria-selected', 'false');
+
+        panelQr.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } else {
+        tabManual.classList.add('bg-primary-container', 'text-on-primary', 'shadow-sm');
+        tabManual.classList.remove('text-on-surface-variant', 'hover:text-on-surface', 'hover:bg-surface-container');
+        tabManual.setAttribute('aria-selected', 'true');
+
+        tabQr.classList.remove('bg-primary-container', 'text-on-primary', 'shadow-sm');
+        tabQr.classList.add('text-on-surface-variant', 'hover:text-on-surface', 'hover:bg-surface-container');
+        tabQr.setAttribute('aria-selected', 'false');
+
+        panelManual.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    }
+
+    tabQr.addEventListener('click', () => setActiveTab('qr'));
+    tabManual.addEventListener('click', () => setActiveTab('manual'));
+  </script>
+</body></html>
