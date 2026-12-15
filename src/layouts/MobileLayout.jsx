@@ -104,19 +104,35 @@ export default function MobileLayout({
 
   const logoTarget = currentUser?.role === "kasir" ? "/transaksi" : "/";
   const showProductSearch = !isClientMobile && canAccessPath(currentUser?.role, "/produk");
+  // Aksi cepat dashboard ala Stitch: hanya di tab Ringkasan client mobile.
+  const showQuickActions = isClientMobile && location.pathname === "/" && activeTab === "ringkasan";
+  const quickActions = [
+    { key: "riwayat", label: "Riwayat", icon: "receipt_long", to: "/?tab=riwayat" },
+    { key: "stok", label: "Stok", icon: "inventory_2", to: "/?tab=stok" },
+    { key: "server", label: "Server", icon: "dns", to: "/?tab=server" },
+  ];
 
   return (
     <div className="mobile-shell">
       <header className="top-header mobile-top-header">
-        <Link to={logoTarget} style={{ textDecoration: "none", display: "flex", alignItems: "center", gap: "8px" }}>
+        <Link to={logoTarget} className="mobile-top-header__logo">
           <LogoMark size={38} variant="wordmark" />
         </Link>
         {/* Identitas ringkas menggantikan wordmark pada viewport handphone. */}
         <div className="mobile-shell__identity mobile-shell__store-wrap">
           <strong className="mobile-shell__store">{connection.storeName || "MikroKas"}</strong>
-          <span className={`mobile-shell__connection lan-badge ${isHttpsEndpoint ? "lan-badge--success" : "lan-badge--info"}`}>
-            {connectionLabel}
-          </span>
+          <div className="mobile-top-header__chips">
+            <span className="mobile-conn-chip">
+              <span className="mobile-conn-chip__dot" aria-hidden="true" />
+              Terhubung
+            </span>
+            <span className="mobile-mode-chip">
+              <span className="material-symbols-outlined" aria-hidden="true">
+                {isHttpsEndpoint ? "vpn_lock" : "lan"}
+              </span>
+              {connectionLabel}
+            </span>
+          </div>
         </div>
         <div className="mobile-top-header__right">
           {currentUser && (
@@ -139,6 +155,17 @@ export default function MobileLayout({
               {loggingOut ? "Keluar…" : "Keluar"}
             </button>
           )}
+          <button
+            type="button"
+            className="mobile-top-header__icon-btn mobile-top-header__notif"
+            aria-label="Notifikasi dan menu"
+            aria-haspopup="dialog"
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen((prev) => !prev)}
+          >
+            <span className="material-symbols-outlined" aria-hidden="true">notifications</span>
+            <span className="mobile-top-header__notif-dot" aria-hidden="true" />
+          </button>
           {onLogout && (
             <button
               type="button"
@@ -158,6 +185,28 @@ export default function MobileLayout({
         onTouchStart={isClientMobile ? undefined : onTouchStart}
         onTouchEnd={isClientMobile ? undefined : onTouchEnd}
       >
+        {showQuickActions && (
+          <section className="mobile-quick-actions" aria-label="Aksi cepat">
+            {quickActions.map((action) => (
+              <Link key={action.key} to={action.to} className="mobile-quick-action">
+                <span className="mobile-quick-action__icon material-symbols-outlined" aria-hidden="true">
+                  {action.icon}
+                </span>
+                <span className="mobile-quick-action__label">{action.label}</span>
+              </Link>
+            ))}
+            <button
+              type="button"
+              className="mobile-quick-action"
+              onClick={() => setDrawerOpen(true)}
+            >
+              <span className="mobile-quick-action__icon material-symbols-outlined" aria-hidden="true">
+                more_horiz
+              </span>
+              <span className="mobile-quick-action__label">Lainnya</span>
+            </button>
+          </section>
+        )}
         <Outlet />
       </main>
 
@@ -204,6 +253,18 @@ export default function MobileLayout({
             </NavLink>
           );
         })}
+        {isClientMobile && (
+          <button
+            type="button"
+            className={`nav-item nav-item--button${drawerOpen ? " active" : ""}`}
+            onClick={() => setDrawerOpen((prev) => !prev)}
+            aria-expanded={drawerOpen}
+            aria-haspopup="dialog"
+          >
+            <span className="material-symbols-outlined">more_horiz</span>
+            <span className="nav-label">Lainnya</span>
+          </button>
+        )}
         {!isClientMobile && (
           <button
             type="button"
@@ -217,7 +278,7 @@ export default function MobileLayout({
         )}
       </nav>
 
-      {drawerOpen && !isClientMobile && (
+      {drawerOpen && (
         <div className="mobile-drawer-backdrop" onClick={() => setDrawerOpen(false)}>
           <div className="mobile-drawer-sheet" onClick={(e) => e.stopPropagation()} role="dialog" aria-label="Menu lainnya">
             <div className="mobile-drawer-handle" />
@@ -233,6 +294,15 @@ export default function MobileLayout({
                 </button>
               )}
             </div>
+            {isClientMobile && (
+              <div className="mobile-drawer-connection">
+                <span className="material-symbols-outlined" aria-hidden="true">dns</span>
+                <div>
+                  <strong>{connection.storeName || "Server MikroKas"}</strong>
+                  <span>{connection.endpoint || connectionLabel}</span>
+                </div>
+              </div>
+            )}
             <div className="mobile-drawer-grid">
               {allowedDrawerRoutes.map((route) => (
                 <button

@@ -831,7 +831,12 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
   return (
     <div className="mobile-pairing-page">
       <header className="pairing-header">
-        <h1 id="mobile-pairing-heading">Hubungkan Server</h1>
+        <div className="pairing-header__title">
+          <span className="pairing-header__badge material-symbols-outlined" aria-hidden="true">
+            hub
+          </span>
+          <h1 id="mobile-pairing-heading">Hubungkan ke Server Kasir</h1>
+        </div>
         <button
           type="button"
           className="pairing-help-btn"
@@ -841,6 +846,10 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
           <span className="material-symbols-outlined" aria-hidden="true">help_outline</span>
         </button>
       </header>
+
+      <p className="pairing-subtitle">
+        Pindai QR dari PC Server atau masukkan alamat server secara manual.
+      </p>
 
       <div className="pairing-segmented" role="tablist" aria-label="Metode pairing">
         <button
@@ -853,7 +862,8 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
           onClick={() => setActiveTab("qr")}
           onKeyDown={handleTabKeyDown}
         >
-          Pindai QR
+          <span className="material-symbols-outlined" aria-hidden="true">qr_code_scanner</span>
+          <span>Scan QR</span>
         </button>
         <button
           type="button"
@@ -865,55 +875,86 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
           onClick={() => setActiveTab("manual")}
           onKeyDown={handleTabKeyDown}
         >
-          Manual / URL
+          <span className="material-symbols-outlined" aria-hidden="true">dns</span>
+          <span>Manual / URL</span>
         </button>
       </div>
 
       <div className="pairing-body">
         {verifying && (
-          <div className="pairing-status-banner" role="status" aria-live="polite">
-            <strong>Menghubungkan</strong>
-            <p>{elapsedSeconds} detik — tunggu respons Server Kasir.</p>
+          <section className="pairing-status-banner" role="status" aria-live="polite">
+            <div className="pairing-card__row">
+              <span className="pairing-card__icon pairing-card__icon--primary" aria-hidden="true">
+                <span className="material-symbols-outlined pairing-spin">progress_activity</span>
+              </span>
+              <div className="pairing-card__text">
+                <strong>Menyiapkan koneksi...</strong>
+                <p>{elapsedSeconds} detik — tunggu respons Server Kasir.</p>
+              </div>
+            </div>
             <button type="button" className="btn-secondary" onClick={handleCancel}>Batal</button>
-          </div>
+          </section>
         )}
 
         {setupError && (
-          <div className="pairing-error-banner" role="alert">
-            <strong>Penyiapan Gagal</strong>
-            <p>{setupError}</p>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={retryCompleteSetup}
-              disabled={verifying}
-            >
-              Coba Lagi
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => setStepsSheet({ title: "Penyiapan Aplikasi", steps: [setupError] })}
-            >
-              Lihat Langkah
-            </button>
-          </div>
+          <section className="pairing-error-banner" role="alert">
+            <div className="pairing-card__row">
+              <span className="pairing-card__icon pairing-card__icon--error" aria-hidden="true">
+                <span className="material-symbols-outlined">error</span>
+              </span>
+              <div className="pairing-card__text">
+                <strong>Penyiapan Gagal</strong>
+                <p>{setupError}</p>
+              </div>
+            </div>
+            <div className="pairing-card__actions">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={retryCompleteSetup}
+                disabled={verifying}
+              >
+                Coba Lagi
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setStepsSheet({ title: "Penyiapan Aplikasi", steps: [setupError] })}
+              >
+                Lihat Langkah
+              </button>
+            </div>
+          </section>
         )}
 
         {formattedError && (
-          <div className="pairing-error-banner" role="alert">
-            <strong>{formattedError.title}</strong>
-            <p>{formattedError.summary}</p>
+          <section className="pairing-error-banner" role="alert">
+            <div className="pairing-card__row">
+              <span className="pairing-card__icon pairing-card__icon--error" aria-hidden="true">
+                <span className="material-symbols-outlined">error</span>
+              </span>
+              <div className="pairing-card__text">
+                <strong>{formattedError.title}</strong>
+                <p>{formattedError.summary}</p>
+              </div>
+            </div>
             <button type="button" className="btn-secondary" onClick={openDiagnosisSteps}>
               Lihat Langkah
             </button>
-          </div>
+          </section>
         )}
 
         {activeProbeError && (
-          <div className="pairing-error-banner" role="alert">
-            <strong>{activeProbeError.title}</strong>
-            <p>{activeProbeError.summary}</p>
+          <section className="pairing-error-banner" role="alert">
+            <div className="pairing-card__row">
+              <span className="pairing-card__icon pairing-card__icon--error" aria-hidden="true">
+                <span className="material-symbols-outlined">error</span>
+              </span>
+              <div className="pairing-card__text">
+                <strong>{activeProbeError.title}</strong>
+                <p>{activeProbeError.summary}</p>
+              </div>
+            </div>
             <button
               type="button"
               className="btn-secondary"
@@ -928,7 +969,7 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
             >
               Lihat Langkah
             </button>
-          </div>
+          </section>
         )}
 
         {cooldownSeconds > 0 && (
@@ -938,15 +979,25 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
         )}
 
         {activeTab === "qr" ? (
-          <div id="pairing-panel-qr" role="tabpanel" aria-labelledby="pairing-tab-qr" className="pairing-qr-pane">
-            <QrPairingScanner
-              key={scannerKey}
-              onDetected={handleDetected}
-              disabled={verifying || Boolean(setupError)}
-              externalStatus={scannerStatus}
-              onScanAgain={handleScanAgain}
-            />
-            <p className="pairing-hint">{hintText}</p>
+          <section
+            id="pairing-panel-qr"
+            role="tabpanel"
+            aria-labelledby="pairing-tab-qr"
+            className="pairing-qr-pane pairing-card"
+          >
+            <div className="pairing-viewfinder-card">
+              <QrPairingScanner
+                key={scannerKey}
+                onDetected={handleDetected}
+                disabled={verifying || Boolean(setupError)}
+                externalStatus={scannerStatus}
+                onScanAgain={handleScanAgain}
+              />
+            </div>
+            <div className="pairing-hint-row">
+              <span className="material-symbols-outlined" aria-hidden="true">center_focus_strong</span>
+              <p className="pairing-hint">{hintText}</p>
+            </div>
             <input
               ref={fileInputRef}
               type="file"
@@ -955,72 +1006,99 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
               hidden
               onChange={handleQrImageSelected}
             />
-          </div>
+          </section>
         ) : (
           <form
             id="pairing-panel-manual"
             role="tabpanel"
             aria-labelledby="pairing-tab-manual"
-            className="pairing-manual-pane"
+            className="pairing-manual-pane pairing-card"
             onSubmit={(event) => {
               event.preventDefault();
               handleManualConnect();
             }}
           >
+            <div className="pairing-card__head">
+              <h2>Konfigurasi Manual / URL</h2>
+              <span className="pairing-tag">LAN / Tunnel</span>
+            </div>
+
             <div className="pairing-field-row pairing-field-row--address">
               <div>
                 <label className="input-label" htmlFor="pairing-server-ip">
-                  Alamat Server (IP atau URL http/https)
+                  Alamat Server (IP atau URL)
                 </label>
-                <input
-                  id="pairing-server-ip"
-                  className="input-field"
-                  type="text"
-                  inputMode="url"
-                  autoComplete="off"
-                  value={serverIp}
-                  onChange={(event) => {
-                    setServerIp(event.target.value);
-                    clearAllStatus();
-                  }}
-                  placeholder="IP atau URL (http/https), mis. 192.168.1.10 atau https://toko.trycloudflare.com"
-                />
+                <div className="pairing-input-wrap">
+                  <span className="material-symbols-outlined" aria-hidden="true">language</span>
+                  <input
+                    id="pairing-server-ip"
+                    className="input-field pairing-input--icon"
+                    type="text"
+                    inputMode="url"
+                    autoComplete="off"
+                    value={serverIp}
+                    onChange={(event) => {
+                      setServerIp(event.target.value);
+                      clearAllStatus();
+                    }}
+                    placeholder="192.168.1.10 atau https://toko.trycloudflare.com"
+                  />
+                </div>
               </div>
               {!isFullUrl && (
                 <div>
-                  <label className="input-label" htmlFor="pairing-server-port">Port</label>
-                  <input
-                    id="pairing-server-port"
-                    className="input-field"
-                    type="text"
-                    inputMode="numeric"
-                    autoComplete="off"
-                    value={serverPort}
-                    onChange={(event) => {
-                      setServerPort(event.target.value);
-                      clearAllStatus();
-                    }}
-                    placeholder="8080"
-                  />
+                  <label className="input-label" htmlFor="pairing-server-port">
+                    Port <span className="pairing-optional">(opsional untuk URL)</span>
+                  </label>
+                  <div className="pairing-input-wrap">
+                    <span className="material-symbols-outlined" aria-hidden="true">
+                      settings_ethernet
+                    </span>
+                    <input
+                      id="pairing-server-port"
+                      className="input-field pairing-input--icon"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      value={serverPort}
+                      onChange={(event) => {
+                        setServerPort(event.target.value);
+                        clearAllStatus();
+                      }}
+                      placeholder="8080"
+                    />
+                  </div>
                 </div>
               )}
             </div>
 
             <div>
               <label className="input-label" htmlFor="pairing-token">Token Pairing</label>
-              <input
-                id="pairing-token"
-                className="input-field"
-                type="password"
-                autoComplete="off"
-                value={pairingToken}
-                onChange={(event) => setPairingToken(event.target.value)}
-                placeholder="Token dari layar PC"
-              />
+              <div className="pairing-input-wrap">
+                <span className="material-symbols-outlined" aria-hidden="true">key</span>
+                <input
+                  id="pairing-token"
+                  className="input-field pairing-input--icon"
+                  type="password"
+                  autoComplete="off"
+                  value={pairingToken}
+                  onChange={(event) => setPairingToken(event.target.value)}
+                  placeholder="MK-4829-POS"
+                />
+              </div>
+            </div>
+
+            <div className="pairing-info-note">
+              <span className="material-symbols-outlined" aria-hidden="true">info</span>
+              <p>
+                URL Cloudflare Tunnel (https://...) didukung untuk akses jarak jauh tanpa
+                konfigurasi router.
+              </p>
             </div>
 
             {activeHealth && (
-              <p className="pairing-banner-note" role="status">
+              <p className="pairing-banner-note pairing-banner-note--ok" role="status">
+                <span className="material-symbols-outlined" aria-hidden="true">check_circle</span>
                 Server ditemukan: {activeHealth.store_name || "Server MikroKas"}.
               </p>
             )}
@@ -1038,9 +1116,11 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
               onClick={() => fileInputRef.current?.click()}
               disabled={verifying}
             >
+              <span className="material-symbols-outlined" aria-hidden="true">image</span>
               Pilih Gambar QR
             </button>
             <button type="button" className="btn-primary" onClick={handleRepeatScan} disabled={verifying}>
+              <span className="material-symbols-outlined" aria-hidden="true">refresh</span>
               Ulangi
             </button>
           </>
@@ -1052,6 +1132,7 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
               onClick={handleTestConnection}
               disabled={activeTesting || verifying || !serverIp.trim()}
             >
+              <span className="material-symbols-outlined" aria-hidden="true">network_check</span>
               {activeTesting ? "Menguji…" : "Tes Koneksi"}
             </button>
             <button
@@ -1060,6 +1141,7 @@ export default function MobilePairing({ runtimeConfig, onPaired }) {
               onClick={handleManualConnect}
               disabled={manualDisabled}
             >
+              <span className="material-symbols-outlined" aria-hidden="true">link</span>
               Sambungkan
             </button>
           </>

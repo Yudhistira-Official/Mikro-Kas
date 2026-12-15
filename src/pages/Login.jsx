@@ -378,36 +378,68 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
   return (
     <main className="login-page">
       <div className="login-shell">
-        <div className="login-card">
-          <div className="login-brand">
+        <header className="login-brand">
+          <div className="login-brand__row">
             {logoSrc ? (
               <img src={logoSrc} alt={storeName || "Logo perusahaan"} className="login-logo" />
             ) : (
               <div className="login-logo login-logo--empty" aria-hidden="true">
-                <span className="material-symbols-outlined">store</span>
+                <span className="material-symbols-outlined">storefront</span>
               </div>
             )}
-            {storeName ? (
-              <h1 className="login-store-name">{storeName}</h1>
-            ) : (
-              <h1 className="login-store-name login-store-name--app">MikroKas</h1>
-            )}
-            <p className="login-subtitle">
-              {isLanMode
-                ? runtimeConfig?.mode === "client_mobile"
-                  ? "Login Admin (Mobile LAN)"
-                  : "Login Kasir (Client PC LAN)"
-                : "Login"}
-            </p>
-            {isLanMode && (
-              <div className="login-mobile-connection login-mobile-only">
-                <span className={`lan-badge ${isHttpsEndpoint ? "lan-badge--success" : "lan-badge--info"}`}>
-                  {connectionLabel}
-                </span>
-                <span>{connectionHost}</span>
-              </div>
-            )}
+            <div className="login-brand__titles">
+              <span className="login-brand__app">MikroKas</span>
+              {storeName ? (
+                <h1 className="login-store-name">{storeName}</h1>
+              ) : (
+                <h1 className="login-store-name login-store-name--app">MikroKas</h1>
+              )}
+            </div>
           </div>
+          <p className="login-subtitle">
+            {isLanMode
+              ? runtimeConfig?.mode === "client_mobile"
+                ? "Login Admin (Mobile LAN)"
+                : "Login Kasir (Client PC LAN)"
+              : "Login"}
+          </p>
+          {/* Banner status koneksi — gaya Stitch: titik status + pill LAN/HTTPS. */}
+          <div className="login-conn-banner" role="status" aria-live="polite">
+            <div className="login-conn-banner__main">
+              <span
+                className={`login-conn-dot${isClientPc && clientHealth === "unreachable" ? " login-conn-dot--error" : ""}`}
+                aria-hidden="true"
+              />
+              <div className="login-conn-banner__text">
+                <span className="login-conn-banner__title">
+                  {isClientPc && clientBanner
+                    ? clientBanner.title
+                    : isLanMode
+                      ? "Terhubung ke Server"
+                      : "Aplikasi siap digunakan"}
+                </span>
+                <span className="login-conn-banner__detail">
+                  {isClientPc
+                    ? clientBanner?.detail || `${runtimeConfig?.server_ip || ""}:${clientPort}`
+                    : isLanMode
+                      ? connectionHost
+                      : "Mode lokal di perangkat ini"}
+                </span>
+              </div>
+            </div>
+            <span
+              className={`lan-badge login-conn-banner__pill ${
+                isLanMode && isHttpsEndpoint ? "lan-badge--success" : "lan-badge--info"
+              }`}
+            >
+              <span className="material-symbols-outlined" aria-hidden="true">
+                {isLanMode ? "lan" : "storefront"}
+              </span>
+              {isLanMode ? connectionLabel : "Lokal"}
+            </span>
+          </div>
+        </header>
+        <section className="login-card">
 
           {isClientPc && clientBanner && (
             <div
@@ -460,35 +492,51 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
             </div>
           )}
 
+          <div className="login-card__head">
+            <h2 className="login-card__title">Masuk</h2>
+            <p className="login-card__subtitle">
+              {runtimeConfig?.mode === "client_mobile"
+                ? "Masuk ke toko Anda"
+                : "Masuk ke toko Anda"}
+            </p>
+          </div>
           <form onSubmit={handleSubmit} className="login-form" noValidate>
             <div className="login-field">
               <label className="login-label" htmlFor="login-username">
-                Username
+                Nama Pengguna
               </label>
-              <input
-                id="login-username"
-                className="login-input"
-                autoComplete="username"
-                value={form.username}
-                onChange={(e) => setForm({ ...form, username: e.target.value })}
-                placeholder="ID Pengguna"
-                autoFocus
-              />
+              <div className="login-input-wrap login-input-wrap--icon">
+                <span className="material-symbols-outlined login-input-icon" aria-hidden="true">
+                  person
+                </span>
+                <input
+                  id="login-username"
+                  className="login-input login-input--icon"
+                  autoComplete="username"
+                  value={form.username}
+                  onChange={(e) => setForm({ ...form, username: e.target.value })}
+                  placeholder="Masukkan username kasir"
+                  autoFocus
+                />
+              </div>
             </div>
 
             <div className="login-field">
               <label className="login-label" htmlFor="login-password">
-                Password
+                Kata Sandi
               </label>
-              <div className="login-input-wrap">
+              <div className="login-input-wrap login-input-wrap--icon">
+                <span className="material-symbols-outlined login-input-icon" aria-hidden="true">
+                  lock
+                </span>
                 <input
                   id="login-password"
-                  className="login-input login-input--password"
+                  className="login-input login-input--password login-input--icon"
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
                   value={form.password}
                   onChange={(e) => setForm({ ...form, password: e.target.value })}
-                  placeholder="••••••••"
+                  placeholder="Masukkan kata sandi"
                 />
                 <button
                   type="button"
@@ -509,6 +557,12 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
               </p>
             ) : null}
 
+            <div className="login-forgot-row">
+              <button type="button" className="login-forgot" onClick={() => setShowForgot(true)}>
+                Lupa Password?
+              </button>
+            </div>
+
             <button className="login-submit" type="submit" disabled={busy}>
               {busy ? (
                 <>
@@ -524,9 +578,6 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
             </button>
 
             <div className="login-links">
-              <button type="button" className="login-forgot" onClick={() => setShowForgot(true)}>
-                Lupa Password?
-              </button>
               {isLanMode && (
                 <button type="button" className="login-mobile-switch login-mobile-only" onClick={handleSwitchServer}>
                   Ganti Server
@@ -542,7 +593,7 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
           <footer className="login-footer">
             <p className="login-copyright">© {new Date().getFullYear()} MikroKas</p>
           </footer>
-        </div>
+        </section>
 
         <div className="login-help-chip">
           <span className="material-symbols-outlined">info</span>
@@ -658,12 +709,29 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
             aria-modal="true"
             aria-labelledby="mode-picker-title"
           >
-            <h2 className="mode-picker__title" id="mode-picker-title">
-              Ganti Mode Perangkat
-            </h2>
-            <p className="mode-picker__desc">
-              Pilih peran perangkat ini. Mode Host hanya dapat diaktifkan oleh admin.
-            </p>
+            <div className="mode-picker__handle" aria-hidden="true" />
+            <div className="mode-picker__head">
+              <div>
+                <h2 className="mode-picker__title" id="mode-picker-title">
+                  Pilih Mode Kasir
+                </h2>
+                <p className="mode-picker__desc">
+                  Tentukan peran perangkat ini di jaringan. Mode Host hanya dapat diaktifkan oleh admin.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="mode-picker__close"
+                aria-label="Tutup pemilih mode"
+                onClick={() => {
+                  setShowModePicker(false);
+                  setModeError("");
+                }}
+                disabled={modeBusy}
+              >
+                <span className="material-symbols-outlined" aria-hidden="true">close</span>
+              </button>
+            </div>
 
             {modeError ? (
               <p role="alert" className="mode-picker__error">
@@ -801,37 +869,12 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
       {/* ── FAB tombol cek harga — pojok kanan bawah ── */}
       <button
         type="button"
+        className="login-price-fab"
         aria-label="Cek Harga Produk"
         onClick={() => setShowCekHarga(true)}
         title="Cek Harga"
-        style={{
-          position: "fixed",
-          bottom: "24px",
-          right: "24px",
-          width: "56px",
-          height: "56px",
-          borderRadius: "50%",
-          background: "var(--color-primary)",
-          color: "#ffffff",
-          border: "none",
-          cursor: "pointer",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          boxShadow: "0 4px 16px rgba(59,130,246,0.45), 0 2px 6px rgba(0,0,0,0.15)",
-          zIndex: 9990,
-          transition: "transform 0.15s, box-shadow 0.15s",
-        }}
-        onMouseEnter={(e) => {
-          e.currentTarget.style.transform = "scale(1.1)";
-          e.currentTarget.style.boxShadow = "0 6px 22px rgba(59,130,246,0.55), 0 3px 8px rgba(0,0,0,0.18)";
-        }}
-        onMouseLeave={(e) => {
-          e.currentTarget.style.transform = "scale(1)";
-          e.currentTarget.style.boxShadow = "0 4px 16px rgba(59,130,246,0.45), 0 2px 6px rgba(0,0,0,0.15)";
-        }}
       >
-        <span className="material-symbols-outlined" style={{ fontSize: "26px" }}>point_of_sale</span>
+        <span className="material-symbols-outlined" aria-hidden="true">point_of_sale</span>
       </button>
     </main>
   );
