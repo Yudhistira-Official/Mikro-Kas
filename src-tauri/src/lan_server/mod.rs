@@ -666,8 +666,22 @@ pub fn start_lan_server(app: &AppHandle, port: u16) -> Result<u16, String> {
     Ok(actual_port)
 }
 
+/// Bersihkan pesan kegagalan start terakhir (dipakai saat stop / pindah mode).
+///
+/// Parameters:
+/// - `app`: handle aplikasi; bila state LAN belum terpasang, no-op.
+///
+/// Side effects: mengosongkan `LanServerState.last_lan_error` bila state ada.
+pub fn clear_last_lan_error(app: &AppHandle) {
+    if let Some(state) = app.try_state::<LanServerState>() {
+        state.set_last_error(None);
+    }
+}
+
 /// Hentikan server (graceful shutdown). Mengembalikan true bila server memang berjalan.
 pub fn stop_lan_server(app: &AppHandle) -> bool {
+    // Server dihentikan: error start lama tidak relevan lagi.
+    clear_last_lan_error(app);
     let handle = match app.try_state::<LanServerHandle>() {
         Some(handle) => handle,
         None => return false,

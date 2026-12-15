@@ -13,6 +13,20 @@ use serde_json::json;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
 
+/// True bila role sesi boleh menerima event realtime lewat `/ws/events`.
+///
+/// Parameters:
+/// - `role`: role user dari sesi LAN (`admin`/`supervisor`/`kasir`).
+///
+/// Returns:
+/// - `true` untuk admin, supervisor, dan kasir (Client PC kasir ikut realtime).
+/// - `false` untuk role lain.
+///
+/// Side effects: tidak ada (murni).
+pub fn role_can_subscribe_events(role: &str) -> bool {
+    matches!(role, "admin" | "supervisor" | "kasir")
+}
+
 pub async fn ws_handler(
     State(state): State<LanServerState>,
     headers: HeaderMap,
@@ -23,9 +37,11 @@ pub async fn ws_handler(
         super::auth::authenticate(conn, &token)
     })
     .await?;
-    if !matches!(session.role.as_str(), "admin" | "supervisor") {
+    // Semua sesi perangkat LAN yang sah (admin/supervisor/kasir) boleh menerima
+    // event realtime agar Client PC (kasir) dan HP Admin sama-sama ter-update.
+    if !role_can_subscribe_events(&session.role) {
         return Err(ApiError::forbidden(
-            "WebSocket hanya untuk role admin/supervisor",
+            "Role tidak diizinkan untuk WebSocket realtime",
         ));
     }
     Ok(ws.on_upgrade(move |socket| handle_socket(state, socket, session)))
@@ -87,4 +103,19 @@ async fn handle_socket(state: LanServerState, socket: WebSocket, session: Sessio
     }
 
     state.registry.unregister(&session.device_id, &kill_tx);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::role_can_subscribe_events;
+
+    #[test]
+    fn ws_events_allows_admin_supervisor_kasir_only() {
+        assert!(role_can_subscribe_events("admin"));
+        assert!(role_can_subscribe_events("supervisor"));
+        assert!(role_can_subscribe_events("kasir"));
+        assert!(!role_can_subscribe_events("inventori"));
+        assert!(!role_can_subscribe_events(""));
+    }
 }

@@ -89,6 +89,10 @@ pub fn build_router(state: LanServerState) -> Router {
             get(monitoring_transaction_detail),
         )
         .route("/api/monitoring/low-stock", get(monitoring_low_stock))
+        .route("/api/sales/transactions", get(sales_transactions))
+        .route("/api/sales/transactions/:id", get(sales_transaction_detail))
+        .route("/api/sales/riwayat", get(sales_riwayat))
+        .route("/api/sales/dashboard", get(sales_dashboard))
         .route("/ws/events", get(super::ws::ws_handler))
         .layer(cors)
         .with_state(state)
@@ -1261,6 +1265,98 @@ async fn monitoring_transactions(
     Ok(Json(payload))
 }
 
+/// Bangun detail transaksi (header + item) dari koneksi SQLite.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite Host.
+/// - `transaksi_id`: id transaksi.
+///
+/// Returns:
+/// - `Ok(Value)` `{header, items}`; `Err(404)` bila transaksi tidak ada.
+///
+/// Side effects: hanya SELECT terparameterisasi.
+fn transaction_detail_payload(conn: &Connection, transaksi_id: i64) -> Result<Value, ApiError> {
+    let header = conn
+        .query_row(
+            "WITH Ranked AS (
+                 SELECT id, ROW_NUMBER() OVER (
+                     PARTITION BY strftime('%Y-%m', tanggal) ORDER BY id ASC
+                 ) AS no_nota
+                 FROM transaksi
+             )
+             SELECT t.id, r.no_nota, t.tipe, t.total, t.metode_bayar, t.catatan,
+                    t.tanggal, t.created_at, COALESCE(t.pajak_nominal,0),
+                    COALESCE(t.biaya_layanan,0), COALESCE(t.ongkir,0),
+                    COALESCE(t.dibayar,0), t.user_id,
+                    COALESCE(NULLIF(u.nama_lengkap,''), u.username),
+                    t.source_device_id, COALESCE(t.stock_warning,0), t.client_tx_uuid,
+                    t.supplier_id, s.nama, t.sales_id, sl.nama
+             FROM transaksi t
+             JOIN Ranked r ON r.id = t.id
+             LEFT JOIN users u ON u.id = t.user_id
+             LEFT JOIN supplier s ON s.id = t.supplier_id
+             LEFT JOIN sales sl ON sl.id = t.sales_id
+             WHERE t.id = ?1",
+            params![transaksi_id],
+            |row| {
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "no_nota": row.get::<_, i64>(1)?,
+                    "tipe": row.get::<_, String>(2)?,
+                    "total": row.get::<_, i64>(3)?,
+                    "metode_bayar": row.get::<_, String>(4)?,
+                    "catatan": row.get::<_, Option<String>>(5)?,
+                    "tanggal": row.get::<_, String>(6)?,
+                    "created_at": row.get::<_, String>(7)?,
+                    "pajak_nominal": row.get::<_, i64>(8)?,
+                    "biaya_layanan": row.get::<_, i64>(9)?,
+                    "ongkir": row.get::<_, i64>(10)?,
+                    "dibayar": row.get::<_, i64>(11)?,
+                    "user_id": row.get::<_, Option<i64>>(12)?,
+                    "kasir_nama": row.get::<_, Option<String>>(13)?,
+                    "source_device_id": row.get::<_, Option<String>>(14)?,
+                    "stock_warning": row.get::<_, i64>(15)? != 0,
+                    "client_tx_uuid": row.get::<_, Option<String>>(16)?,
+                    "supplier_id": row.get::<_, Option<i64>>(17)?,
+                    "supplier_nama": row.get::<_, Option<String>>(18)?,
+                    "sales_id": row.get::<_, Option<i64>>(19)?,
+                    "sales_nama": row.get::<_, Option<String>>(20)?,
+                    "status": Value::Null,
+                    "sisa": Value::Null,
+                }))
+            },
+        )
+        .optional()
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .ok_or_else(|| ApiError::not_found(format!("Transaksi #{transaksi_id} tidak ditemukan")))?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT ti.id, ti.produk_id, COALESCE(p.nama,''), ti.qty, ti.harga_satuan, ti.subtotal
+             FROM transaksi_item ti
+             LEFT JOIN produk p ON p.id = ti.produk_id
+             WHERE ti.transaksi_id = ?1 ORDER BY ti.id",
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let rows = stmt
+        .query_map(params![transaksi_id], |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "produk_id": row.get::<_, i64>(1)?,
+                "produk_nama": row.get::<_, String>(2)?,
+                "qty": row.get::<_, i64>(3)?,
+                "harga_satuan": row.get::<_, i64>(4)?,
+                "subtotal": row.get::<_, i64>(5)?,
+            }))
+        })
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
+    }
+    Ok(json!({ "header": header, "items": items }))
+}
+
 async fn monitoring_transaction_detail(
     State(state): State<LanServerState>,
     headers: HeaderMap,
@@ -1268,89 +1364,24 @@ async fn monitoring_transaction_detail(
 ) -> Result<Json<Value>, ApiError> {
     let session = authenticate_headers(&state, &headers).await?;
     require_role(&session, &["admin", "supervisor"])?;
-
     let payload = with_db(&state.app, move |conn| {
-        let header = conn
-            .query_row(
-                "WITH Ranked AS (
-                     SELECT id, ROW_NUMBER() OVER (
-                         PARTITION BY strftime('%Y-%m', tanggal) ORDER BY id ASC
-                     ) AS no_nota
-                     FROM transaksi
-                 )
-                 SELECT t.id, r.no_nota, t.tipe, t.total, t.metode_bayar, t.catatan,
-                        t.tanggal, t.created_at, COALESCE(t.pajak_nominal,0),
-                        COALESCE(t.biaya_layanan,0), COALESCE(t.ongkir,0),
-                        COALESCE(t.dibayar,0), t.user_id,
-                        COALESCE(NULLIF(u.nama_lengkap,''), u.username),
-                        t.source_device_id, COALESCE(t.stock_warning,0), t.client_tx_uuid,
-                        t.supplier_id, s.nama, t.sales_id, sl.nama
-                 FROM transaksi t
-                 JOIN Ranked r ON r.id = t.id
-                 LEFT JOIN users u ON u.id = t.user_id
-                 LEFT JOIN supplier s ON s.id = t.supplier_id
-                 LEFT JOIN sales sl ON sl.id = t.sales_id
-                 WHERE t.id = ?1",
-                params![transaksi_id],
-                |row| {
-                    // Bentuk header selaras dengan models::transaksi::Transaksi + field LAN.
-                    Ok(json!({
-                        "id": row.get::<_, i64>(0)?,
-                        "no_nota": row.get::<_, i64>(1)?,
-                        "tipe": row.get::<_, String>(2)?,
-                        "total": row.get::<_, i64>(3)?,
-                        "metode_bayar": row.get::<_, String>(4)?,
-                        "catatan": row.get::<_, Option<String>>(5)?,
-                        "tanggal": row.get::<_, String>(6)?,
-                        "created_at": row.get::<_, String>(7)?,
-                        "pajak_nominal": row.get::<_, i64>(8)?,
-                        "biaya_layanan": row.get::<_, i64>(9)?,
-                        "ongkir": row.get::<_, i64>(10)?,
-                        "dibayar": row.get::<_, i64>(11)?,
-                        "user_id": row.get::<_, Option<i64>>(12)?,
-                        "kasir_nama": row.get::<_, Option<String>>(13)?,
-                        "source_device_id": row.get::<_, Option<String>>(14)?,
-                        "stock_warning": row.get::<_, i64>(15)? != 0,
-                        "client_tx_uuid": row.get::<_, Option<String>>(16)?,
-                        "supplier_id": row.get::<_, Option<i64>>(17)?,
-                        "supplier_nama": row.get::<_, Option<String>>(18)?,
-                        "sales_id": row.get::<_, Option<i64>>(19)?,
-                        "sales_nama": row.get::<_, Option<String>>(20)?,
-                        "status": Value::Null,
-                        "sisa": Value::Null,
-                    }))
-                },
-            )
-            .optional()
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .ok_or_else(|| ApiError::not_found(format!("Transaksi #{transaksi_id} tidak ditemukan")))?;
+        transaction_detail_payload(conn, transaksi_id)
+    })
+    .await?;
+    Ok(Json(payload))
+}
 
-        let mut stmt = conn
-            .prepare(
-                "SELECT ti.id, ti.produk_id, COALESCE(p.nama,''), ti.qty, ti.harga_satuan, ti.subtotal
-                 FROM transaksi_item ti
-                 LEFT JOIN produk p ON p.id = ti.produk_id
-                 WHERE ti.transaksi_id = ?1 ORDER BY ti.id",
-            )
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![transaksi_id], |row| {
-                Ok(json!({
-                    "id": row.get::<_, i64>(0)?,
-                    "produk_id": row.get::<_, i64>(1)?,
-                    "produk_nama": row.get::<_, String>(2)?,
-                    "qty": row.get::<_, i64>(3)?,
-                    "harga_satuan": row.get::<_, i64>(4)?,
-                    "subtotal": row.get::<_, i64>(5)?,
-                }))
-            })
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        let mut items = Vec::new();
-        for row in rows {
-            items.push(row.map_err(|e| ApiError::internal(e.to_string()))?);
-        }
-
-        Ok(json!({ "header": header, "items": items }))
+/// `GET /api/sales/transactions/:id` — detail transaksi Host untuk Client PC.
+///
+/// Side effects: autentikasi sesi + SELECT.
+async fn sales_transaction_detail(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Path(transaksi_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    authenticate_headers(&state, &headers).await?;
+    let payload = with_db(&state.app, move |conn| {
+        transaction_detail_payload(conn, transaksi_id)
     })
     .await?;
     Ok(Json(payload))
@@ -1400,4 +1431,337 @@ async fn monitoring_low_stock(
     })
     .await?;
     Ok(Json(payload))
+}
+
+// ---------------------------------------------------------------------------
+// Sinkronisasi penjualan/dashboard untuk Client PC (Host = sumber kebenaran)
+// ---------------------------------------------------------------------------
+
+/// Query endpoint penjualan Client PC (semua field opsional).
+#[derive(Debug, Deserialize)]
+struct SalesQuery {
+    #[serde(default)]
+    tipe: Option<String>,
+    #[serde(default)]
+    dari: Option<String>,
+    #[serde(default)]
+    sampai: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
+/// Normalisasi rentang tanggal query; default hari ini (waktu lokal Host).
+fn sales_range(dari: Option<String>, sampai: Option<String>) -> (String, String) {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let normalize = |value: Option<String>, fallback: &str| {
+        value
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    (normalize(dari, &today), normalize(sampai, &today))
+}
+
+/// `GET /api/sales/transactions` — daftar transaksi Host untuk Client PC.
+///
+/// Returns: array JSON dengan bentuk sama seperti `list_transaksi` lokal.
+/// Side effects: autentikasi sesi + SELECT.
+async fn sales_transactions(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<SalesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authenticate_headers(&state, &headers).await?;
+    let SalesQuery { tipe, dari, sampai, limit, offset } = query;
+    let rows = with_db(&state.app, move |conn| {
+        crate::commands::transaksi_cmd::list_transaksi_with_conn(
+            conn,
+            tipe.as_deref(),
+            dari.as_deref(),
+            sampai.as_deref(),
+            limit,
+            offset,
+        )
+        .map_err(ApiError::internal)
+    })
+    .await?;
+    Ok(Json(json!(rows)))
+}
+
+/// `GET /api/sales/riwayat` — daftar penjualan + statistik ringkas periode.
+///
+/// Returns: `{ items: [...], stats: { jumlah, total_omzet } }`.
+/// Side effects: autentikasi sesi + SELECT.
+async fn sales_riwayat(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<SalesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authenticate_headers(&state, &headers).await?;
+    let (dari, sampai) = sales_range(query.dari, query.sampai);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let payload = with_db(&state.app, move |conn| {
+        let items = crate::commands::transaksi_cmd::list_transaksi_with_conn(
+            conn,
+            Some("penjualan"),
+            Some(&dari),
+            Some(&sampai),
+            Some(limit),
+            None,
+        )
+        .map_err(ApiError::internal)?;
+        let sampai_time = format!("{} 23:59:59", sampai);
+        let (jumlah, total_omzet): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(total),0) FROM transaksi
+                 WHERE tipe='penjualan' AND tanggal BETWEEN ?1 AND ?2",
+                params![&dari, &sampai_time],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        Ok(json!({
+            "items": items,
+            "stats": { "jumlah": jumlah, "total_omzet": total_omzet },
+        }))
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+/// Bangun payload dashboard penjualan untuk rentang tanggal (murni dari conn).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite Host.
+/// - `dari`/`sampai`: rentang tanggal `YYYY-MM-DD` inklusif.
+/// - `limit`: batas produk terlaris.
+///
+/// Returns:
+/// - `Ok(Value)` dengan field `ringkasan`, `harian`, `terlaris`,
+///   `transaksi_count`, `keuntungan`, `retur`, `recent`.
+///
+/// Side effects: hanya SELECT terparameterisasi.
+fn dashboard_sales_payload(
+    conn: &Connection,
+    dari: &str,
+    sampai: &str,
+    limit: i64,
+) -> Result<Value, String> {
+    let sampai_time = format!("{} 23:59:59", sampai);
+    let sum = |sql: &str| -> Result<i64, String> {
+        conn.query_row(sql, params![dari, &sampai_time], |row| row.get(0))
+            .map_err(|e| e.to_string())
+    };
+    let total_penjualan = sum(
+        "SELECT COALESCE(SUM(total),0) FROM transaksi
+         WHERE tipe='penjualan' AND tanggal BETWEEN ?1 AND ?2",
+    )?;
+    let total_pembelian = sum(
+        "SELECT COALESCE(SUM(total),0) FROM transaksi
+         WHERE tipe='pembelian' AND tanggal BETWEEN ?1 AND ?2",
+    )?;
+    let total_pengeluaran_manual = sum(
+        "SELECT COALESCE(SUM(jumlah),0) FROM kas
+         WHERE tipe='pengeluaran' AND tanggal BETWEEN ?1 AND ?2",
+    )?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT date(tanggal) AS hari, SUM(total) AS total
+             FROM transaksi
+             WHERE tipe='penjualan' AND tanggal BETWEEN ?1 AND ?2
+             GROUP BY date(tanggal)
+             ORDER BY hari ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let harian: Vec<Value> = stmt
+        .query_map(params![dari, &sampai_time], |row| {
+            Ok(json!({
+                "hari": row.get::<_, String>(0)?,
+                "total": row.get::<_, i64>(1)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+
+    let terlaris_sql = format!(
+        "SELECT p.nama, SUM(ti.qty) AS total_qty, SUM(ti.subtotal) AS total_revenue
+         FROM transaksi_item ti
+         JOIN produk p ON p.id = ti.produk_id
+         JOIN transaksi t ON t.id = ti.transaksi_id
+         WHERE t.tipe = 'penjualan' AND t.tanggal BETWEEN ?1 AND ?2
+         GROUP BY p.id
+         ORDER BY total_qty DESC
+         LIMIT {}",
+        limit.max(1)
+    );
+    let mut stmt = conn.prepare(&terlaris_sql).map_err(|e| e.to_string())?;
+    let terlaris: Vec<Value> = stmt
+        .query_map(params![dari, &sampai_time], |row| {
+            Ok(json!({
+                "nama": row.get::<_, String>(0)?,
+                "total_qty": row.get::<_, i64>(1)?,
+                "total_revenue": row.get::<_, i64>(2)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+
+    let transaksi_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM transaksi
+             WHERE tipe='penjualan' AND tanggal BETWEEN ?1 AND ?2",
+            params![dari, &sampai_time],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let total_modal = sum(
+        "SELECT COALESCE(SUM(p.harga_beli * ti.qty), 0)
+         FROM transaksi_item ti
+         JOIN transaksi t ON t.id = ti.transaksi_id
+         JOIN produk p ON p.id = ti.produk_id
+         WHERE t.tipe = 'penjualan' AND t.tanggal BETWEEN ?1 AND ?2",
+    )?;
+    let (total_retur, jumlah_retur): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(total_refund),0), COUNT(*) FROM retur
+             WHERE created_at BETWEEN ?1 AND ?2",
+            params![dari, &sampai_time],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let recent_sql = "SELECT id, tipe, total, metode_bayar, tanggal FROM transaksi
+         UNION ALL
+         SELECT id, tipe, jumlah AS total, kategori AS metode_bayar, tanggal FROM kas WHERE tipe='pengeluaran'
+         ORDER BY tanggal DESC LIMIT 5";
+    let mut stmt = conn.prepare(recent_sql).map_err(|e| e.to_string())?;
+    let recent: Vec<Value> = stmt
+        .query_map([], |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "tipe": row.get::<_, String>(1)?,
+                "total": row.get::<_, i64>(2)?,
+                "metode_bayar": row.get::<_, String>(3)?,
+                "tanggal": row.get::<_, String>(4)?,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({
+        "ringkasan": {
+            "total_penjualan": total_penjualan,
+            "total_pembelian": total_pembelian,
+            "total_pemasukan_kas": total_penjualan,
+            "total_pengeluaran_kas": total_pembelian + total_pengeluaran_manual,
+        },
+        "harian": harian,
+        "terlaris": terlaris,
+        "transaksi_count": transaksi_count,
+        "keuntungan": {
+            "total_penjualan": total_penjualan,
+            "total_modal": total_modal,
+            "total_keuntungan": total_penjualan - total_modal,
+        },
+        "retur": { "total_retur": total_retur, "jumlah_retur": jumlah_retur },
+        "recent": recent,
+    }))
+}
+
+/// `GET /api/sales/dashboard` — agregat dashboard Host untuk Client PC.
+///
+/// Returns: `{ ringkasan, harian, terlaris, transaksi_count, keuntungan,
+/// retur, recent }` untuk rentang `dari`..`sampai`.
+/// Side effects: autentikasi sesi + SELECT.
+async fn sales_dashboard(
+    State(state): State<LanServerState>,
+    headers: HeaderMap,
+    Query(query): Query<SalesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    authenticate_headers(&state, &headers).await?;
+    let (dari, sampai) = sales_range(query.dari, query.sampai);
+    let limit = query.limit.unwrap_or(1000).clamp(1, 2000);
+    let payload = with_db(&state.app, move |conn| {
+        dashboard_sales_payload(conn, &dari, &sampai, limit).map_err(ApiError::internal)
+    })
+    .await?;
+    Ok(Json(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_db(label: &str) -> Connection {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mikrokas_routes_test_{label}_{}_{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let conn = crate::db::init_db(dir).expect("init_db test");
+        conn.execute(
+            "INSERT OR REPLACE INTO toko (id, nama_toko) VALUES (1, 'Toko Uji')",
+            [],
+        )
+        .expect("seed toko");
+        conn
+    }
+
+    /// Payload dashboard Host harus mencerminkan transaksi di DB Host.
+    #[test]
+    fn dashboard_payload_and_sales_query_use_host_db() {
+        let conn = test_db("sales_dashboard");
+        conn.execute(
+            "INSERT INTO produk (id, nama, satuan, harga_beli, harga_jual, stok, is_active)
+             VALUES (1, 'Kopi', 'pcs', 5000, 10000, 10, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transaksi (tipe, total, metode_bayar, tanggal)
+             VALUES ('penjualan', 20000, 'tunai', '2026-12-16 10:00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transaksi_item (transaksi_id, produk_id, qty, harga_satuan, subtotal)
+             VALUES (1, 1, 2, 10000, 20000)",
+            [],
+        )
+        .unwrap();
+
+        let payload = dashboard_sales_payload(&conn, "2026-12-16", "2026-12-16", 100).unwrap();
+        assert_eq!(payload["ringkasan"]["total_penjualan"], 20000);
+        assert_eq!(payload["transaksi_count"], 1);
+        assert_eq!(payload["keuntungan"]["total_modal"], 10000);
+        assert_eq!(payload["keuntungan"]["total_keuntungan"], 10000);
+        assert_eq!(payload["terlaris"][0]["nama"], "Kopi");
+        assert_eq!(payload["terlaris"][0]["total_qty"], 2);
+
+        let rows = crate::commands::transaksi_cmd::list_transaksi_with_conn(
+            &conn,
+            Some("penjualan"),
+            Some("2026-12-16"),
+            Some("2026-12-16"),
+            Some(10),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total, 20000);
+        assert_eq!(rows[0].metode_bayar, "tunai");
+    }
 }

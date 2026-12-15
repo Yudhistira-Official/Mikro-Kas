@@ -1859,7 +1859,7 @@ export default function LanNetwork() {
                 </button>
               </div>
               <div className="lan-card__body">
-                {status?.last_lan_error && (
+                {isServerMode && status?.last_lan_error && (
                   <div className="lan-alert lan-alert--error" role="alert">
                     <strong>Kegagalan server terakhir:</strong> {status.last_lan_error}
                   </div>

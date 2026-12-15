@@ -7,7 +7,39 @@ use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
 use chrono::{Duration, NaiveDateTime, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
+
+/// Terbitkan event perubahan produk ke LAN Server (no-op di Android/standalone).
+///
+/// Parameters:
+/// - `app`: AppHandle Tauri untuk mengakses `LanServerState`.
+/// - `event_type`: tipe event (`product.created`/`product.updated`/`product.deleted`).
+/// - `produk_id`: id produk yang berubah.
+/// - `nama`: nama produk (opsional).
+///
+/// Side effects: menerbitkan event ke bus WS Host bila LAN Server aktif.
+fn emit_product_event(app: &AppHandle, event_type: &str, produk_id: Option<i64>, nama: Option<&str>) {
+    #[cfg(not(target_os = "android"))]
+    crate::lan_server::events::try_emit_product_event(app, event_type, produk_id, nama);
+    #[cfg(target_os = "android")]
+    let _ = (app, event_type, produk_id, nama);
+}
+
+/// Terbitkan event `stock.updated` untuk produk yang stoknya berubah.
+fn emit_stock_updated(app: &AppHandle, produk_ids: &[i64]) {
+    #[cfg(not(target_os = "android"))]
+    crate::lan_server::events::try_emit_stock_updated(app, produk_ids);
+    #[cfg(target_os = "android")]
+    let _ = (app, produk_ids);
+}
+
+/// Terbitkan event `catalog.updated` setelah import/perubahan katalog massal.
+fn emit_catalog_updated(app: &AppHandle, reason: &str) {
+    #[cfg(not(target_os = "android"))]
+    crate::lan_server::events::try_emit_catalog_updated(app, reason);
+    #[cfg(target_os = "android")]
+    let _ = (app, reason);
+}
 
 const PRODUK_SELECT: &str =
     "SELECT p.id, p.kategori_id, k.nama, p.supplier_id, s.nama, p.nama, p.sku, p.kata_kunci, p.satuan,
@@ -475,7 +507,7 @@ pub fn get_produk(state: State<DbState>, id: i64) -> Result<Produk, String> {
 }
 
 #[tauri::command]
-pub fn create_produk(state: State<DbState>, input: ProdukInput) -> Result<Produk, String> {
+pub fn create_produk(app: AppHandle, state: State<DbState>, input: ProdukInput) -> Result<Produk, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     crate::db::ensure_column(&conn, "produk", "merek", "TEXT");
     crate::db::ensure_column(&conn, "produk", "tipe_item", "TEXT DEFAULT 'BARANG'");
@@ -512,7 +544,10 @@ pub fn create_produk(state: State<DbState>, input: ProdukInput) -> Result<Produk
     if !skus.is_empty() {
         save_produk_skus(&conn, id, &skus)?;
     }
-    get_produk_by_id(&conn, id)
+    let produk = get_produk_by_id(&conn, id)?;
+    drop(conn);
+    emit_product_event(&app, "product.created", Some(produk.id), Some(&produk.nama));
+    Ok(produk)
 }
 
 /// Ambil produk by id + attach multi-SKU.
@@ -530,7 +565,7 @@ fn get_produk_by_id(conn: &rusqlite::Connection, id: i64) -> Result<Produk, Stri
 }
 
 #[tauri::command]
-pub fn update_produk(state: State<DbState>, id: i64, input: ProdukInput) -> Result<Produk, String> {
+pub fn update_produk(app: AppHandle, state: State<DbState>, id: i64, input: ProdukInput) -> Result<Produk, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     crate::db::ensure_column(&conn, "produk", "kata_kunci", "TEXT");
     crate::db::ensure_column(&conn, "produk", "merek", "TEXT");
@@ -568,18 +603,26 @@ pub fn update_produk(state: State<DbState>, id: i64, input: ProdukInput) -> Resu
     )
     .map_err(|e| format!("Gagal update produk: {}", e))?;
     save_produk_skus(&conn, id, &skus)?;
-    get_produk_by_id(&conn, id)
+    let produk = get_produk_by_id(&conn, id)?;
+    drop(conn);
+    emit_product_event(&app, "product.updated", Some(produk.id), Some(&produk.nama));
+    Ok(produk)
 }
 
 #[tauri::command]
-pub fn delete_produk(state: State<DbState>, id: i64) -> Result<(), String> {
+pub fn delete_produk(app: AppHandle, state: State<DbState>, id: i64) -> Result<(), String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let nama: Option<String> = conn
+        .query_row("SELECT nama FROM produk WHERE id = ?1", params![id], |row| row.get(0))
+        .ok();
     // Soft delete — set is_active=0 biar histori transaksi tetap valid
     conn.execute(
         "UPDATE produk SET is_active = 0, updated_at = datetime('now') WHERE id = ?1",
         params![id],
     )
     .map_err(|e| format!("Gagal hapus produk: {}", e))?;
+    drop(conn);
+    emit_product_event(&app, "product.deleted", Some(id), nama.as_deref());
     Ok(())
 }
 
@@ -659,6 +702,7 @@ fn validate_alasan_stok(raw: &str) -> Result<String, String> {
 /// selalu dapat ditelusuri kapan dan kenapa stok berubah di luar transaksi penjualan.
 #[tauri::command]
 pub fn adjust_stock(
+    app: AppHandle,
     state: State<DbState>,
     auth: State<AuthState>,
     input: StockAdjustmentInput,
@@ -715,10 +759,10 @@ pub fn adjust_stock(
     .map_err(|e| e.to_string())?;
     let id = tx.last_insert_rowid();
     tx.commit().map_err(|e| e.to_string())?;
-
-    Ok(StockAdjustment {
+    let produk_id = input.produk_id;
+    let adjustment = StockAdjustment {
         id,
-        produk_id: input.produk_id,
+        produk_id,
         produk_nama: nama,
         selisih,
         stok_sebelum,
@@ -730,7 +774,10 @@ pub fn adjust_stock(
             .to_string(),
         reverse_of_id: None,
         is_reversed: false,
-    })
+    };
+    drop(conn);
+    emit_stock_updated(&app, &[produk_id]);
+    Ok(adjustment)
 }
 
 fn reversal_delta(selisih: i64) -> i64 {
@@ -746,6 +793,7 @@ pub struct ReverseStockAdjustmentInput {
 
 #[tauri::command]
 pub fn reverse_stock_adjustment(
+    app: AppHandle,
     state: State<DbState>,
     auth: State<AuthState>,
     input: ReverseStockAdjustmentInput,
@@ -836,9 +884,10 @@ pub fn reverse_stock_adjustment(
     .map_err(|e| e.to_string())?;
     let id = tx.last_insert_rowid();
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(StockAdjustment {
+    let produk_id = target.0;
+    let adjustment = StockAdjustment {
         id,
-        produk_id: target.0,
+        produk_id,
         produk_nama: target.2,
         selisih: delta,
         stok_sebelum: target.1,
@@ -850,7 +899,10 @@ pub fn reverse_stock_adjustment(
             .to_string(),
         reverse_of_id: Some(input.adjustment_id),
         is_reversed: false,
-    })
+    };
+    drop(conn);
+    emit_stock_updated(&app, &[produk_id]);
+    Ok(adjustment)
 }
 
 /// Riwayat audit trail penyesuaian stok, diurutkan terbaru di atas.
@@ -954,6 +1006,7 @@ fn stok_int(value: Option<&String>) -> i64 {
 /// Jika SKU sudah ada, data produk diupdate; jika SKU kosong, baris selalu menjadi produk baru.
 #[tauri::command]
 pub fn import_produk_csv(
+    app: AppHandle,
     state: State<DbState>,
     csv_text: String,
 ) -> Result<ImportProdukResult, String> {
@@ -1057,17 +1110,23 @@ pub fn import_produk_csv(
     }
 
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(ImportProdukResult {
+    let result = ImportProdukResult {
         dibuat,
         diupdate,
         dilewati,
         errors,
-    })
+    };
+    drop(conn);
+    if result.dibuat + result.diupdate > 0 {
+        emit_catalog_updated(&app, "import_csv");
+    }
+    Ok(result)
 }
 
 /// Import produk dari file XLSX — parsing di Rust, tidak membebani frontend.
 #[tauri::command]
 pub fn import_produk_xlsx(
+    app: AppHandle,
     state: State<DbState>,
     file_bytes: Vec<u8>,
 ) -> Result<ImportProdukResult, String> {
@@ -1304,7 +1363,12 @@ pub fn import_produk_xlsx(
     }
 
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(ImportProdukResult { dibuat, diupdate, dilewati, errors })
+    let result = ImportProdukResult { dibuat, diupdate, dilewati, errors };
+    drop(conn);
+    if result.dibuat + result.diupdate > 0 {
+        emit_catalog_updated(&app, "import_xlsx");
+    }
+    Ok(result)
 }
 
 // ============================================================

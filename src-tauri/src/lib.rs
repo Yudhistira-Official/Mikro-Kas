@@ -201,6 +201,13 @@ pub fn run() {
                 }
             }
 
+            // Client yang restart dengan sesi cache tetap tersambung realtime
+            // ke Host tanpa menunggu pengguna membuka halaman tertentu.
+            if let Err(e) =
+                commands::lan_client_cmd::start_client_ws_if_not_running(app.handle())
+            {
+                logger::log(&format!("LAN_CLIENT: gagal start WS saat boot: {e}"));
+            }
             logger::log("APP: setup selesai");
             Ok(())
         })
@@ -512,6 +519,10 @@ pub fn run() {
             commands::lan_client_cmd::fetch_monitoring_transaction_detail,
             commands::lan_client_cmd::fetch_monitoring_low_stock,
             commands::lan_client_cmd::get_public_price_list,
+            commands::lan_client_cmd::fetch_client_sales_dashboard,
+            commands::lan_client_cmd::fetch_client_sales_riwayat,
+            commands::lan_client_cmd::fetch_client_sales_transactions,
+            commands::lan_client_cmd::fetch_client_transaction_detail,
             commands::lan_client_cmd::connect_monitoring_ws,
             commands::lan_client_cmd::disconnect_monitoring_ws,
             // Auto update aplikasi & info versi LAN
@@ -623,6 +634,29 @@ fn tray_server_port(app: &tauri::AppHandle) -> u16 {
     port.max(1) as u16
 }
 
+/// Mode runtime tersimpan untuk menu tray "Mulai Server".
+///
+/// Returns:
+/// - `mode` dari `app_runtime_config` baris id = 1 (ter-trim lowercase),
+///   fallback `"standalone"` bila DB belum siap atau baris tidak terbaca.
+///
+/// Side effects: hanya SELECT; tidak mengubah state.
+#[cfg(not(target_os = "android"))]
+fn tray_runtime_mode(app: &tauri::AppHandle) -> String {
+    app.try_state::<db::DbState>()
+        .and_then(|state| {
+            let conn = state.0.lock().ok()?;
+            conn.query_row(
+                "SELECT mode FROM app_runtime_config WHERE id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .map(|mode| mode.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "standalone".to_string())
+}
+
 /// Buat tray icon + menu untuk mode headless (design §4.2).
 ///
 /// Parameters:
@@ -656,10 +690,18 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show_window" => show_main_window(app),
             "start_server" => {
-                let port = tray_server_port(app);
-                match crate::lan_server::start_lan_server(app, port) {
-                    Ok(actual) => logger::log(&format!("LAN_SERVER: tray start di port {actual}")),
-                    Err(e) => logger::log(&format!("LAN_SERVER: tray gagal start: {e}")),
+                // Client PC / standalone tidak boleh menjalankan LAN Server.
+                let mode = tray_runtime_mode(app);
+                if let Err(e) = crate::commands::lan_server_cmd::server_mode_guard(&mode) {
+                    logger::log(&format!("LAN_SERVER: tray gagal start: {e}"));
+                } else {
+                    let port = tray_server_port(app);
+                    match crate::lan_server::start_lan_server(app, port) {
+                        Ok(actual) => {
+                            logger::log(&format!("LAN_SERVER: tray start di port {actual}"))
+                        }
+                        Err(e) => logger::log(&format!("LAN_SERVER: tray gagal start: {e}")),
+                    }
                 }
             }
             "stop_server" => {
@@ -688,6 +730,15 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tray_mode_tests {
     use super::resolve_tray_mode;
+    use crate::commands::lan_server_cmd::server_mode_guard;
+
+    #[test]
+    fn tray_mulai_server_ditolak_di_mode_non_server() {
+        // Menu tray "Mulai Server" memakai guard yang sama dengan command.
+        assert!(server_mode_guard("server").is_ok());
+        assert!(server_mode_guard("client_pc").is_err());
+        assert!(server_mode_guard("standalone").is_err());
+    }
 
     /// Flag CLI selalu menang, termasuk di mode non-server.
     #[test]

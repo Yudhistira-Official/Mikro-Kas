@@ -93,6 +93,8 @@ export default function Dashboard({ runtimeConfig, currentUser, onDismissSetupCh
   const [toko, setToko] = useState(null);
   const [loading, setLoading] = useState(true);
   const [allProduk, setAllProduk] = useState([]); // Full product list for "Semua" / "Kurang Laris" tabs
+  // Penghitung refresh realtime LAN (event Host) untuk memuat ulang dashboard.
+  const [lanRefreshTick, setLanRefreshTick] = useState(0);
   const [customRange, setCustomRange] = useState(false);
   const [customDari, setCustomDari] = useState(today());
   const [customSampai, setCustomSampai] = useState(today());
@@ -116,6 +118,53 @@ export default function Dashboard({ runtimeConfig, currentUser, onDismissSetupCh
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+
+    // Client PC: semua angka penjualan diambil dari Host (single source of truth)
+    // lewat satu endpoint dashboard; produk memakai cache yang disinkronkan Host.
+    if (runtimeConfig?.mode === "client_pc") {
+      Promise.all([
+        invoke("fetch_client_sales_dashboard", {
+          dari: range.dari,
+          sampai: range.sampai,
+          limit: 1000,
+        }),
+        invoke("get_toko"),
+      ])
+        .then(([payload, tk]) => {
+          if (cancelled) return;
+          const t = payload?.terlaris || [];
+          setRingkasan(payload?.ringkasan || null);
+          setHarian(payload?.harian || []);
+          setTerlaris(t);
+          setJmlTransaksi(Number(payload?.transaksi_count || 0));
+          setKeuntungan(payload?.keuntungan || null);
+          setRetur(payload?.retur || null);
+          setRecent(payload?.recent || []);
+          setToko(tk);
+          setLoading(false);
+          invoke("list_produk", { onlyActive: true })
+            .then((allProd) => {
+              if (cancelled) return;
+              const salesMap = {};
+              t.forEach((sale) => { salesMap[String(sale.nama || "").toLowerCase()] = sale; });
+              const merged = (allProd || []).map((prod) => {
+                const key = prod.nama.toLowerCase();
+                return salesMap[key]
+                  ? { nama: prod.nama, total_qty: salesMap[key].total_qty, total_revenue: salesMap[key].total_revenue }
+                  : { nama: prod.nama, total_qty: 0, total_revenue: 0 };
+              });
+              setSemuaProduk(merged);
+            })
+            .catch(console.error);
+        })
+        .catch((err) => {
+          console.error(err);
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
 
     // Stage 1: Load critical KPI data first — ringkasan, chart, terlaris, recent, toko.
     // list_produk dipisah ke Stage 2 agar tidak memblokir render awal dashboard.
@@ -172,7 +221,14 @@ export default function Dashboard({ runtimeConfig, currentUser, onDismissSetupCh
     return () => {
       cancelled = true;
     };
-  }, [range]);
+  }, [range, lanRefreshTick, runtimeConfig?.mode]);
+
+  // Realtime LAN: refresh dashboard saat ada transaksi/produk/stok baru di Host.
+  useEffect(() => {
+    const onLanData = () => setLanRefreshTick((n) => n + 1);
+    window.addEventListener("lan-data-updated", onLanData);
+    return () => window.removeEventListener("lan-data-updated", onLanData);
+  }, []);
 
   const chartPath = useMemo(() => {
     if (!harian.length) return { d: "", area: "", maxVal: 1 };

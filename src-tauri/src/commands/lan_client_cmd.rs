@@ -438,10 +438,15 @@ async fn failover_endpoint(
         if let (Ok(ws_url), Ok(token)) =
             (lan_client::http_to_ws_url(&winner), runtime.token())
         {
-            if let Err(error) =
-                lan_client::ws_client::restart_if_running(app, ws_url, token.to_string())
-            {
-                eprintln!("LAN_CLIENT: gagal restart WS setelah failover: {error}");
+            let token = token.to_string();
+            if lan_client::ws_client::is_running(app) {
+                if let Err(error) =
+                    lan_client::ws_client::restart_if_running(app, ws_url, token)
+                {
+                    eprintln!("LAN_CLIENT: gagal restart WS setelah failover: {error}");
+                }
+            } else if let Err(error) = lan_client::ws_client::start(app, ws_url, token) {
+                eprintln!("LAN_CLIENT: gagal start WS setelah failover: {error}");
             }
         }
     }
@@ -837,6 +842,11 @@ pub async fn lan_login(
             runtime.paired_server_name.as_deref(),
         )?;
     }
+    // Setelah login sukses, klien (PC/Android) wajib langsung menerima event
+    // realtime dari Host tanpa menunggu halaman monitoring dibuka.
+    if let Err(error) = ensure_client_ws(&app) {
+        eprintln!("LAN_CLIENT: gagal memulai WS setelah login: {error}");
+    }
     Ok(LanLoginResponse {
         user: response.user,
         expires_at: response.expires_at,
@@ -924,8 +934,14 @@ pub async fn sync_catalog_from_server(
         .ok()
         .map(|dir| dir.join("store_photos"));
 
-    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
-    lan_client::apply_catalog(&mut conn, &payload, logo_dir.as_deref())
+    let summary = {
+        let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+        lan_client::apply_catalog(&mut conn, &payload, logo_dir.as_deref())?
+    };
+    if let Err(error) = start_client_ws_if_not_running(&app) {
+        eprintln!("LAN_CLIENT: gagal memastikan WS aktif setelah sync katalog: {error}");
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -1086,6 +1102,170 @@ pub async fn fetch_monitoring_low_stock(
     with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
         let token = token.clone();
         async move { lan_client::fetch_low_stock(&base_url, &token).await }
+    })
+    .await
+    .map_err(|error| error.message)
+}
+
+/// Pastikan listener WS client berjalan untuk mode client dengan sesi valid.
+///
+/// Parameters:
+/// - `app`: AppHandle Tauri untuk membaca `DbState` dan mengelola `MonitoringWsHandle`.
+///
+/// Returns:
+/// - `Ok(true)` bila listener WS dimulai/diganti dengan token terbaru.
+/// - `Ok(false)` bila bukan mode client, belum pairing, atau belum login.
+/// - `Err(String)` bila URL/token/thread listener gagal dibuat.
+///
+/// Side effects:
+/// - Memulai (atau mengganti) thread listener WS yang meneruskan `lan-event`.
+pub fn ensure_client_ws(app: &AppHandle) -> Result<bool, String> {
+    let Some(state) = app.try_state::<DbState>() else {
+        return Ok(false);
+    };
+    let runtime = {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        RuntimeSnapshot::read(&conn)?
+    };
+    let has_secret = runtime
+        .device_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some();
+    let token = runtime.token().ok().map(str::to_string);
+    if !lan_client::ws_client::should_start_client_ws(
+        &runtime.mode,
+        has_secret,
+        token.is_some(),
+    ) {
+        return Ok(false);
+    }
+    let token = token.unwrap_or_default();
+    let url = runtime.ws_url()?;
+    lan_client::ws_client::start(app, url, token)?;
+    Ok(true)
+}
+
+/// Mulai listener WS hanya bila belum berjalan (reconnect / setelah sync katalog).
+pub fn start_client_ws_if_not_running(app: &AppHandle) -> Result<(), String> {
+    if lan_client::ws_client::is_running(app) {
+        return Ok(());
+    }
+    ensure_client_ws(app).map(|_| ())
+}
+
+/// Ambil agregat dashboard dari Host untuk Client PC (sumber data tunggal Host).
+///
+/// Parameters:
+/// - `dari`/`sampai`: rentang tanggal `YYYY-MM-DD`.
+/// - `limit`: batas produk terlaris (opsional).
+///
+/// Returns:
+/// - `Ok(Value)` payload `{ringkasan,harian,terlaris,transaksi_count,keuntungan,retur,recent}`.
+/// - `Err(String)` bila sesi/endpoint belum siap atau Host gagal dihubungi.
+///
+/// Side effects: HTTP GET read-only ke Host (dengan failover endpoint).
+#[tauri::command]
+pub async fn fetch_client_sales_dashboard(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    dari: String,
+    sampai: String,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let runtime = snapshot(&state)?;
+    let token = runtime.token()?.to_string();
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        let dari = dari.clone();
+        let sampai = sampai.clone();
+        async move {
+            lan_client::fetch_sales_dashboard(&base_url, &token, &dari, &sampai, limit).await
+        }
+    })
+    .await
+    .map_err(|error| error.message)
+}
+
+/// Ambil daftar penjualan + statistik periode dari Host untuk Client PC.
+///
+/// Side effects: HTTP GET read-only ke Host (dengan failover endpoint).
+#[tauri::command]
+pub async fn fetch_client_sales_riwayat(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    dari: String,
+    sampai: String,
+    limit: Option<i64>,
+) -> Result<Value, String> {
+    let runtime = snapshot(&state)?;
+    let token = runtime.token()?.to_string();
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        let dari = dari.clone();
+        let sampai = sampai.clone();
+        async move {
+            lan_client::fetch_sales_riwayat(&base_url, &token, &dari, &sampai, limit).await
+        }
+    })
+    .await
+    .map_err(|error| error.message)
+}
+
+/// Ambil daftar transaksi Host untuk Client PC (filter tipe/tanggal).
+///
+/// Side effects: HTTP GET read-only ke Host (dengan failover endpoint).
+/// Ambil detail satu transaksi Host untuk Client PC.
+///
+/// Side effects: HTTP GET read-only ke Host (dengan failover endpoint).
+#[tauri::command]
+pub async fn fetch_client_transaction_detail(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    transaksi_id: i64,
+) -> Result<Value, String> {
+    let runtime = snapshot(&state)?;
+    let token = runtime.token()?.to_string();
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        async move {
+            lan_client::fetch_sales_transaction_detail(&base_url, &token, transaksi_id).await
+        }
+    })
+    .await
+    .map_err(|error| error.message)
+}
+
+#[tauri::command]
+pub async fn fetch_client_sales_transactions(
+    app: AppHandle,
+    state: State<'_, DbState>,
+    tipe: Option<String>,
+    dari: Option<String>,
+    sampai: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Value, String> {
+    let runtime = snapshot(&state)?;
+    let token = runtime.token()?.to_string();
+    with_failover(Some(&app), &state, &runtime, &runtime.base_url()?, |base_url| {
+        let token = token.clone();
+        let tipe = tipe.clone();
+        let dari = dari.clone();
+        let sampai = sampai.clone();
+        async move {
+            lan_client::fetch_sales_transactions(
+                &base_url,
+                &token,
+                tipe.as_deref(),
+                dari.as_deref(),
+                sampai.as_deref(),
+                limit,
+                offset,
+            )
+            .await
+        }
     })
     .await
     .map_err(|error| error.message)

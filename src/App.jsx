@@ -19,6 +19,7 @@ import { usePlatform } from "./layouts/usePlatform";
 import { applyWindowMode, getUserWindowMode, toggleFullscreen } from "./utils/windowMode";
 import { canAccessPath } from "./utils/permissions";
 import { isSnoozed, snoozeVersion } from "./utils/updateSnooze";
+import { useLanRealtime } from "./hooks/useLanRealtime";
 
 // Android WebView pada perangkat ini crash saat memuat Vite dynamic chunks
 // (TypeError: z is not a function). Semua halaman memakai static import.
@@ -255,7 +256,14 @@ function App() {
   // Penghitung permintaan boot: hasil IPC terlambat dari percobaan lama diabaikan.
   const bootRequestRef = useRef(0);
   const bootTimerRef = useRef(null);
-  
+
+  // Realtime LAN global untuk Client PC & HP Admin: sinkron katalog dari Host
+  // dan beri tahu halaman aktif lewat `lan-data-updated` saat ada event Host.
+  useLanRealtime({
+    mode: runtimeConfig?.mode,
+    enabled: Boolean(currentUser),
+  });
+
   const AppLayout = platform === "mobile" ? MobileLayout : DesktopLayout;
   const rolePath = (path, element) => canAccessPath(currentUser?.role, path) ? element : <Navigate to={currentUser?.role === "kasir" ? "/transaksi" : "/"} replace />;
 
@@ -717,7 +725,7 @@ function App() {
           <Route path="/keuangan" element={rolePath("/keuangan", <Keuangan />)} />
           <Route path="/pembelian" element={rolePath("/pembelian", <Pembelian />)} />
           <Route path="/riwayat-pembelian" element={rolePath("/riwayat-pembelian", <RiwayatPembelian />)} />
-          <Route path="/riwayat" element={rolePath("/riwayat", <Riwayat />)} />
+          <Route path="/riwayat" element={rolePath("/riwayat", <Riwayat runtimeConfig={runtimeConfig} />)} />
           <Route path="/laporan" element={rolePath("/laporan", <Laporan />)} />
           <Route path="/log" element={<Log />} />
           <Route path="/customer" element={<Customer />} />

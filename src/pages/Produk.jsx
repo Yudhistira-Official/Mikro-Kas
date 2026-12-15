@@ -148,6 +148,14 @@ export default function Produk() {
   // Re-fetch saat search, kategori, atau sort berubah
   useEffect(() => { loadProduk(); }, [loadProduk]);
 
+  // Realtime LAN: muat ulang daftar produk setelah Host mengirim event
+  // produk/stok/katalog (cache lokal sudah disinkronkan oleh useLanRealtime).
+  useEffect(() => {
+    const onLanData = () => { loadProduk(); };
+    window.addEventListener("lan-data-updated", onLanData);
+    return () => window.removeEventListener("lan-data-updated", onLanData);
+  }, [loadProduk]);
+
   // Virtual scrolling untuk card view
   const gridCols = 4;
   const produkVirtualizer = useVirtualizer({

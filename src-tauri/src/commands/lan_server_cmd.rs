@@ -35,6 +35,79 @@ pub(crate) fn mode_error(mode: &str) -> String {
     )
 }
 
+/// Pesan baku saat LAN Server diminta di luar mode Host/Server.
+pub(crate) const SERVER_MODE_REQUIRED: &str = "Server LAN hanya berjalan di mode Host/Server.";
+
+/// Guard murni: LAN Server hanya boleh berjalan saat runtime mode `server`.
+///
+/// Parameters:
+/// - `mode`: mode runtime dari `app_runtime_config.mode`.
+///
+/// Returns:
+/// - `Ok(())` bila mode `server` (case-insensitive, spasi diabaikan).
+/// - `Err(String)` berisi [`SERVER_MODE_REQUIRED`] untuk mode lain.
+///
+/// Side effects: tidak ada; dipakai command, tray, control endpoint, dan unit test.
+pub(crate) fn server_mode_guard(mode: &str) -> Result<(), String> {
+    if mode.trim().eq_ignore_ascii_case("server") {
+        Ok(())
+    } else {
+        Err(SERVER_MODE_REQUIRED.to_string())
+    }
+}
+
+/// Baca `mode` runtime dari `app_runtime_config` id = 1 (read-only).
+///
+/// Returns:
+/// - Mode ter-trim lowercase; fallback `"standalone"` bila tabel/baris belum ada.
+///
+/// Side effects: hanya SELECT; tidak memanggil `ensure_runtime_config`.
+pub(crate) fn read_runtime_mode(conn: &Connection) -> String {
+    conn.query_row(
+        "SELECT mode FROM app_runtime_config WHERE id = 1",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|mode| mode.trim().to_ascii_lowercase())
+    .filter(|mode| !mode.is_empty())
+    .unwrap_or_else(|| "standalone".to_string())
+}
+
+/// Tolak start LAN Server bila mode runtime bukan `server`.
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite untuk membaca mode runtime.
+///
+/// Returns:
+/// - `Ok(())` di mode `server`; `Err(SERVER_MODE_REQUIRED)` di mode lain.
+///
+/// Side effects: hanya SELECT.
+pub(crate) fn ensure_server_mode(conn: &Connection) -> Result<(), String> {
+    server_mode_guard(&read_runtime_mode(conn))
+}
+
+/// Sembunyikan `last_lan_error` pada mode non-server agar Client PC tidak
+/// menampilkan error server yang sudah basi.
+///
+/// Parameters:
+/// - `mode`: mode runtime saat ini.
+/// - `error`: pesan error terakhir dari state LAN Server.
+///
+/// Returns:
+/// - `error` hanya bila mode `server`; selain itu `None`.
+///
+/// Side effects: tidak ada (murni).
+pub(crate) fn visible_last_lan_error(mode: &str, error: Option<String>) -> Option<String> {
+    if server_mode_guard(mode).is_ok() {
+        error
+    } else {
+        None
+    }
+}
+
 /// Nama platform target kompilasi untuk kontrak `FirewallFixResult`.
 ///
 /// Returns:
@@ -649,6 +722,8 @@ pub fn set_runtime_mode(
         }
     } else {
         crate::lan_server::stop_lan_server(&app);
+        // Mode keluar dari Host/Server: error server lama tidak relevan lagi.
+        crate::lan_server::clear_last_lan_error(&app);
     }
     #[cfg(target_os = "android")]
     let _ = &app;
@@ -723,6 +798,16 @@ fn paired_devices_count(app: &AppHandle) -> i64 {
 pub(crate) fn build_status(app: &AppHandle) -> LanServerStatusView {
     let running_port = running_port(app);
 
+    // `last_lan_error` hanya relevan di mode server; Client PC tidak boleh
+    // menampilkan error server basi dari mode sebelumnya.
+    let runtime_mode = app
+        .try_state::<DbState>()
+        .and_then(|state| {
+            let conn = state.0.lock().ok()?;
+            Some(read_runtime_mode(&conn))
+        })
+        .unwrap_or_else(|| "standalone".to_string());
+
     // Desktop: deteksi adapter sekali, lalu turunkan `local_ips`/`primary_ip` dari hasil
     // yang sama agar ketiga field (interfaces, local_ips, primary_ip) selalu konsisten.
     #[cfg(not(target_os = "android"))]
@@ -735,7 +820,13 @@ pub(crate) fn build_status(app: &AppHandle) -> LanServerStatusView {
                 Some(state) => (state.inbound_attempts_summary(), state.last_error()),
                 None => (InboundAttemptSummary::default(), None),
             };
-        (interfaces, local_ips, primary_ip, inbound_attempts, last_lan_error)
+        (
+            interfaces,
+            local_ips,
+            primary_ip,
+            inbound_attempts,
+            visible_last_lan_error(&runtime_mode, last_lan_error),
+        )
     };
 
     // Android: tidak ada LAN Server/tunnel; kembalikan default aman eksplisit.
@@ -831,6 +922,8 @@ pub fn start_lan_server(
         let configured_port = {
             let state = app.state::<DbState>();
             let conn = state.0.lock().map_err(|e| e.to_string())?;
+            // Client PC / standalone tidak boleh membuka port server.
+            ensure_server_mode(&conn)?;
             read_runtime_config(&conn)?.server_port
         };
         let target_port = port.unwrap_or(configured_port.max(1) as u16);
@@ -1696,10 +1789,11 @@ pub fn revoke_paired_device(
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::{
-        apply_firewall_rule, apply_mode_db, guard_mode_change, is_client_mode, platform_name,
-        query_paired_devices, read_runtime_config, read_server_instance_id, read_server_port,
-        regenerate_server_instance_id_db, reject_client_write, set_headless_enabled_db,
-        validate_selected_server_ip,
+        apply_firewall_rule, apply_mode_db, ensure_server_mode, guard_mode_change, is_client_mode,
+        platform_name, query_paired_devices, read_runtime_config, read_runtime_mode,
+        read_server_instance_id, read_server_port, regenerate_server_instance_id_db,
+        reject_client_write, server_mode_guard, set_headless_enabled_db,
+        validate_selected_server_ip, visible_last_lan_error, SERVER_MODE_REQUIRED,
     };
     use crate::commands::user_cmd::{AuthState, User};
     use crate::lan_types::NetworkInterface;
@@ -2212,5 +2306,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(port, 9191, "server_port tidak boleh berubah");
+    }
+
+    #[test]
+    fn server_mode_guard_allows_only_server_mode() {
+        assert!(server_mode_guard("server").is_ok());
+        assert!(server_mode_guard(" Server ").is_ok());
+        for mode in ["standalone", "client_pc", "client_mobile", "", "bogus"] {
+            let err = server_mode_guard(mode).unwrap_err();
+            assert_eq!(err, SERVER_MODE_REQUIRED, "mode {mode}");
+        }
+        assert_eq!(
+            SERVER_MODE_REQUIRED,
+            "Server LAN hanya berjalan di mode Host/Server."
+        );
+    }
+
+    #[test]
+    fn ensure_server_mode_reads_runtime_mode_from_db() {
+        let conn = test_db();
+        insert_row(&conn, "server");
+        assert!(ensure_server_mode(&conn).is_ok());
+
+        conn.execute("UPDATE app_runtime_config SET mode = 'client_pc' WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(ensure_server_mode(&conn).unwrap_err(), SERVER_MODE_REQUIRED);
+
+        conn.execute("UPDATE app_runtime_config SET mode = 'standalone' WHERE id = 1", [])
+            .unwrap();
+        assert_eq!(ensure_server_mode(&conn).unwrap_err(), SERVER_MODE_REQUIRED);
+
+        // Tanpa baris config: fallback standalone → ditolak.
+        let empty = test_db();
+        assert_eq!(read_runtime_mode(&empty), "standalone");
+        assert_eq!(ensure_server_mode(&empty).unwrap_err(), SERVER_MODE_REQUIRED);
+    }
+
+    #[test]
+    fn visible_last_lan_error_hidden_outside_server_mode() {
+        let error = Some("Gagal membuka port 25567".to_string());
+        assert_eq!(
+            visible_last_lan_error("server", error.clone()),
+            error,
+            "mode server tetap menampilkan error"
+        );
+        for mode in ["client_pc", "standalone", "client_mobile"] {
+            assert_eq!(
+                visible_last_lan_error(mode, error.clone()),
+                None,
+                "mode {mode} tidak boleh menampilkan error server"
+            );
+        }
     }
 }

@@ -128,6 +128,21 @@ fn spawn_listener(
     Ok(())
 }
 
+/// True bila runtime client siap membuka WebSocket event ke Host.
+///
+/// Parameters:
+/// - `mode`: mode runtime perangkat.
+/// - `has_device_secret`: true bila pairing sudah menghasilkan device secret.
+/// - `has_token`: true bila sesi login LAN punya token.
+///
+/// Returns:
+/// - `true` hanya untuk `client_pc`/`client_mobile` yang sudah pairing + login.
+///
+/// Side effects: tidak ada (murni); dipakai `ensure_client_ws` dan unit test.
+pub fn should_start_client_ws(mode: &str, has_device_secret: bool, has_token: bool) -> bool {
+    matches!(mode, "client_pc" | "client_mobile") && has_device_secret && has_token
+}
+
 /// Pasang flag baru lalu mulai listener (dipakai `connect_monitoring_ws`).
 pub fn start(app: &AppHandle, url: String, token: String) -> Result<(), String> {
     let stop = app.state::<MonitoringWsHandle>().install();
@@ -313,6 +328,16 @@ async fn pump(app: &AppHandle, mut stream: WsStream, stop: Arc<AtomicBool>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_start_only_for_paired_client_with_token() {
+        assert!(should_start_client_ws("client_pc", true, true));
+        assert!(should_start_client_ws("client_mobile", true, true));
+        assert!(!should_start_client_ws("client_pc", false, true));
+        assert!(!should_start_client_ws("client_mobile", true, false));
+        assert!(!should_start_client_ws("server", true, true));
+        assert!(!should_start_client_ws("standalone", true, true));
+    }
 
     /// Handle kosong / sudah stop tidak boleh diaktifkan kembali oleh restart.
     #[test]

@@ -493,6 +493,8 @@ fn start_server(app: &AppHandle, requested_port: Option<u16>) -> Result<(bool, u
             .try_state::<DbState>()
             .ok_or_else(|| "state database belum siap".to_string())?;
         let conn = state.0.lock().map_err(|e| e.to_string())?;
+        // Client PC / standalone tidak boleh membuka port server.
+        lan_server_cmd::ensure_server_mode(&conn)?;
         lan_server_cmd::read_server_port(&conn)
     };
     let port = resolve_start_port(configured, requested_port);
@@ -512,7 +514,9 @@ mod tests {
         tunnel_payload_from, tunnel_start_requires_url, validate_tunnel_start_mode,
         write_private_file, CONTROL_HEADER,
     };
-    use crate::commands::lan_server_cmd::read_server_port;
+    use crate::commands::lan_server_cmd::{
+        ensure_server_mode, read_server_port, SERVER_MODE_REQUIRED,
+    };
     use crate::lan_types::TunnelStatusView;
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use rusqlite::{params, Connection};
@@ -650,6 +654,25 @@ mod tests {
         assert_eq!(resolve_start_port(70000, None), 65535);
         // Port 0 dari query diabaikan (bukan permintaan valid).
         assert_eq!(resolve_start_port(8080, Some(0)), 8080);
+    }
+
+    #[test]
+    fn start_endpoint_rejects_non_server_mode() {
+        // Mode server: lolos guard.
+        let server = test_db();
+        assert!(ensure_server_mode(&server).is_ok());
+
+        // Client PC / standalone: ditolak sebelum mencoba bind port.
+        for mode in ["client_pc", "standalone"] {
+            let conn = test_db();
+            conn.execute(
+                "UPDATE app_runtime_config SET mode = ?1 WHERE id = 1",
+                params![mode],
+            )
+            .unwrap();
+            let err = ensure_server_mode(&conn).unwrap_err();
+            assert_eq!(err, SERVER_MODE_REQUIRED, "mode {mode}");
+        }
     }
 
     #[test]

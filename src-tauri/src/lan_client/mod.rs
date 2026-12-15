@@ -1931,6 +1931,119 @@ pub async fn fetch_top_products(
     Ok(page.items)
 }
 
+/// Ambil detail transaksi Host untuk Client PC.
+///
+/// Parameters:
+/// - `base_url`/`token`: origin Host dan bearer sesi LAN.
+/// - `transaksi_id`: id transaksi Host.
+///
+/// Returns: `Ok(Value)` `{header, items}`.
+/// Side effects: satu request GET read-only ke Host.
+pub async fn fetch_sales_transaction_detail(
+    base_url: &str,
+    token: &str,
+    transaksi_id: i64,
+) -> Result<Value, ClientError> {
+    get_json(
+        base_url,
+        Some(token),
+        &format!("/api/sales/transactions/{transaksi_id}"),
+    )
+    .await
+}
+
+/// Ambil daftar transaksi Host untuk Client PC.
+///
+/// Parameters:
+/// - `base_url`/`token`: origin Host dan bearer sesi LAN.
+/// - `tipe`: filter `penjualan`/`pembelian` (opsional).
+/// - `dari`/`sampai`: rentang tanggal `YYYY-MM-DD` (opsional).
+/// - `limit`/`offset`: pagination (opsional).
+///
+/// Returns:
+/// - `Ok(Value)` array JSON berbentuk sama dengan `list_transaksi` lokal.
+/// - `Err(ClientError)` untuk kegagalan jaringan/HTTP/respons.
+///
+/// Side effects: satu request GET read-only ke Host.
+pub async fn fetch_sales_transactions(
+    base_url: &str,
+    token: &str,
+    tipe: Option<&str>,
+    dari: Option<&str>,
+    sampai: Option<&str>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Value, ClientError> {
+    let mut query = Vec::new();
+    if let Some(tipe) = tipe.map(str::trim).filter(|value| !value.is_empty()) {
+        query.push(format!("tipe={tipe}"));
+    }
+    if let Some(dari) = dari.map(str::trim).filter(|value| !value.is_empty()) {
+        query.push(format!("dari={dari}"));
+    }
+    if let Some(sampai) = sampai.map(str::trim).filter(|value| !value.is_empty()) {
+        query.push(format!("sampai={sampai}"));
+    }
+    if let Some(limit) = limit {
+        query.push(format!("limit={limit}"));
+    }
+    if let Some(offset) = offset {
+        query.push(format!("offset={offset}"));
+    }
+    let path = if query.is_empty() {
+        "/api/sales/transactions".to_string()
+    } else {
+        format!("/api/sales/transactions?{}", query.join("&"))
+    };
+    get_json(base_url, Some(token), &path).await
+}
+
+/// Ambil agregat dashboard Host untuk rentang tanggal (Client PC).
+///
+/// Returns: `Ok(Value)` `{ringkasan,harian,terlaris,transaksi_count,keuntungan,retur,recent}`.
+/// Side effects: satu request GET read-only ke Host.
+pub async fn fetch_sales_dashboard(
+    base_url: &str,
+    token: &str,
+    dari: &str,
+    sampai: &str,
+    limit: Option<i64>,
+) -> Result<Value, ClientError> {
+    let mut query = vec![format!("dari={dari}"), format!("sampai={sampai}")];
+    if let Some(limit) = limit {
+        query.push(format!("limit={limit}"));
+    }
+    get_json(
+        base_url,
+        Some(token),
+        &format!("/api/sales/dashboard?{}", query.join("&")),
+    )
+    .await
+}
+
+/// Ambil daftar penjualan + statistik periode dari Host (Client PC).
+///
+/// Returns: `Ok(Value)` `{items:[...], stats:{jumlah,total_omzet}}`.
+/// Side effects: satu request GET read-only ke Host.
+pub async fn fetch_sales_riwayat(
+    base_url: &str,
+    token: &str,
+    dari: &str,
+    sampai: &str,
+    limit: Option<i64>,
+) -> Result<Value, ClientError> {
+    let mut query = vec![format!("dari={dari}"), format!("sampai={sampai}")];
+    if let Some(limit) = limit {
+        query.push(format!("limit={limit}"));
+    }
+    get_json(
+        base_url,
+        Some(token),
+        &format!("/api/sales/riwayat?{}", query.join("&")),
+    )
+    .await
+}
+
 pub async fn fetch_monitoring_transactions(
     base_url: &str,
     token: &str,

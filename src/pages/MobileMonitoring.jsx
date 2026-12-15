@@ -157,7 +157,15 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
 
     listen("lan-event", (event) => {
       const payload = event.payload;
-      if (payload?.type === "transaction.created" || payload?.type === "stock.updated") {
+      const type = payload?.type || "";
+      if (
+        type === "transaction.created" ||
+        type === "transaction.updated" ||
+        type === "transaction.deleted" ||
+        type === "stock.updated" ||
+        type.startsWith("product.") ||
+        type === "catalog.updated"
+      ) {
         loadDataRef.current?.();
       }
     }).then((fn) => {
@@ -167,6 +175,10 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
     listen("lan-ws-status", (event) => {
       const st = event.payload?.status || "disconnected";
       setWsStatus(st);
+      if (st === "connected") {
+        // Reconnect/failover: tarik data terbaru yang mungkin terlewat.
+        loadDataRef.current?.();
+      }
       if (st === "unauthorized") {
         addToast("Akses perangkat dicabut oleh Server", "error");
         onForceLogoutRef.current?.();
@@ -178,7 +190,8 @@ export default function MobileMonitoring({ runtimeConfig, onForceLogout, onOpenM
     return () => {
       if (unlistenEvent) unlistenEvent();
       if (unlistenWs) unlistenWs();
-      invoke("disconnect_monitoring_ws").catch(() => {});
+      // Listener WS global dikelola login/logout (App.jsx); jangan dimatikan
+      // saat komponen unmount agar realtime tetap hidup selama sesi aktif.
     };
   }, [addToast]);
 

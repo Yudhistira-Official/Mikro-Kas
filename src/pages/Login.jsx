@@ -137,7 +137,7 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
           username: form.username.trim(),
           password: form.password,
         });
-        if (runtimeConfig?.mode === "client_pc") {
+        if (runtimeConfig?.mode === "client_pc" || runtimeConfig?.mode === "client_mobile") {
           await invoke("sync_catalog_from_server")
             .then(() => window.dispatchEvent(new Event("toko-saved")))
             .catch(() => {});

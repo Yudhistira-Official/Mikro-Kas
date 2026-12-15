@@ -1216,7 +1216,8 @@ fn print_help() {
     println!("  mikrokas-host tunnel stop");
     println!("  mikrokas-host tunnel install");
     println!();
-    println!("TUI: panah atas/bawah pilih, Enter jalankan, 1-6 aksi, r segarkan, q keluar.");
+    println!("TUI: panah atas/bawah pilih, Enter jalankan, 1-7 aksi, r segarkan, q keluar.");
+    println!("Keluar menutup TUI; Simpan di Tray menutup TUI sambil memastikan Host tetap di tray.");
     println!("Mode headless: server berjalan di tray; antarmuka di terminal (TUI).");
     println!("Opsi global:");
     println!("  --control-file <path>  pakai file kontrol lain (uji/manual)");
@@ -1229,26 +1230,34 @@ fn print_help() {
 
 /// Item menu berurutan; indeks sama dengan aksi di [`MENU_ACTIONS`].
 ///
-/// `Keluar` sengaja tetap di nomor 5 agar pintasan `5` tidak berubah; `Tunnel`
-/// ditambahkan sebagai item ke-6 sesuai menu baru.
-const MENU_ITEMS: [&str; 6] = [
+/// `Keluar` sengaja tetap di nomor 5 dan `Tunnel` di nomor 6 agar pintasan
+/// lama tidak berubah; `Simpan di Tray` ditambahkan sebagai item ke-7.
+/// Bedanya: `Keluar` hanya menutup TUI (Host ikut mati bila belum berjalan),
+/// `Simpan di Tray` menutup TUI sambil memastikan Host tetap berjalan di tray.
+const MENU_ITEMS: [&str; 7] = [
     "Mulai server",
     "Hentikan server",
     "Status",
     "QR pairing",
     "Keluar",
     "Tunnel",
+    "Simpan di Tray (Host tetap jalan)",
 ];
 
 /// Aksi untuk tiap item menu (indeks sejajar [`MENU_ITEMS`]).
-const MENU_ACTIONS: [TuiAction; 6] = [
+const MENU_ACTIONS: [TuiAction; 7] = [
     TuiAction::Start,
     TuiAction::Stop,
     TuiAction::Status,
     TuiAction::Qr,
     TuiAction::Exit,
     TuiAction::Tunnel,
+    TuiAction::KeepInTray,
 ];
+
+/// Pesan setelah TUI ditutup lewat menu "Simpan di Tray".
+const TRAY_MESSAGE: &str =
+    "Host tetap berjalan di tray. Jalankan `mikrokas-host` lagi untuk membuka TUI.";
 
 /// Pilihan menu / aksi yang bisa dijalankan TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1260,6 +1269,8 @@ enum TuiAction {
     Exit,
     /// Buka submenu tunnel (status/start quick/start named/start custom/stop).
     Tunnel,
+    /// Tutup TUI sambil memastikan Host GUI tetap berjalan di tray.
+    KeepInTray,
     Invalid,
 }
 
@@ -1271,7 +1282,7 @@ enum TuiKey {
     Enter,
     Quit,
     Refresh,
-    /// Angka 1..5: pilih item sekaligus jalankan.
+    /// Angka 1..7: pilih item sekaligus jalankan.
     Select(usize),
     Ignored,
 }
@@ -1291,6 +1302,7 @@ fn parse_menu_choice(line: &str) -> TuiAction {
         "4" => TuiAction::Qr,
         "5" | "q" | "quit" => TuiAction::Exit,
         "6" => TuiAction::Tunnel,
+        "7" => TuiAction::KeepInTray,
         _ => TuiAction::Invalid,
     }
 }
@@ -1304,6 +1316,7 @@ fn action_index(action: TuiAction) -> Option<usize> {
         TuiAction::Qr => Some(3),
         TuiAction::Exit => Some(4),
         TuiAction::Tunnel => Some(5),
+        TuiAction::KeepInTray => Some(6),
         TuiAction::Invalid => None,
     }
 }
@@ -1312,7 +1325,7 @@ fn action_index(action: TuiAction) -> Option<usize> {
 ///
 /// Pemetaan:
 /// - `Up`/`Down` geser seleksi, `Enter` jalankan item terpilih.
-/// - `1..5` langsung menjalankan item; `5` = Keluar.
+/// - `1..7` langsung menjalankan item; `5` = Keluar, `7` = Simpan di Tray.
 /// - `q`/`Esc` keluar, `r` segarkan status.
 fn map_key(code: KeyCode) -> TuiKey {
     match code {
@@ -1455,7 +1468,7 @@ fn render_tui_frame(state: &TuiState, selected: usize) -> Vec<(String, bool)> {
 
     lines.push((String::new(), false));
     lines.push((
-        "Panah Atas/Bawah pilih | Enter jalankan | 1-6 aksi | r segarkan | q keluar"
+        "Panah Atas/Bawah pilih | Enter jalankan | 1-7 aksi | r segarkan | q keluar"
             .to_string(),
         false,
     ));
@@ -1592,8 +1605,46 @@ fn run_tui_action<W: Write>(
         // Submenu tunnel butuh input interaktif; ditangani langsung oleh loop.
         TuiAction::Tunnel => Ok(()),
         // Bukan aksi: ditangani langsung oleh loop.
-        TuiAction::Exit | TuiAction::Invalid => Ok(()),
+        TuiAction::Exit | TuiAction::KeepInTray | TuiAction::Invalid => Ok(()),
     }
+}
+
+/// Pastikan aplikasi GUI Host berjalan di tray, lalu siapkan pesan keluar.
+///
+/// Parameters:
+/// - `path`: path `host_control.json`.
+/// - `tray`: `true` bila CLI dijalankan dengan `--tray` (spawn memakai `--tray`).
+///
+/// Returns:
+/// - `Ok(String)` pesan untuk dicetak setelah terminal TUI dipulihkan.
+/// - `Err(String)` bila aplikasi GUI tidak bisa dijalankan atau control file
+///   baru tidak muncul.
+///
+/// Side effects:
+/// - Bila control endpoint belum hidup: karantina file kontrol basi, spawn
+///   `mikrokas --headless`/`--tray`, lalu tunggu control file baru.
+fn keep_host_in_tray(path: &Path, tray: bool) -> Result<String, String> {
+    let mut log: Vec<u8> = Vec::new();
+    if path.exists() {
+        match probe_control(path) {
+            // Proses GUI sudah hidup (endpoint menjawab): tidak perlu spawn.
+            ControlProbe::Alive(_) | ControlProbe::Rejected(_) => {
+                return Ok(TRAY_MESSAGE.to_string());
+            }
+            ControlProbe::Dead(message) => {
+                writeln!(
+                    &mut log,
+                    "Control file lama tidak merespons ({message}); menyingkirkannya..."
+                )
+                .map_err(|e| format!("gagal menulis output: {e}"))?;
+                quarantine_stale_control(&mut log, path)?;
+            }
+        }
+    }
+    let fresh_after = SystemTime::now();
+    spawn_gui(&mut log, tray)?;
+    wait_for_fresh_control(path, fresh_after)?;
+    Ok(TRAY_MESSAGE.to_string())
 }
 
 /// Jalankan aksi CLI sambil menangkap outputnya untuk layar TUI.
@@ -1788,7 +1839,14 @@ fn tunnel_submenu<W: Write>(out: &mut W, path: &Path) -> Result<(), String> {
     }
 }
 
-/// Jalankan item menu terpilih; `false` berarti pengguna memilih Keluar.
+/// Hasil satu aksi menu: lanjut, keluar biasa, atau keluar sambil simpan di tray.
+enum MenuOutcome {
+    Continue,
+    Exit,
+    KeepInTray(String),
+}
+
+/// Jalankan item menu terpilih; `Exit` berarti pengguna memilih Keluar.
 ///
 /// Submenu Tunnel dijalankan langsung di layar (bukan ditangkap ke buffer)
 /// karena butuh input interaktif (URL/token).
@@ -1797,19 +1855,29 @@ fn handle_menu_action<W: Write>(
     path: &Path,
     selected: usize,
     tray: bool,
-) -> Result<bool, String> {
+) -> Result<MenuOutcome, String> {
     let action = MENU_ACTIONS[selected.min(MENU_ACTIONS.len() - 1)];
-    if action == TuiAction::Exit {
-        return Ok(false);
-    }
-    if action == TuiAction::Tunnel {
-        tunnel_submenu(out, path)?;
-        return Ok(true);
+    match action {
+        TuiAction::Exit => return Ok(MenuOutcome::Exit),
+        TuiAction::KeepInTray => {
+            return match keep_host_in_tray(path, tray) {
+                Ok(message) => Ok(MenuOutcome::KeepInTray(message)),
+                Err(error) => {
+                    show_tui_output(out, "", Some(&error))?;
+                    Ok(MenuOutcome::Continue)
+                }
+            };
+        }
+        TuiAction::Tunnel => {
+            tunnel_submenu(out, path)?;
+            return Ok(MenuOutcome::Continue);
+        }
+        _ => {}
     }
     let (result, text) = capture_tui_action(path, action, tray);
     let error = result.err();
     show_tui_output(out, &text, error.as_deref())?;
-    Ok(true)
+    Ok(MenuOutcome::Continue)
 }
 
 /// Loop TUI layar penuh sampai pengguna memilih Keluar / `q` / Esc.
@@ -1819,12 +1887,14 @@ fn handle_menu_action<W: Write>(
 /// - `tray`: `true` bila CLI dijalankan dengan `--tray`.
 ///
 /// Returns:
-/// - `Ok(())` saat pengguna keluar.
+/// - `Ok(None)` saat pengguna memilih Keluar.
+/// - `Ok(Some(message))` saat pengguna memilih "Simpan di Tray" (pesan dicetak
+///   setelah terminal dipulihkan).
 /// - `Err(String)` bila terminal/IO gagal (terminal tetap dipulihkan guard).
 ///
 /// Side effects: aksi 1-4 memakai side effect perintah CLI yang sama (spawn
 /// aplikasi headless, HTTP ke control endpoint); TUI sendiri tidak membuka DB.
-fn tui_loop(path: &Path, tray: bool) -> Result<(), String> {
+fn tui_loop(path: &Path, tray: bool) -> Result<Option<String>, String> {
     let _guard = TerminalGuard::enter()?;
 
     // Panic di tengah raw mode tidak boleh meninggalkan terminal rusak.
@@ -1852,23 +1922,23 @@ fn tui_loop(path: &Path, tray: bool) -> Result<(), String> {
         }
 
         match map_key(key.code) {
-            TuiKey::Quit => return Ok(()),
+            TuiKey::Quit => return Ok(None),
             TuiKey::Up => selected = move_selection(selected, -1),
             TuiKey::Down => selected = move_selection(selected, 1),
             TuiKey::Refresh => state = refresh_tui_state(path),
             TuiKey::Ignored => {}
-            TuiKey::Enter => {
-                if !handle_menu_action(&mut out, path, selected, tray)? {
-                    return Ok(());
-                }
-                state = refresh_tui_state(path);
-            }
+            TuiKey::Enter => match handle_menu_action(&mut out, path, selected, tray)? {
+                MenuOutcome::Exit => return Ok(None),
+                MenuOutcome::KeepInTray(message) => return Ok(Some(message)),
+                MenuOutcome::Continue => state = refresh_tui_state(path),
+            },
             TuiKey::Select(index) => {
                 selected = index.min(MENU_ITEMS.len() - 1);
-                if !handle_menu_action(&mut out, path, selected, tray)? {
-                    return Ok(());
+                match handle_menu_action(&mut out, path, selected, tray)? {
+                    MenuOutcome::Exit => return Ok(None),
+                    MenuOutcome::KeepInTray(message) => return Ok(Some(message)),
+                    MenuOutcome::Continue => state = refresh_tui_state(path),
                 }
-                state = refresh_tui_state(path);
             }
         }
     }
@@ -1876,7 +1946,10 @@ fn tui_loop(path: &Path, tray: bool) -> Result<(), String> {
 
 /// Titik masuk TUI layar penuh.
 fn cmd_tui(path: &Path, tray: bool) -> Result<(), String> {
-    tui_loop(path, tray)
+    if let Some(message) = tui_loop(path, tray)? {
+        println!("{message}");
+    }
+    Ok(())
 }
 
 /// Titik masuk: parse argumen, jalankan perintah, keluar dengan kode 1 saat gagal.
@@ -2160,11 +2233,36 @@ mod tests {
         assert_eq!(parse_menu_choice("4"), TuiAction::Qr);
         assert_eq!(parse_menu_choice("5"), TuiAction::Exit);
         assert_eq!(parse_menu_choice("6"), TuiAction::Tunnel);
+        assert_eq!(parse_menu_choice("7"), TuiAction::KeepInTray);
         assert_eq!(parse_menu_choice("Q\n"), TuiAction::Exit);
         assert_eq!(parse_menu_choice("quit"), TuiAction::Exit);
         assert_eq!(parse_menu_choice(""), TuiAction::Invalid);
         assert_eq!(parse_menu_choice("9"), TuiAction::Invalid);
         assert_eq!(parse_menu_choice("start server"), TuiAction::Invalid);
+    }
+
+    #[test]
+    fn menu_lists_keep_in_tray_separately_from_exit() {
+        // Keluar tetap di 5; Simpan di Tray item baru di 7 dengan aksi berbeda.
+        assert_eq!(MENU_ITEMS[4], "Keluar");
+        assert!(MENU_ITEMS[6].contains("Simpan di Tray"));
+        assert_eq!(MENU_ACTIONS[4], TuiAction::Exit);
+        assert_eq!(MENU_ACTIONS[6], TuiAction::KeepInTray);
+        assert_ne!(MENU_ACTIONS[4], MENU_ACTIONS[6]);
+        assert!(TRAY_MESSAGE.contains("Host tetap berjalan di tray"));
+        assert!(TRAY_MESSAGE.contains("mikrokas-host"));
+    }
+
+    #[test]
+    fn keep_host_in_tray_reuses_live_endpoint_without_spawning() {
+        let path = temp_control_path("keep-tray-live");
+        let port = spawn_mock_control(1, 200, r#"{"running":true,"port":8080}"#);
+        write_control(&path, port);
+
+        let message = keep_host_in_tray(&path, false).unwrap();
+        assert_eq!(message, TRAY_MESSAGE);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
     #[test]
@@ -2405,17 +2503,19 @@ mod tests {
         assert_eq!(map_key(KeyCode::Char('4')), TuiKey::Select(3));
         assert_eq!(map_key(KeyCode::Char('5')), TuiKey::Quit);
         assert_eq!(map_key(KeyCode::Char('6')), TuiKey::Select(5));
+        assert_eq!(map_key(KeyCode::Char('7')), TuiKey::Select(6));
         assert_eq!(map_key(KeyCode::Char('x')), TuiKey::Ignored);
         assert_eq!(map_key(KeyCode::Tab), TuiKey::Ignored);
     }
 
     #[test]
     fn move_selection_wraps_both_directions() {
-        // Menu sekarang 6 item (Keluar di indeks 4, Tunnel di indeks 5).
+        // Menu sekarang 7 item (Keluar di indeks 4, Tunnel di 5, Simpan di Tray di 6).
         assert_eq!(move_selection(0, 1), 1);
         assert_eq!(move_selection(4, 1), 5);
-        assert_eq!(move_selection(5, 1), 0);
-        assert_eq!(move_selection(0, -1), 5);
+        assert_eq!(move_selection(5, 1), 6);
+        assert_eq!(move_selection(6, 1), 0);
+        assert_eq!(move_selection(0, -1), 6);
         assert_eq!(move_selection(2, -1), 1);
     }
 
@@ -2457,10 +2557,10 @@ mod tests {
     #[test]
     fn render_tui_frame_clamps_out_of_range_selection() {
         let frame = render_tui_frame(&TuiState::default(), 99);
-        // Seleksi di-clamp ke item terakhir (6 = Tunnel).
+        // Seleksi di-clamp ke item terakhir (7 = Simpan di Tray).
         assert!(frame
             .iter()
-            .any(|(line, highlight)| *highlight && line.contains("6) Tunnel")));
+            .any(|(line, highlight)| *highlight && line.contains("7) Simpan di Tray")));
     }
 
     #[test]

@@ -106,11 +106,156 @@ impl WsClientRegistry {
     }
 }
 
-fn publish_to_app(app: &tauri::AppHandle, event: LanEvent) {
+/// Kirim event ke bus LAN Server bila state tersedia.
+///
+/// Parameters:
+/// - `app`: AppHandle proses Host (state LAN Server hanya ada di desktop).
+/// - `event`: event yang akan dibroadcast ke seluruh klien WS.
+///
+/// Side effects:
+/// - Menerbitkan event ke `LanEventBus`; tidak melakukan apa pun bila LAN
+///   Server tidak aktif / state tidak terpasang (mis. mode standalone).
+pub fn publish_to_app(app: &tauri::AppHandle, event: LanEvent) {
     use tauri::Manager;
     if let Some(state) = app.try_state::<crate::lan_server::LanServerState>() {
         state.bus.publish(event);
     }
+}
+
+/// Payload standar event katalog/produk.
+///
+/// Parameters:
+/// - `produk_id`: id produk yang berubah (None untuk event katalog global).
+/// - `nama`: nama produk (opsional, untuk tampilan/log klien).
+///
+/// Returns:
+/// - JSON `{ produk_id, nama, source_device_id: "server-local" }`.
+///
+/// Side effects: tidak ada (murni); dipakai `try_emit_product_event` dan unit test.
+pub fn product_event_payload(produk_id: Option<i64>, nama: Option<&str>) -> serde_json::Value {
+    json!({
+        "produk_id": produk_id,
+        "nama": nama,
+        "source_device_id": "server-local",
+    })
+}
+
+/// Terbitkan event perubahan produk/katalog ke seluruh klien WS.
+///
+/// Parameters:
+/// - `event_type`: mis. `product.created`, `product.updated`, `product.deleted`,
+///   `catalog.updated`.
+/// - `produk_id`: id produk terkait (opsional).
+/// - `nama`: nama produk terkait (opsional).
+///
+/// Side effects:
+/// - Menerbitkan satu event ke bus LAN Server bila state tersedia.
+pub fn try_emit_product_event(
+    app: &tauri::AppHandle,
+    event_type: &str,
+    produk_id: Option<i64>,
+    nama: Option<&str>,
+) {
+    publish_to_app(
+        app,
+        LanEvent::new(event_type, product_event_payload(produk_id, nama)),
+    );
+}
+
+/// Terbitkan event `catalog.updated` (import massal / perubahan katalog luas).
+///
+/// Parameters:
+/// - `reason`: alasan singkat, mis. `"import"` atau `"purchase"`.
+///
+/// Side effects:
+/// - Menerbitkan satu event `catalog.updated` ke bus LAN Server bila tersedia.
+pub fn try_emit_catalog_updated(app: &tauri::AppHandle, reason: &str) {
+    publish_to_app(
+        app,
+        LanEvent::new(
+            "catalog.updated",
+            json!({
+                "reason": reason,
+                "source_device_id": "server-local",
+            }),
+        ),
+    );
+}
+
+/// Terbitkan event `stock.updated` untuk produk yang stoknya berubah.
+///
+/// Parameters:
+/// - `produk_ids`: daftar id produk yang terdampak (duplikat diabaikan).
+///
+/// Returns: tidak ada.
+///
+/// Side effects:
+/// - Membaca tabel `produk` (SELECT singkat) lalu menerbitkan satu event per
+///   produk yang ditemukan; lock DB dilepas sebelum publish.
+pub fn try_emit_stock_updated(app: &tauri::AppHandle, produk_ids: &[i64]) {
+    use tauri::Manager;
+    let Some(state) = app.try_state::<crate::db::DbState>() else {
+        return;
+    };
+    let mut events = Vec::new();
+    let mut seen: Vec<i64> = Vec::new();
+    {
+        let Ok(conn) = state.0.lock() else {
+            return;
+        };
+        for produk_id in produk_ids {
+            if seen.contains(produk_id) {
+                continue;
+            }
+            seen.push(*produk_id);
+            if let Ok((id, nama, stok, stok_minimum)) = conn.query_row(
+                "SELECT id, nama, stok, COALESCE(stok_minimum,0) FROM produk WHERE id = ?1",
+                rusqlite::params![produk_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            ) {
+                events.push(json!({
+                    "produk_id": id,
+                    "nama": nama,
+                    "stok": stok,
+                    "stok_minimum": stok_minimum,
+                    "status": if stok <= 0 { "habis" } else if stok <= stok_minimum { "menipis" } else { "aman" },
+                    "source_device_id": "server-local",
+                }));
+            }
+        }
+    }
+    for data in events {
+        publish_to_app(app, LanEvent::new("stock.updated", data));
+    }
+}
+
+/// Terbitkan event perubahan transaksi (created/updated/deleted) dari Host.
+///
+/// Parameters:
+/// - `event_type`: mis. `transaction.created`, `transaction.updated`,
+///   `transaction.deleted`.
+/// - `data`: payload tambahan (mis. `transaksi_id`, `total`).
+///
+/// Side effects:
+/// - Menerbitkan satu event ke bus LAN Server bila state tersedia.
+pub fn try_emit_transaction_event(
+    app: &tauri::AppHandle,
+    event_type: &str,
+    mut data: serde_json::Value,
+) {
+    if let Some(object) = data.as_object_mut() {
+        object
+            .entry("source_device_id".to_string())
+            .or_insert_with(|| json!("server-local"));
+    }
+    publish_to_app(app, LanEvent::new(event_type, data));
 }
 
 /// Produk yang stoknya menyentuh `<= stok_minimum` (termasuk negatif) setelah transaksi.
@@ -185,3 +330,31 @@ pub fn try_emit_local_transaction(
     }
 }
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bus broadcast harus meneruskan event ke subscriber aktif.
+    #[test]
+    fn event_bus_publishes_to_subscribers() {
+        let bus = LanEventBus::new();
+        let mut rx = bus.subscribe();
+        bus.publish(LanEvent::new("product.updated", product_event_payload(Some(7), Some("Kopi"))));
+        let event = rx.try_recv().expect("event harus diterima");
+        assert_eq!(event.event_type, "product.updated");
+        assert_eq!(event.data["produk_id"], 7);
+        assert_eq!(event.data["nama"], "Kopi");
+        assert_eq!(event.data["source_device_id"], "server-local");
+    }
+
+    /// Serialisasi memakai field `type` sesuai kontrak klien.
+    #[test]
+    fn lan_event_serializes_type_field() {
+        let event = LanEvent::new("catalog.updated", json!({"reason": "import"}));
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "catalog.updated");
+        assert_eq!(value["data"]["reason"], "import");
+    }
+}

@@ -49,6 +49,8 @@ export default function Transaksi() {
   const [produkPage, setProdukPage] = useState(0);
   const [produkHasMore, setProdukHasMore] = useState(true);
   const [produkLoading, setProdukLoading] = useState(false);
+  // Penghitung refresh realtime LAN: naik saat event Host masuk.
+  const [lanRefreshTick, setLanRefreshTick] = useState(0);
   const PAGE_SIZE = 50;
   const gridRef = useRef(null);
   const searchInputRef = useRef(null);
@@ -181,7 +183,7 @@ export default function Transaksi() {
     }
   }, [produkPage, produkHasMore, produkLoading, debouncedSearch]);
 
-  // Reset pagination saat search berubah
+  // Reset pagination saat search berubah atau event realtime Host masuk.
   useEffect(() => {
     const requestId = ++searchRequestRef.current;
     (async () => {
@@ -193,7 +195,14 @@ export default function Transaksi() {
         if (!cancelledRef.current && requestId === searchRequestRef.current) { setProduk(filtered); setProdukPage(0); setProdukHasMore(filtered.length >= PAGE_SIZE); }
       } catch (e) { if (requestId === searchRequestRef.current) log(`gagal search: ${String(e).slice(0, 100)}`); }
     })();
-  }, [debouncedSearch]);
+  }, [debouncedSearch, lanRefreshTick]);
+
+  // Dengarkan refresh realtime LAN (produk/harga/stok berubah di Host).
+  useEffect(() => {
+    const onLanData = () => setLanRefreshTick((n) => n + 1);
+    window.addEventListener("lan-data-updated", onLanData);
+    return () => window.removeEventListener("lan-data-updated", onLanData);
+  }, []);
 
   // IntersectionObserver untuk infinite scroll
   useEffect(() => {

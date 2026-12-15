@@ -25,8 +25,9 @@ const isEditable = (date) =>
 /**
  * Riwayat penjualan: filter tanggal, buka detail, edit stok atomik via Rust.
  */
-export default function Riwayat() {
+export default function Riwayat({ runtimeConfig }) {
   const { addToast } = useToast();
+  const isClientPc = runtimeConfig?.mode === "client_pc";
   const navigate = useNavigate();
   const [dari, setDari] = useState(today);
   const [sampai, setSampai] = useState(today);
@@ -42,30 +43,51 @@ export default function Riwayat() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [sales, products, tokoData, stats] = await Promise.all([
-        invoke("list_transaksi", {
-          tipe: "penjualan",
-          dariTanggal: dari,
-          sampaiTanggal: sampai,
-          limit: 100,
-        }),
-        invoke("list_produk", { onlyActive: true, limit: 50 }),
-        invoke("get_toko").catch(() => null),
-        invoke("get_transaksi_penjualan_stats", { dari, sampai }).catch(() => null),
-      ]);
-      setList(sales);
-      setProduk(products);
-      setToko(tokoData);
-      if (stats) setHeaderStats({ jumlah: Number(stats.jumlah || 0), total_omzet: Number(stats.total_omzet || 0) });
+      if (isClientPc) {
+        // Client PC: riwayat & statistik berasal dari Host (DB Host sumber tunggal).
+        const [payload, products, tokoData] = await Promise.all([
+          invoke("fetch_client_sales_riwayat", { dari, sampai, limit: 100 }),
+          invoke("list_produk", { onlyActive: true, limit: 50 }),
+          invoke("get_toko").catch(() => null),
+        ]);
+        setList(Array.isArray(payload?.items) ? payload.items : []);
+        setProduk(products);
+        setToko(tokoData);
+        const stats = payload?.stats || {};
+        setHeaderStats({ jumlah: Number(stats.jumlah || 0), total_omzet: Number(stats.total_omzet || 0) });
+      } else {
+        const [sales, products, tokoData, stats] = await Promise.all([
+          invoke("list_transaksi", {
+            tipe: "penjualan",
+            dariTanggal: dari,
+            sampaiTanggal: sampai,
+            limit: 100,
+          }),
+          invoke("list_produk", { onlyActive: true, limit: 50 }),
+          invoke("get_toko").catch(() => null),
+          invoke("get_transaksi_penjualan_stats", { dari, sampai }).catch(() => null),
+        ]);
+        setList(sales);
+        setProduk(products);
+        setToko(tokoData);
+        if (stats) setHeaderStats({ jumlah: Number(stats.jumlah || 0), total_omzet: Number(stats.total_omzet || 0) });
+      }
     } catch (e) {
       addToast(`Gagal memuat riwayat: ${e}`, "error");
     } finally {
       setLoading(false);
     }
-  }, [addToast, dari, sampai]);
+  }, [addToast, dari, sampai, isClientPc]);
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  // Realtime LAN: muat ulang riwayat saat transaksi/produk Host berubah.
+  useEffect(() => {
+    const onLanData = () => { void load(); };
+    window.addEventListener("lan-data-updated", onLanData);
+    return () => window.removeEventListener("lan-data-updated", onLanData);
   }, [load]);
 
   // Escape closes the editor only when stock changes are not being saved.
@@ -85,7 +107,9 @@ export default function Riwayat() {
 
   const openEditor = async (id) => {
     try {
-      const data = await invoke("get_transaksi_detail", { id });
+      const data = isClientPc
+        ? await invoke("fetch_client_transaction_detail", { transaksiId: id })
+        : await invoke("get_transaksi_detail", { id });
       setDetail(data);
       setQuery("");
     } catch (e) {
@@ -239,10 +263,10 @@ export default function Riwayat() {
       key: "edit",
       label: "Status",
       render: (t) =>
-        isEditable(t.created_at) ? (
+        !isClientPc && isEditable(t.created_at) ? (
           <StatusBadge label="Bisa diedit" tone="primary" />
         ) : (
-          <StatusBadge label="Terkunci" tone="neutral" />
+          <StatusBadge label={isClientPc ? "Dari Host" : "Terkunci"} tone="neutral" />
         ),
     },
     {
@@ -332,10 +356,12 @@ export default function Riwayat() {
               </div>
             </div>
 
-            {!isEditable(detail.header.created_at) ? (
+            {isClientPc || !isEditable(detail.header.created_at) ? (
               <>
                 <p className="text-body-md" style={{ color: "var(--color-expense-red)", marginBottom: "0.75rem" }}>
-                  Transaksi lebih dari 2 hari hanya dapat dilihat.
+                  {isClientPc
+                    ? "Transaksi berasal dari Host dan hanya dapat dilihat di Client PC."
+                    : "Transaksi lebih dari 2 hari hanya dapat dilihat."}
                 </p>
                 {detail.items.map((item) => (
                   <div

@@ -4,10 +4,34 @@ use crate::models::transaksi::{
     ItemInput, Transaksi, TransaksiDetail, TransaksiItemDetail, TransaksiResult,
     UpdatePenjualanInput,
 };
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use tauri::State;
+use tauri::{AppHandle, State};
+
+/// Terbitkan event transaksi ke bus LAN Server (no-op di Android/standalone).
+fn emit_transaction_event(app: &AppHandle, event_type: &str, data: serde_json::Value) {
+    #[cfg(not(target_os = "android"))]
+    crate::lan_server::events::try_emit_transaction_event(app, event_type, data);
+    #[cfg(target_os = "android")]
+    let _ = (app, event_type, data);
+}
+
+/// Terbitkan event `stock.updated` untuk produk yang stoknya berubah.
+fn emit_stock_updated(app: &AppHandle, produk_ids: &[i64]) {
+    #[cfg(not(target_os = "android"))]
+    crate::lan_server::events::try_emit_stock_updated(app, produk_ids);
+    #[cfg(target_os = "android")]
+    let _ = (app, produk_ids);
+}
+
+/// Terbitkan event `catalog.updated` untuk perubahan katalog luas.
+fn emit_catalog_updated(app: &AppHandle, reason: &str) {
+    #[cfg(not(target_os = "android"))]
+    crate::lan_server::events::try_emit_catalog_updated(app, reason);
+    #[cfg(target_os = "android")]
+    let _ = (app, reason);
+}
 
 /// Aturan satuan majemuk dari kolom produk.satuan_multi (JSON).
 #[derive(Debug, Deserialize)]
@@ -358,6 +382,7 @@ pub fn buat_transaksi_penjualan(
 
 #[tauri::command]
 pub fn buat_transaksi_pembelian(
+    app: AppHandle,
     state: State<DbState>,
     auth: State<AuthState>,
     items: Vec<ItemInput>,
@@ -367,6 +392,7 @@ pub fn buat_transaksi_pembelian(
     jatuh_tempo: Option<String>,
 ) -> Result<TransaksiResult, String> {
     require_authenticated(&auth)?;
+    let produk_ids: Vec<i64> = items.iter().map(|item| item.produk_id).collect();
     let mut conn = state.0.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
@@ -465,23 +491,48 @@ pub fn buat_transaksi_pembelian(
     }
 
     tx.commit().map_err(|e| e.to_string())?;
+    drop(conn);
+    emit_transaction_event(
+        &app,
+        "transaction.created",
+        serde_json::json!({
+            "transaksi_id": transaksi_id,
+            "tipe": "pembelian",
+            "total": total,
+            "metode_bayar": "pembelian",
+        }),
+    );
+    emit_stock_updated(&app, &produk_ids);
+    emit_catalog_updated(&app, "purchase");
     Ok(TransaksiResult {
         transaksi_id,
         total,
     })
 }
 
-#[tauri::command]
-pub fn list_transaksi(
-    state: State<DbState>,
-    tipe: Option<String>,
-    dari_tanggal: Option<String>,
-    sampai_tanggal: Option<String>,
+/// Query daftar transaksi murni dari koneksi SQLite (dipakai command lokal & endpoint Host).
+///
+/// Parameters:
+/// - `conn`: koneksi SQLite.
+/// - `tipe`: filter `penjualan`/`pembelian` (opsional).
+/// - `dari_tanggal`/`sampai_tanggal`: rentang tanggal `YYYY-MM-DD` inklusif.
+/// - `limit`/`offset`: pagination (default limit 50).
+///
+/// Returns:
+/// - `Ok(Vec<Transaksi>)` terurut tanggal DESC, id DESC.
+/// - `Err(String)` bila query gagal.
+///
+/// Side effects:
+/// - Memastikan kolom `transaksi.sales_id` ada (ALTER TABLE idempotent); hanya SELECT.
+pub(crate) fn list_transaksi_with_conn(
+    conn: &Connection,
+    tipe: Option<&str>,
+    dari_tanggal: Option<&str>,
+    sampai_tanggal: Option<&str>,
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<Vec<Transaksi>, String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
-    crate::db::ensure_column(&conn, "transaksi", "sales_id", "INTEGER REFERENCES sales(id) ON DELETE SET NULL");
+    crate::db::ensure_column(conn, "transaksi", "sales_id", "INTEGER REFERENCES sales(id) ON DELETE SET NULL");
     let mut sql = String::from(
         "WITH RankedTransaksi AS ( \
            SELECT id, ROW_NUMBER() OVER (PARTITION BY strftime('%Y-%m', tanggal) ORDER BY id ASC) as no_nota \
@@ -502,17 +553,17 @@ pub fn list_transaksi(
     let mut params_list: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
     let mut idx = 0;
 
-    if let Some(ref t) = tipe {
+    if let Some(t) = tipe {
         idx += 1;
         sql.push_str(&format!(" AND t.tipe = ?{}", idx));
-        params_list.push(Box::new(t.clone()));
+        params_list.push(Box::new(t.to_string()));
     }
-    if let Some(ref d) = dari_tanggal {
+    if let Some(d) = dari_tanggal {
         idx += 1;
         sql.push_str(&format!(" AND t.tanggal >= ?{}", idx));
-        params_list.push(Box::new(d.clone()));
+        params_list.push(Box::new(d.to_string()));
     }
-    if let Some(ref d) = sampai_tanggal {
+    if let Some(d) = sampai_tanggal {
         idx += 1;
         sql.push_str(&format!(" AND t.tanggal <= ?{}", idx));
         params_list.push(Box::new(format!("{} 23:59:59", d)));
@@ -558,6 +609,26 @@ pub fn list_transaksi(
         result.push(row.map_err(|e| e.to_string())?);
     }
     Ok(result)
+}
+
+#[tauri::command]
+pub fn list_transaksi(
+    state: State<DbState>,
+    tipe: Option<String>,
+    dari_tanggal: Option<String>,
+    sampai_tanggal: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<Transaksi>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    list_transaksi_with_conn(
+        &conn,
+        tipe.as_deref(),
+        dari_tanggal.as_deref(),
+        sampai_tanggal.as_deref(),
+        limit,
+        offset,
+    )
 }
 
 /// Satu baris daftar penjualan sales untuk audit kasir dan perhitungan komisi.
@@ -812,6 +883,7 @@ pub fn get_transaksi_detail(state: State<DbState>, id: i64) -> Result<TransaksiD
 /// Hanya boleh untuk transaksi yang dibuat dalam 2 hari terakhir.
 #[tauri::command]
 pub fn edit_transaksi_penjualan(
+    app: AppHandle,
     state: State<DbState>,
     auth: State<AuthState>,
     id: i64,
@@ -927,6 +999,15 @@ pub fn edit_transaksi_penjualan(
     .map_err(|e| e.to_string())?;
 
     tx.commit().map_err(|e| e.to_string())?;
+    let mut affected_ids: Vec<i64> = old_items.keys().copied().collect();
+    affected_ids.extend(new_stoks.keys().copied());
+    drop(conn);
+    emit_transaction_event(
+        &app,
+        "transaction.updated",
+        serde_json::json!({ "transaksi_id": id, "total": total }),
+    );
+    emit_stock_updated(&app, &affected_ids);
     Ok(TransaksiResult {
         transaksi_id: id,
         total,
@@ -935,7 +1016,12 @@ pub fn edit_transaksi_penjualan(
 
 /// Hapus transaksi penjualan & kembalikan stok. Batas 2 hari.
 #[tauri::command]
-pub fn delete_transaksi_penjualan(state: State<DbState>, auth: State<AuthState>, id: i64) -> Result<(), String> {
+pub fn delete_transaksi_penjualan(
+    app: AppHandle,
+    state: State<DbState>,
+    auth: State<AuthState>,
+    id: i64,
+) -> Result<(), String> {
     require_authenticated(&auth)?;
     let mut conn = state.0.lock().map_err(|e| e.to_string())?;
 
@@ -958,6 +1044,7 @@ pub fn delete_transaksi_penjualan(state: State<DbState>, auth: State<AuthState>,
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
     // Kembalikan stok
+    let mut affected_ids: Vec<i64> = Vec::new();
     {
         let mut stmt = tx
             .prepare("SELECT produk_id, qty FROM transaksi_item WHERE transaksi_id = ?1")
@@ -969,6 +1056,7 @@ pub fn delete_transaksi_penjualan(state: State<DbState>, auth: State<AuthState>,
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (pid, qty) = row.map_err(|e| e.to_string())?;
+            affected_ids.push(pid);
             tx.execute(
                 "UPDATE produk SET stok = stok + ?1, updated_at = datetime('now') WHERE id = ?2",
                 params![qty, pid],
@@ -987,6 +1075,13 @@ pub fn delete_transaksi_penjualan(state: State<DbState>, auth: State<AuthState>,
         .map_err(|e| e.to_string())?;
 
     tx.commit().map_err(|e| e.to_string())?;
+    drop(conn);
+    emit_transaction_event(
+        &app,
+        "transaction.deleted",
+        serde_json::json!({ "transaksi_id": id }),
+    );
+    emit_stock_updated(&app, &affected_ids);
     Ok(())
 }
 
