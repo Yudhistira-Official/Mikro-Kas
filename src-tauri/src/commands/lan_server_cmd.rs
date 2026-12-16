@@ -953,10 +953,9 @@ pub fn stop_lan_server(app: AppHandle, auth: State<AuthState>) -> Result<LanServ
     require_admin_when_logged_in(auth.inner())?;
     #[cfg(not(target_os = "android"))]
     {
-        crate::lan_server::stop_lan_server(&app);
-        // Menyalakan/mematikan Server juga mematikan tunnel aktif agar tidak
-        // ada cloudflared yang meneruskan ke port yang sudah tertutup.
-        crate::lan_server::tunnel::stop_tunnel(&app);
+        // Stop eksplisit pengguna: bersihkan juga proses MikroKas yatim di port
+        // server agar port benar-benar bebas untuk start berikutnya.
+        let _terminated = crate::lan_server::stop_lan_server_thorough(&app);
     }
     Ok(build_status(&app))
 }
@@ -1467,11 +1466,16 @@ fn generate_pairing_qr_desktop(
     db::ensure_runtime_config(&conn);
     // Identitas server wajib ada agar klien bisa memverifikasi server yang benar.
     let server_id = db::ensure_server_instance_id(&conn)?;
-    let port: i64 = conn
+    let configured_port: i64 = conn
         .query_row("SELECT server_port FROM app_runtime_config WHERE id = 1", [], |row| {
             row.get(0)
         })
         .unwrap_or(8080);
+    // Port aktif yang sedang berjalan menang atas DB: setelah fallback port,
+    // QR/health_url/endpoints wajib menunjuk listener yang benar-benar hidup.
+    let port: i64 = running_port(app)
+        .map(i64::from)
+        .unwrap_or(configured_port);
 
     let (pairing_token, expires_at) = crate::lan_server::auth::create_pairing_token(
         &conn,
@@ -1558,7 +1562,11 @@ pub fn generate_pairing_qr_control(app: &AppHandle) -> Result<PairingQrResponse,
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     // Read-only: CLI tidak boleh menyiapkan identitas server sendiri.
     let server_id = read_server_instance_id(&conn)?;
-    let port = read_server_port(&conn);
+    let configured_port = read_server_port(&conn);
+    // Utamakan port server yang benar-benar berjalan (mis. hasil fallback port).
+    let port: i64 = running_port(app)
+        .map(i64::from)
+        .unwrap_or(configured_port);
     let (pairing_token, expires_at) = crate::lan_server::auth::create_pairing_token(
         &conn,
         None,

@@ -868,6 +868,17 @@ fn cmd_stop<W: Write>(out: &mut W, path: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("gagal menulis output: {e}"))?;
 
+    // Proses MikroKas yatim yang ikut dibersihkan (bila ada) ditampilkan jelas.
+    let terminated = terminated_descriptions(&value);
+    if !terminated.is_empty() {
+        writeln!(
+            out,
+            "Proses MikroKas di port dibersihkan: {}",
+            terminated.join(", ")
+        )
+        .map_err(|e| format!("gagal menulis output: {e}"))?;
+    }
+
     // Status terbaru bersifat informatif; kegagalan di sini tidak fatal.
     if let Ok(response) = http_request(control.port, "GET", "/status", &control.token) {
         if let Ok(status) = json_body(&response) {
@@ -875,6 +886,28 @@ fn cmd_stop<W: Write>(out: &mut W, path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Ambil daftar deskripsi proses dari field `terminated` respons `/stop`.
+///
+/// Parameters:
+/// - `value`: body JSON respons `POST /stop`.
+///
+/// Returns:
+/// - `Vec<String>` deskripsi proses (kosong bila field tidak ada/bukan array).
+///
+/// Side effects: tidak ada (murni).
+fn terminated_descriptions(value: &Value) -> Vec<String> {
+    value
+        .get("terminated")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `status`: cetak status server; `--json` mencetak body mentah.
@@ -2801,5 +2834,25 @@ mod tests {
         // Pola scan tetap sama: blok setengah + warna ANSI.
         assert!(compact.contains('▄'));
         assert!(compact.contains("\u{1b}["));
+    }
+
+    #[test]
+    fn stop_response_terminated_descriptions_are_extracted() {
+        let with_terminated = serde_json::json!({
+            "running": false,
+            "terminated": ["mikrokas.exe (PID 1234, port 25567)", "mikrokas-host (PID 99, port 25568)"]
+        });
+        assert_eq!(
+            terminated_descriptions(&with_terminated),
+            vec![
+                "mikrokas.exe (PID 1234, port 25567)".to_string(),
+                "mikrokas-host (PID 99, port 25568)".to_string()
+            ]
+        );
+        // Respons lama/tanpa field: kosong, bukan error.
+        let without = serde_json::json!({ "running": false });
+        assert!(terminated_descriptions(&without).is_empty());
+        let invalid = serde_json::json!({ "running": false, "terminated": "bukan-array" });
+        assert!(terminated_descriptions(&invalid).is_empty());
     }
 }

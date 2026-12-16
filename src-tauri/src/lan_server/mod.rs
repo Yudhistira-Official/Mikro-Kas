@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod events;
+pub mod port_cleanup;
 pub mod routes;
 #[cfg(not(target_os = "android"))]
 pub mod tunnel;
@@ -214,6 +215,10 @@ struct RunningServer {
 #[derive(Default)]
 pub struct LanServerHandle {
     inner: Mutex<Option<RunningServer>>,
+    /// Port yang gagal di-bind karena sudah dipakai (AddrInUse) pada start
+    /// terakhir. Disimpan agar stop eksplisit ikut membersihkan proses
+    /// MikroKas yatim di port konflik walau server sudah fallback ke port lain.
+    conflict_ports: Mutex<Vec<u16>>,
 }
 
 impl LanServerHandle {
@@ -222,6 +227,29 @@ impl LanServerHandle {
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().map(|run| run.port))
+    }
+
+    /// Port konflik yang diingat dari percobaan start terakhir (salinan).
+    pub fn conflict_ports(&self) -> Vec<u16> {
+        self.conflict_ports
+            .lock()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Simpan daftar port konflik dari percobaan start terakhir.
+    pub fn set_conflict_ports(&self, ports: Vec<u16>) {
+        if let Ok(mut guard) = self.conflict_ports.lock() {
+            *guard = ports;
+        }
+    }
+
+    /// Kosongkan daftar port konflik (dipanggil saat stop).
+    pub fn clear_conflict_ports(&self) {
+        if let Ok(mut guard) = self.conflict_ports.lock() {
+            guard.clear();
+        }
     }
 }
 
@@ -567,11 +595,162 @@ pub(crate) fn validate_server_start_preconditions(conn: &Connection) -> Result<(
     }
 }
 
+/// Batas maksimum percobaan port fallback saat port diminta sudah dipakai.
+pub const MAX_PORT_FALLBACK_ATTEMPTS: u16 = 50;
+
+/// True bila error bind berarti alamat/port sudah dipakai proses lain.
+///
+/// Parameters:
+/// - `err`: error dari `TcpListener::bind`.
+///
+/// Returns:
+/// - `true` untuk `ErrorKind::AddrInUse` atau kode OS 10048 (Windows),
+///   98 (Linux), 48 (macOS/BSD).
+///
+/// Side effects: tidak ada (murni).
+pub(crate) fn is_addr_in_use_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::AddrInUse {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(10048) | Some(98) | Some(48))
+}
+
+/// Susun daftar port kandidat berurutan mulai `requested` sampai batas 65535.
+///
+/// Parameters:
+/// - `requested`: port yang diminta pengguna/konfigurasi.
+/// - `max_attempts`: jumlah maksimum kandidat (minimal 1).
+///
+/// Returns:
+/// - `Vec<u16>` berisi `requested`, `requested + 1`, ... tanpa melewati 65535.
+///
+/// Side effects: tidak ada (murni).
+pub(crate) fn port_fallback_candidates(requested: u16, max_attempts: u16) -> Vec<u16> {
+    let attempts = max_attempts.max(1);
+    let mut candidates = Vec::with_capacity(attempts as usize);
+    let mut port = requested;
+    loop {
+        candidates.push(port);
+        if candidates.len() >= attempts as usize || port == u16::MAX {
+            break;
+        }
+        port += 1;
+    }
+    candidates
+}
+
+/// Bind TCP listener pada `host`, mencoba port berikutnya bila port terpakai.
+///
+/// Parameters:
+/// - `host`: alamat IP untuk bind (`0.0.0.0` di server produksi).
+/// - `requested`: port yang diminta.
+/// - `max_attempts`: jumlah percobaan berurutan (mis. 50).
+///
+/// Returns:
+/// - `Ok((listener, actual_port))` pada port pertama yang berhasil di-bind.
+/// - `Err(String)` untuk error selain address-in-use, atau bila seluruh
+///   kandidat pada rentang gagal (pesan memuat rentang + error OS terakhir).
+///
+/// Side effects: membuka satu socket TCP dan memegangnya pada listener hasil.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bind_listener_with_fallback(
+    host: IpAddr,
+    requested: u16,
+    max_attempts: u16,
+) -> Result<(TcpListener, u16), String> {
+    bind_listener_with_fallback_detailed(host, requested, max_attempts).0
+}
+
+/// Varian [`bind_listener_with_fallback`] yang juga melaporkan port konflik.
+///
+/// Parameters:
+/// - sama dengan [`bind_listener_with_fallback`].
+///
+/// Returns:
+/// - `(result, conflict_ports)`: hasil bind (Ok/Err) dan daftar port yang
+///   gagal karena `AddrInUse` selama percobaan. Saat error non-AddrInUse,
+///   port yang gagal tetap dimasukkan bila daftar konflik kosong? Tidak —
+///   daftar konflik hanya berisi port yang benar-benar terpakai; pemanggil
+///   dapat menambahkan port permintaan sendiri saat start gagal.
+///
+/// Side effects: sama dengan [`bind_listener_with_fallback`].
+pub(crate) fn bind_listener_with_fallback_detailed(
+    host: IpAddr,
+    requested: u16,
+    max_attempts: u16,
+) -> (Result<(TcpListener, u16), String>, Vec<u16>) {
+    let candidates = port_fallback_candidates(requested, max_attempts);
+    let first = *candidates.first().unwrap_or(&requested);
+    let last = *candidates.last().unwrap_or(&requested);
+    let mut conflicts: Vec<u16> = Vec::new();
+    let mut last_in_use_error: Option<(u16, std::io::Error)> = None;
+
+    for candidate in candidates {
+        match TcpListener::bind((host, candidate)) {
+            Ok(listener) => return (Ok((listener, candidate)), conflicts),
+            Err(err) if is_addr_in_use_error(&err) => {
+                if !conflicts.contains(&candidate) {
+                    conflicts.push(candidate);
+                }
+                last_in_use_error = Some((candidate, err));
+            }
+            Err(err) => {
+                return (
+                    Err(format!("Gagal membuka port {candidate}: {err}")),
+                    conflicts,
+                );
+            }
+        }
+    }
+
+    let (last_port, last_err) = match last_in_use_error {
+        Some((port, err)) => (port, err.to_string()),
+        None => (last, "port tidak tersedia".to_string()),
+    };
+    (
+        Err(format!(
+            "Gagal membuka port pada rentang {first}-{last} (port {last_port} terakhir gagal): {last_err}"
+        )),
+        conflicts,
+    )
+}
+
+/// Susun daftar port unik untuk stop thorough: aktif + konfigurasi + konflik.
+///
+/// Parameters:
+/// - `running`: port server yang sedang berjalan di proses ini (bila ada).
+/// - `configured`: port dari `app_runtime_config.server_port` (bila ada).
+/// - `conflicts`: port yang tercatat gagal karena AddrInUse saat start.
+///
+/// Returns:
+/// - `Vec<u16>` unik berurutan (running, configured, lalu conflicts), tanpa 0.
+///
+/// Side effects: tidak ada (murni); dipakai stop_lan_server_thorough & unit test.
+pub(crate) fn collect_stop_ports(
+    running: Option<u16>,
+    configured: Option<u16>,
+    conflicts: &[u16],
+) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for port in running
+        .into_iter()
+        .chain(configured)
+        .chain(conflicts.iter().copied())
+    {
+        if port > 0 && !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    ports
+}
+
 /// Mulai Axum server di thread + runtime Tokio terpisah. Idempotent.
 ///
 /// Side effects:
 /// - Membuka port TCP dan menjalankan thread server.
 /// - Menyimpan/membersihkan `LanServerState.last_lan_error`.
+/// - Bila fallback memakai port berbeda, menyimpan port aktual ke
+///   `app_runtime_config.server_port` (best-effort) agar boot/tray/QR setuju.
 pub fn start_lan_server(app: &AppHandle, port: u16) -> Result<u16, String> {
     let handle = app.state::<LanServerHandle>();
     let mut guard = handle.inner.lock().map_err(|e| e.to_string())?;
@@ -593,10 +772,23 @@ pub fn start_lan_server(app: &AppHandle, port: u16) -> Result<u16, String> {
         return Err(err);
     }
 
-    let std_listener = match TcpListener::bind(("0.0.0.0", port)) {
-        Ok(listener) => listener,
-        Err(e) => {
-            let err = format!("Gagal membuka port {port}: {e}");
+    let (bind_result, conflict_ports) = bind_listener_with_fallback_detailed(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        port,
+        MAX_PORT_FALLBACK_ATTEMPTS,
+    );
+    // Simpan port konflik walau start gagal: stop thorough tetap bisa
+    // membersihkan proses MikroKas yatim yang memegang port lama.
+    let remembered = if conflict_ports.is_empty() && bind_result.is_err() {
+        vec![port]
+    } else {
+        conflict_ports
+    };
+    handle.set_conflict_ports(remembered);
+
+    let (std_listener, _bind_port) = match bind_result {
+        Ok(result) => result,
+        Err(err) => {
             state.set_last_error(Some(err.clone()));
             return Err(err);
         }
@@ -614,6 +806,21 @@ pub fn start_lan_server(app: &AppHandle, port: u16) -> Result<u16, String> {
             return Err(err);
         }
     };
+
+    // Port fallback harus dipersist agar boot/tray/setup/control/QR/restart
+    // semuanya memakai port yang benar-benar aktif. Best-effort: jangan gagalkan
+    // server yang sudah ter-bind hanya karena DB sedang tidak bisa ditulis.
+    if actual_port != port {
+        if let Some(db) = app.try_state::<DbState>() {
+            if let Ok(conn) = db.0.lock() {
+                let _ = conn.execute(
+                    "UPDATE app_runtime_config SET server_port = ?1, updated_at = datetime('now')
+                     WHERE id = 1",
+                    rusqlite::params![actual_port as i64],
+                );
+            }
+        }
+    }
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let router = routes::build_router(state.clone());
@@ -686,6 +893,9 @@ pub fn stop_lan_server(app: &AppHandle) -> bool {
         Some(handle) => handle,
         None => return false,
     };
+    // Stop selalu mengosongkan ingatan port konflik (dipakai stop thorough
+    // sebelum memanggil fungsi ini).
+    handle.clear_conflict_ports();
     let mut guard = match handle.inner.lock() {
         Ok(guard) => guard,
         Err(_) => return false,
@@ -698,4 +908,43 @@ pub fn stop_lan_server(app: &AppHandle) -> bool {
     } else {
         false
     }
+}
+
+/// Hentikan server + tunnel lalu bersihkan proses MikroKas yatim di port terkait.
+///
+/// Parameters:
+/// - `app`: handle aplikasi.
+///
+/// Returns:
+/// - `Vec<String>` deskripsi proses MikroKas lain yang dihentikan paksa
+///   (kosong bila tidak ada orphan atau proses non-MikroKas).
+///
+/// Side effects:
+/// - Menghentikan server in-process dan child cloudflared.
+/// - Mematikan proses MikroKas lain yang LISTEN pada port aktif/terkonfigurasi
+///   (proses non-MikroKas tidak pernah disentuh).
+pub fn stop_lan_server_thorough(app: &AppHandle) -> Vec<String> {
+    let mut running: Option<u16> = None;
+    let mut conflicts: Vec<u16> = Vec::new();
+    if let Some(handle) = app.try_state::<LanServerHandle>() {
+        running = handle.running_port();
+        conflicts = handle.conflict_ports();
+    }
+    let configured: Option<u16> = app.try_state::<DbState>().and_then(|state| {
+        let conn = state.0.lock().ok()?;
+        let value: Option<i64> = conn
+            .query_row(
+                "SELECT server_port FROM app_runtime_config WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        value.and_then(|raw| u16::try_from(raw).ok()).filter(|port| *port > 0)
+    });
+    let ports = collect_stop_ports(running, configured, &conflicts);
+
+    stop_lan_server(app);
+    // Server mati berarti tunnel tidak punya target: hentikan juga.
+    tunnel::stop_tunnel(app);
+    port_cleanup::terminate_mikrokas_listeners_on_ports(&ports)
 }

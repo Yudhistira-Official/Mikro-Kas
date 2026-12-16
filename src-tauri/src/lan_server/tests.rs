@@ -1386,3 +1386,105 @@ fn public_price_list_reports_has_more_when_limit_truncates() {
     assert_eq!(complete["produk"].as_array().unwrap().len(), 3);
     assert_eq!(complete["has_more"].as_bool(), Some(false));
 }
+
+#[test]
+fn port_fallback_candidates_start_at_requested_and_cap_at_65535() {
+    assert_eq!(
+        super::port_fallback_candidates(25567, 3),
+        vec![25567, 25568, 25569]
+    );
+    // Tidak pernah melewati 65535 dan tidak pernah kosong.
+    assert_eq!(
+        super::port_fallback_candidates(65535, 50),
+        vec![65535]
+    );
+    assert_eq!(super::port_fallback_candidates(25567, 0), vec![25567]);
+}
+
+#[test]
+fn addr_in_use_helper_recognizes_os_codes() {
+    use std::io::{Error, ErrorKind};
+    assert!(super::is_addr_in_use_error(&Error::new(
+        ErrorKind::AddrInUse,
+        "in use"
+    )));
+    // Kode Windows 10048 dan Linux 98 (walau platform berbeda, raw_os_error tetap dicek).
+    assert!(super::is_addr_in_use_error(&Error::from_raw_os_error(10048)));
+    assert!(super::is_addr_in_use_error(&Error::from_raw_os_error(98)));
+    assert!(!super::is_addr_in_use_error(&Error::new(
+        ErrorKind::PermissionDenied,
+        "denied"
+    )));
+    assert!(!super::is_addr_in_use_error(&Error::from_raw_os_error(13)));
+}
+
+#[test]
+fn bind_listener_with_fallback_picks_next_port_when_requested_in_use() {
+    use std::net::IpAddr;
+    // Cari port ephemeral yang bukan 65535 agar P+1 selalu valid.
+    let held = loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+        let port = listener.local_addr().expect("local addr").port();
+        if port < u16::MAX {
+            break (listener, port);
+        }
+    };
+    let (_held_listener, port) = held;
+    let host: IpAddr = "127.0.0.1".parse().unwrap();
+    let (listener, actual) = super::bind_listener_with_fallback(host, port, 50)
+        .expect("fallback harus menemukan port bebas");
+    assert_eq!(actual, port + 1, "port terpakai harus bergeser ke P+1");
+    assert_eq!(listener.local_addr().unwrap().port(), port + 1);
+}
+
+#[test]
+fn bind_listener_with_fallback_fails_when_attempts_exhausted() {
+    use std::net::IpAddr;
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+    let port = held.local_addr().expect("local addr").port();
+    if port == u16::MAX {
+        return;
+    }
+    let host: IpAddr = "127.0.0.1".parse().unwrap();
+    // Hanya satu percobaan pada port yang pasti terpakai.
+    let err = super::bind_listener_with_fallback(host, port, 1).unwrap_err();
+    assert!(err.contains(&port.to_string()), "pesan memuat port: {err}");
+    assert!(err.contains("rentang"), "pesan memuat rentang: {err}");
+}
+
+#[test]
+fn collect_stop_ports_includes_running_configured_and_conflicts_deduped() {
+    assert_eq!(
+        super::collect_stop_ports(Some(25568), Some(25568), &[25567, 25568]),
+        vec![25568, 25567]
+    );
+    // Server tidak berjalan di proses ini: port konfigurasi + konflik tetap dibersihkan.
+    assert_eq!(
+        super::collect_stop_ports(None, Some(25568), &[25567]),
+        vec![25568, 25567]
+    );
+    // Port 0 diabaikan.
+    assert_eq!(
+        super::collect_stop_ports(Some(0), Some(0), &[0, 25567]),
+        vec![25567]
+    );
+    assert!(super::collect_stop_ports(None, None, &[]).is_empty());
+}
+
+#[test]
+fn bind_detailed_reports_conflict_ports_on_fallback() {
+    use std::net::IpAddr;
+    let held = loop {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+        let port = listener.local_addr().expect("local addr").port();
+        if port < u16::MAX {
+            break (listener, port);
+        }
+    };
+    let (_held_listener, port) = held;
+    let host: IpAddr = "127.0.0.1".parse().unwrap();
+    let (result, conflicts) = super::bind_listener_with_fallback_detailed(host, port, 50);
+    let (_listener, actual) = result.expect("fallback harus menemukan port bebas");
+    assert_eq!(actual, port + 1);
+    assert_eq!(conflicts, vec![port]);
+}

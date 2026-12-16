@@ -56,6 +56,20 @@ pub fn run() {
                 .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/mikrokas"));
             logger::init_logger(app_dir.clone());
             logger::log("APP: setup dimulai");
+
+            // Single-instance: bila Host (TUI/tray/GUI) lain sudah hidup dan
+            // control endpoint-nya merespons, minta ia menampilkan jendela lalu
+            // keluar SEBELUM menyentuh DB, server, tray, atau control file.
+            #[cfg(not(target_os = "android"))]
+            if let Some(existing) = host_control::attach_to_existing_instance(&app_dir) {
+                logger::log(&format!(
+                    "APP: instance lain sudah berjalan (PID {:?}); proses baru keluar",
+                    existing.pid
+                ));
+                app.handle().exit(0);
+                return Ok(());
+            }
+
             let conn = db::init_db(app_dir).map_err(anyhow::Error::msg)?;
             let runtime_mode: String = conn
                 .query_row(
@@ -602,7 +616,7 @@ fn resolve_tray_mode(headless_flag: bool, headless_stored: i64, runtime_mode: &s
 /// Side effects: memanggil `show`/`unminimize`/`set_focus` pada jendela `main`;
 /// tidak melakukan apa pun bila jendela tidak ada (mis. sudah dihancurkan).
 #[cfg(not(target_os = "android"))]
-fn show_main_window(app: &tauri::AppHandle) {
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -705,10 +719,15 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 }
             }
             "stop_server" => {
-                crate::lan_server::stop_lan_server(app);
-                // Server mati berarti tunnel tidak punya target: hentikan juga.
-                crate::lan_server::tunnel::stop_tunnel(app);
-                logger::log("LAN_SERVER: dihentikan dari tray");
+                let terminated = crate::lan_server::stop_lan_server_thorough(app);
+                logger::log(&format!(
+                    "LAN_SERVER: dihentikan dari tray{}",
+                    if terminated.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; proses dibersihkan: {}", terminated.join(", "))
+                    }
+                ));
             }
             "quit_app" => app.exit(0),
             _ => {}
