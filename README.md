@@ -10,19 +10,19 @@ MikroKas adalah aplikasi kasir dan pembukuan UMKM berbasis Tauri v2, React, Vite
 
 ## Download
 
-**Rilis terbaru: [v4.1.1](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.1.1)**
+**Rilis terbaru: [v4.2.0](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.2.0)**
 
 | Platform | Paket | Unduhan |
 | --- | --- | --- |
-| Windows 10/11 (x64) | Installer (NSIS) | [`mikrokas_4.1.1_x64-setup.exe`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_x64-setup.exe) |
-| Linux (x86_64) | AppImage | [`mikrokas_4.1.1_amd64.AppImage`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_amd64.AppImage) |
-| Linux (Debian/Ubuntu) | DEB | [`mikrokas_4.1.1_amd64.deb`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_amd64.deb) |
-| Linux (Fedora/RHEL) | RPM | [`mikrokas-4.1.1-1.x86_64.rpm`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas-4.1.1-1.x86_64.rpm) |
-| macOS (Apple Silicon) | DMG | [`mikrokas_4.1.1_aarch64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_aarch64.dmg) |
-| macOS (Intel) | DMG | [`mikrokas_4.1.1_x64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas_4.1.1_x64.dmg) |
-| Android (arm64-v8a) | APK klien monitoring | [`mikrokas-android-arm64-v8a.apk`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.1.1/mikrokas-android-arm64-v8a.apk) |
+| Windows 10/11 (x64) | Installer (NSIS) | [`mikrokas_4.2.0_x64-setup.exe`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_x64-setup.exe) |
+| Linux (x86_64) | AppImage | [`mikrokas_4.2.0_amd64.AppImage`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_amd64.AppImage) |
+| Linux (Debian/Ubuntu) | DEB | [`mikrokas_4.2.0_amd64.deb`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_amd64.deb) |
+| Linux (Fedora/RHEL) | RPM | [`mikrokas-4.2.0-1.x86_64.rpm`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas-4.2.0-1.x86_64.rpm) |
+| macOS (Apple Silicon) | DMG | [`mikrokas_4.2.0_aarch64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_aarch64.dmg) |
+| macOS (Intel) | DMG | [`mikrokas_4.2.0_x64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_x64.dmg) |
+| Android (arm64-v8a) | APK klien monitoring | [`mikrokas-android-arm64-v8a.apk`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas-android-arm64-v8a.apk) |
 
-Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman rilis v4.1.1](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.1.1).
+Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman rilis v4.2.0](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.2.0). Catatan perubahan lengkap ada di [CHANGELOG.md](CHANGELOG.md) dan dilampirkan pada halaman rilis.
 
 **Auto-update**: aplikasi desktop memeriksa dan mengunduh pembaruan otomatis dari GitHub Releases.
 
@@ -43,13 +43,13 @@ Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman ril
 
 2. **Atau extract manual** (tanpa FUSE):
    ```bash
-   chmod +x mikrokas_4.1.1_amd64.AppImage
-   ./mikrokas_4.1.1_amd64.AppImage --appimage-extract-and-run
+   chmod +x mikrokas_4.2.0_amd64.AppImage
+   ./mikrokas_4.2.0_amd64.AppImage --appimage-extract-and-run
    ```
 
 3. **Atau gunakan DEB/RPM** (native package):
-   - DEB: `sudo dpkg -i mikrokas_4.1.1_amd64.deb`
-   - RPM: `sudo rpm -i mikrokas-4.1.1-1.x86_64.rpm`
+   - DEB: `sudo dpkg -i mikrokas_4.2.0_amd64.deb`
+   - RPM: `sudo rpm -i mikrokas-4.2.0-1.x86_64.rpm`
 
 ### Windows EXE diblokir SmartScreen
 
@@ -93,9 +93,14 @@ xattr -cr /Applications/mikrokas.app
 
 - **Fase 1 (sebelum login)**: instalasi desktop baru memilih peran **Standalone**, **Server LAN**, atau **Client PC Kasir**. Password admin wajib kuat (minimal 6 karakter, bukan `admin`); nama toko boleh kosong dan akan diisi **Toko Saya**. Client PC memasukkan **Alamat IP Server Kasir** dan **Port**, lalu **Uji Koneksi** sebelum **Mulai Pakai**. Karena sengaja dibuat singkat, pengaturan lain tidak tersedia di wizard ini.
 - **Fase 2 (sesudah login)**: kartu **Lengkapi pengaturan toko** pada Dashboard admin berisi enam tautan cepat — Data Perusahaan, Sistem, Setting Nomor, Pengaturan PPN, Jaringan & Perangkat, dan Data User. Kartu dapat ditutup dengan **Tutup Checklist** dan tidak muncul lagi setelahnya.
-- **Server LAN**: dari **Pengaturan → Jaringan & Perangkat**, tombol **"Aktifkan Mode Server & Buat QR"** menyalakan Server dan membuat Kode QR sekali klik. Halaman menampilkan alamat IP yang terpakai, Kode QR pairing dengan beberapa alamat kandidat, Token Pairing beserta masa berlakunya, dan jumlah perangkat yang pernah mencoba terhubung.
+- **Mode Client/Host di Login**: tombol **Mode** melingkar di atas tombol **Cek Harga** untuk berpindah `standalone` ⇄ `client_pc` sebelum login. Masuk atau keluar mode **Host (Server)** meminta kredensial admin (kecuali instalasi baru). Opsi **Client PC** menampilkan lencana `!` merah bila server belum dikonfigurasi.
+- **Cek Harga mengikuti Host**: pada Client PC/Android, daftar harga publik dapat dibaca sebelum login dari Server (hanya-baca).
+- **Server LAN**: dari **Pengaturan → Jaringan & Perangkat**, tombol **"Aktifkan Mode Server & Buat QR"** menyalakan Server dan membuat Kode QR sekali klik. Halaman menampilkan alamat IP yang terpakai, Kode QR pairing dengan beberapa alamat kandidat, Token Pairing beserta masa berlakunya, dan jumlah perangkat yang pernah mencoba terhubung. Perangkat yang dicabut tidak lagi tampil di **Perangkat Terhubung**.
 - **Client PC Kasir**: data toko, PPN, penomoran, dan user dikelola Server; halaman terkait berstatus **Dikelola oleh Server** (hanya-baca). Pengaturan Sistem untuk printer dan scanner tetap lokal.
-- **HP Android**: berperan sebagai **Client Mobile** untuk monitoring langsung. Bila sambungan langsung terputus, layar menampilkan penanda mode polling 15 detik dan tetap memperbarui data otomatis.
+- **HP Android**: berperan sebagai **Client Mobile** untuk monitoring langsung. Bila sambungan langsung terputus, layar menampilkan penanda mode polling 15 detik dan tetap memperbarui data otomatis. Data produk dan penjualan diperbarui **realtime** lewat WebSocket dari Host.
+- **Realtime Client PC & Android**: Host memancarkan event produk, stok, katalog, dan transaksi melalui `/ws/events`; Dashboard, Produk, Transaksi, Riwayat, dan Monitoring memperbarui diri otomatis tanpa refresh manual. Client PC membaca Dashboard/Riwayat dari Host sebagai sumber data tunggal.
+- **Fallback port otomatis**: bila port Server (mis. `25567`) sudah dipakai, Server otomatis memakai port berikutnya (`+1` … `+50`) dan menyimpan port aktif untuk QR/endpoint.
+- **Hentikan Server menyeluruh**: stop mematikan Server + tunnel lalu membersihkan proses MikroKas yatim yang masih mendengarkan di port terkait (Windows `netstat`/`tasklist`/`taskkill`; Linux/macOS `lsof`/`ss` + `kill`), tanpa menyentuh proses aplikasi lain.
 
 ### Dashboard
 
@@ -121,7 +126,7 @@ xattr -cr /Applications/mikrokas.app
 - Metode pembayaran Tunai, QRIS, dan Transfer.
 - Validasi uang diterima, kembalian, fokus keyboard `End`, dan submit dengan `Enter`.
 - Konfirmasi cetak faktur: `Ya, Cetak` atau `Tidak` (simpan tanpa cetak). Jika cetak gagal, transaksi dibatalkan otomatis.
-- Keyboard shortcut: Arrow L/R pilih, Enter jalankan, Escape batal.
+- Keyboard shortcut: Arrow L/R pilih, Enter jalankan, Escape batal. Keluar dari **Mode Kasir** dengan **`Shift + Esc`** (bukan `Ctrl + Esc`, agar tidak membuka launcher Windows).
 - Toast sukses dengan aksi **Urungkan** dan shortcut `Ctrl+Z`.
 - Reorder transaksi dari riwayat.
 - Pesanan penjualan, retur, tukar tambah, dan pengiriman.
@@ -230,17 +235,24 @@ Host dapat berjalan tanpa jendela utama; Server Kasir tetap melayani Client dari
 
 - **Dari aplikasi:** buka **Pengaturan → Jaringan & Perangkat → Server Kasir**, aktifkan **Jalankan Host di tray (headless)**, lalu jalankan ulang aplikasi. Menutup jendela tidak mematikan proses; menu tray menyediakan **Tampilkan MikroKas**, **Mulai Server**, **Hentikan Server**, dan **Keluar**.
 - **Dari baris perintah:** jalankan `mikrokas --headless` (alias `--tray`).
+- **Satu instance:** bila Host sudah dinyalakan lewat TUI/terminal, membuka aplikasi desktop akan menempel ke Host itu (jendela instance lama ditampilkan lewat `POST /show`) lalu proses baru keluar — satu database, satu server.
 
 CLI `mikrokas-host` mengontrol Host yang sedang berjalan lewat endpoint lokal `127.0.0.1` bertoken:
 
 ```bash
-mikrokas-host start             # nyalakan Server; bila aplikasi belum jalan, jalankan mode headless
-mikrokas-host start --port 8080
-mikrokas-host status [--json]   # status server + alamat LAN/online
-mikrokas-host qr [--ascii]      # QR pairing HP Android (berlaku 5 menit)
-mikrokas-host qr --png qr.png   # simpan QR sebagai berkas PNG
-mikrokas-host stop              # hentikan Server; aplikasi tetap hidup
+mikrokas-host                    # TUI layar penuh (menu interaktif)
+mikrokas-host start              # nyalakan Server; bila aplikasi belum jalan, jalankan mode headless
+mikrokas-host start --port 8080  # port yang dipakai bila tersedia; bila bentrok otomatis cari port berikutnya
+mikrokas-host status [--json]    # status server + alamat LAN/online
+mikrokas-host qr [--ascii]       # QR pairing HP Android (berlaku 5 menit)
+mikrokas-host qr --png qr.png    # simpan QR sebagai berkas PNG
+mikrokas-host stop               # hentikan Server + tunnel + proses MikroKas yatim di port; aplikasi tetap hidup
+mikrokas-host tunnel status|start --mode quick|named|custom|stop|install
 ```
+
+Menu TUI: **1 Mulai server**, **2 Hentikan server**, **3 Status**, **4 QR pairing**, **5 Keluar**, **6 Tunnel**, **7 Simpan di Tray (Host tetap jalan)**. `Keluar` menutup TUI; `Simpan di Tray` menutup TUI sambil memastikan Host tetap berjalan di tray. Panah atas/bawah + Enter atau angka 1–7.
+
+Bila port Server tersimpan (mis. `25567`) sedang dipakai, Server otomatis mencoba port berikutnya (`+1` … `+50`) dan menyimpan port aktif. QR/endpoint selalu memakai port aktif. `stop` juga membersihkan proses MikroKas yatim yang masih mendengarkan di port terkait (proses non-MikroKas tidak disentuh).
 
 CLI **tidak pernah membuka atau menulis database**: semua aksi dikirim ke aplikasi lewat endpoint kontrol lokal. Satu-satunya penulisan adalah token pairing sementara saat `qr` diminta — sama seperti tombol **Buat / Perbarui QR** di aplikasi; data toko, produk, dan transaksi tidak berubah.
 

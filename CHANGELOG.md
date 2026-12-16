@@ -5,6 +5,37 @@ All notable changes to MikroKas will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.0] - 2026-12-17
+
+### Added
+- **Mode Client/Host di layar Login**: tombol Mode melingkar di atas tombol Cek Harga untuk berpindah `standalone` ⇄ `client_pc` bebas sebelum login; masuk/keluar mode **Host (Server)** meminta kredensial admin (atau langsung pada instalasi baru). Opsi **Client PC** menampilkan lencana `!` merah bila server belum dikonfigurasi.
+- **Cek Harga mengikuti Host**: daftar harga publik (`GET /api/catalog/public`) dapat dibaca Client PC/Android sebelum login, hanya-baca, dengan pembatasan laju dan penolakan akses tunnel/non-LAN.
+- **Host headless dan tray**: mode `--headless`/`--tray` menjalankan Server Kasir tanpa jendela utama; menu tray menyediakan Tampilkan MikroKas, Mulai Server, Hentikan Server, dan Keluar.
+- **CLI `mikrokas-host` + TUI**: `start`, `stop`, `status`, `qr`, `tunnel status|start|stop|install`, serta menu TUI layar penuh (Mulai/Hentikan Server, Status, QR Pairing, Tunnel, Simpan di Tray, Keluar). Installer resmi memasang `mikrokas-host` ke PATH (Windows NSIS, Linux deb/rpm, macOS `mikrokas-cli.pkg`).
+- **Endpoint kontrol lokal**: `127.0.0.1` bertoken di `host_control.json` (izin 0600) untuk kontrol aman dari CLI/TUI tanpa membuka SQLite langsung.
+- **QR terminal ringkas**: `mikrokas-host qr` memakai blok setengah Unicode ANSI (`qr2term`) yang tetap dapat dipindai; Kode QR memuat alamat LAN, Tailscale, dan Cloudflare Tunnel.
+- **Kontrol Cloudflare Tunnel di CLI/TUI**: memulai/menghentikan/memasang tunnel langsung dari terminal, dengan pilihan Quick/Named/Custom seperti di GUI.
+- **Realtime data dan penjualan**: Host memancarkan event produk, stok, katalog, dan transaksi lewat WebSocket `/ws/events`; Client PC dan APK Android memperbarui Produk, Transaksi, Dashboard, Riwayat, dan Monitoring otomatis tanpa refresh manual. Host menyediakan endpoint penjualan (`/api/sales/transactions`, `/api/sales/riwayat`, `/api/sales/dashboard`) sebagai sumber data tunggal.
+- **Fallback port otomatis**: bila port Server (mis. `25567`) sedang dipakai, Server otomatis mencoba port berikutnya (`+1` … `+50`), menyimpan port aktif, dan memakai port itu pada QR serta endpoint.
+- **Hentikan Server menyeluruh**: stop mematikan Server + tunnel lalu membersihkan proses MikroKas yatim yang masih mendengarkan di port terkait (termasuk port yang sempat bentrok). Windows memakai `netstat`/`tasklist`/`taskkill`, Linux/macOS memakai `lsof`/`ss` + `kill`; proses non-MikroKas tidak disentuh.
+- **Desktop menempel ke Host yang sudah jalan**: membuka aplikasi desktop saat Host sudah dinyalakan TUI/terminal akan meminta instance lama menampilkan jendela (`POST /show`) lalu proses baru keluar, sehingga satu DB, satu Server, dan tidak ada instance ganda.
+- **Redesign Jaringan & Perangkat dan Mobile Client**: tampilan baru hasil Stitch untuk Jaringan & Perangkat, Login, Pairing, dan Dashboard mobile yang lebih responsif; perangkat yang dicabut tidak lagi muncul di daftar Perangkat Terhubung.
+- **APK release hemat ukuran**: profil release Rust (`strip`, LTO, `opt-level = "z"`, `panic = "abort"`) dan Gradle minify/shrinkResources menghasilkan APK arm64-v8a ±13 MB (sebelumnya 264 MB debug).
+- **Perbaikan mobile**: input URL Cloudflare, pairing ulang yang idempoten, round-robin gagal-over LAN/Tailscale/Cloudflare, dan perbaikan kilatan jendela headless.
+
+### Changed
+- **Shortcut keluar mode Kasir** diganti dari `Ctrl + Esc` menjadi **`Shift + Esc`** agar tidak bentrok dengan launcher Windows; teks toast ikut diperbarui.
+- **Guard mode Server**: perintah/tray/endpoint `/start` menolak menyalakan Server saat mode bukan `server`, dan error server lama (`last_lan_error`) dibersihkan/disembunyikan di Client PC/Standalone.
+- **Client PC membaca data Host**: Dashboard dan Riwayat di Client PC memakai data Host; Riwayat bersifat hanya-baca di Client PC.
+- **Hak akses WebSocket realtime**: `/ws/events` mengizinkan `admin`, `supervisor`, dan `kasir`.
+
+### Fixed
+- **Error `os error 10048` saat mulai Server**: tidak lagi gagal permanen saat port bentrok; Server pindah ke port tersedia dan QR/status mengikuti port aktif.
+- **Control file basi**: CLI/TUI menyingkirkan `host_control.json` lama yang tidak merespons sebelum menjalankan Host baru.
+- **QR pairing**: selalu memakai port Server yang benar-benar aktif, bukan hanya nilai tersimpan.
+- **Daftar perangkat**: perangkat yang dicabut/di-revoke tidak lagi tampil di Perangkat Terhubung.
+- **Build & stabilitas**: penanganan token kontrol constant-time, `default-run` binari, dan perbaikan review build host/headless.
+
 ## [4.1.1] - 2026-12-11
 
 ### Changed
