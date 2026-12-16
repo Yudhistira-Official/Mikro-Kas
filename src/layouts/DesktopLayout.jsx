@@ -96,7 +96,7 @@ export default function DesktopLayout({ currentUser, onLogout, loggingOut, runti
         toggleFullscreen().catch(() => {});
         return;
       }
-      if (kasirMode && e.ctrlKey && e.key === "Escape") {
+      if (kasirMode && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Escape") {
         e.preventDefault();
         setKasirMode(false);
         setKasirModeState(false);

@@ -316,7 +316,7 @@ export default function Sidebar({ collapsed, onToggle, currentUser, onLogout, lo
                             e.stopPropagation();
                             navigate("/transaksi");
                             setKasirMode(true);
-                            addToast("Tekan Ctrl + Esc untuk keluar dari mode kasir", "info");
+                            addToast("Tekan Shift + Esc untuk keluar dari mode kasir", "info");
                           }}
                         >
                           <span className="sidebar-kasir-mode-btn__tree" aria-hidden="true">└─</span>
