@@ -130,14 +130,18 @@ jobs:
         run: |
           set -euo pipefail
           TARGET="${{ matrix.target }}"
-          cargo build --release --manifest-path src-tauri/Cargo.toml --bin mikrokas-host --target "$TARGET"
           EXE=""
           case "$TARGET" in
             *windows*) EXE=".exe" ;;
           esac
           mkdir -p src-tauri/binaries
-          cp "src-tauri/target/$TARGET/release/mikrokas-host$EXE" \
-             "src-tauri/binaries/mikrokas-host-$TARGET$EXE"
+          SIDECAR="src-tauri/binaries/mikrokas-host-$TARGET$EXE"
+          # tauri-build (build.rs) memeriksa keberadaan externalBin saat paket
+          # ini dikompilasi. Placeholder mencegah kegagalan "resource path ...
+          # doesn't exist" sebelum sidecar asli selesai dibangun.
+          : > "$SIDECAR"
+          cargo build --release --manifest-path src-tauri/Cargo.toml --bin mikrokas-host --target "$TARGET"
+          cp "src-tauri/target/$TARGET/release/mikrokas-host$EXE" "$SIDECAR"
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
