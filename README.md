@@ -75,6 +75,23 @@ Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman ril
 xattr -cr /Applications/mikrokas.app
 ```
 
+## Uninstall
+
+Menghapus MikroKas secara lengkap (aplikasi + database, user, konfigurasi, cache WebView) memakai skrip di folder [`scripts/uninstall/`](scripts/uninstall/). Data pengguna tidak dihapus oleh uninstaller bawaan agar aman saat auto-update; skrip ini dijalankan manual. **Backup data terlebih dahulu** karena penghapusan permanen. Panduan lengkap: [`docs/UNINSTALL.md`](docs/UNINSTALL.md).
+
+```bash
+# Windows (PowerShell)
+.\scripts\uninstall\uninstall-mikrokas.ps1 -DryRun
+
+# Linux / macOS
+bash scripts/uninstall/uninstall-mikrokas.sh --dry-run
+
+# Android (adb)
+bash scripts/uninstall/uninstall-mikrokas-android.sh --dry-run
+```
+
+Tambahkan `-Yes` / `--yes` untuk tanpa konfirmasi dan `-IncludeDownloads` / `--include-downloads` untuk ikut menghapus artefak Downloads (`mikrokas_log.txt`, `mikrokas_backup_*.db`). Tanpa flag tersebut, artefak Downloads dipertahankan.
+
 ## Stack
 
 - Frontend: React + Vite
