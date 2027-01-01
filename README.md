@@ -79,6 +79,36 @@ xattr -cr /Applications/mikrokas.app
 
 Menghapus MikroKas secara lengkap (aplikasi + database, user, konfigurasi, cache WebView) memakai skrip di folder [`scripts/uninstall/`](scripts/uninstall/). Data pengguna tidak dihapus oleh uninstaller bawaan agar aman saat auto-update; skrip ini dijalankan manual. **Backup data terlebih dahulu** karena penghapusan permanen. Panduan lengkap: [`docs/UNINSTALL.md`](docs/UNINSTALL.md).
 
+### Tanpa clone repo (langsung paste di terminal)
+
+**Linux / macOS** — buka terminal, paste:
+
+```bash
+# cek dulu apa yang akan dihapus
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas.sh) --dry-run
+# hapus permanen
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas.sh) --yes
+```
+
+**Windows** — buka **PowerShell** (bukan `cmd`), paste:
+
+```powershell
+irm https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas.ps1 -OutFile "$env:TEMP\uninstall-mikrokas.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\uninstall-mikrokas.ps1" -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\uninstall-mikrokas.ps1" -Yes
+```
+
+**Android** (dari PC dengan `adb`, terminal bash/zsh):
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas-android.sh) --dry-run
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas-android.sh) --yes
+```
+
+> Ganti `v4.3.0` pada URL dengan tag rilis terbaru bila perlu. `--yes` / `-Yes` menghapus permanen; jalankan `--dry-run` / `-DryRun` lebih dulu. Tambahkan `--include-downloads` / `-IncludeDownloads` untuk ikut menghapus artefak Downloads (`mikrokas_log.txt`, `mikrokas_backup_*.db`); tanpa flag tersebut, artefak Downloads dipertahankan.
+
+### Jika sudah punya repo/clone
+
 ```powershell
 # Windows (PowerShell) — cek dulu, lalu hapus
 powershell -ExecutionPolicy Bypass -File scripts\uninstall\uninstall-mikrokas.ps1 -DryRun
@@ -95,8 +125,6 @@ bash scripts/uninstall/uninstall-mikrokas.sh --yes
 bash scripts/uninstall/uninstall-mikrokas-android.sh --dry-run
 bash scripts/uninstall/uninstall-mikrokas-android.sh --yes
 ```
-
-Tambahkan `-IncludeDownloads` / `--include-downloads` untuk ikut menghapus artefak Downloads (`mikrokas_log.txt`, `mikrokas_backup_*.db`). Tanpa flag tersebut, artefak Downloads dipertahankan.
 
 ## Stack
 

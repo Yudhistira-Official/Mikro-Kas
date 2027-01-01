@@ -10,6 +10,42 @@ pengguna yang tersimpan di komputer atau perangkat Android.
 > data masih mungkin dibutuhkan. File backup yang Anda simpan sendiri tidak
 > dihapus oleh skrip ini.
 
+## Cara cepat tanpa clone repo
+
+Salin dan tempel perintah berikut langsung di terminal (tidak perlu clone
+repo). URL dipatok ke tag rilis `v4.3.0`; ganti `v4.3.0` dengan tag rilis
+terbaru bila perlu. Jalankan mode dry-run lebih dulu, lalu mode `--yes` /
+`-Yes` untuk menghapus permanen.
+
+### Linux / macOS
+
+```bash
+# cek dulu apa yang akan dihapus
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas.sh) --dry-run
+# hapus permanen
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas.sh) --yes
+```
+
+### Windows (PowerShell)
+
+Buka **PowerShell** (bukan `cmd`), lalu paste:
+
+```powershell
+irm https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas.ps1 -OutFile "$env:TEMP\uninstall-mikrokas.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\uninstall-mikrokas.ps1" -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\uninstall-mikrokas.ps1" -Yes
+```
+
+### Android (adb dari PC)
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas-android.sh) --dry-run
+bash <(curl -fsSL https://raw.githubusercontent.com/Yudhistira-Official/Mikro-Kas/v4.3.0/scripts/uninstall/uninstall-mikrokas-android.sh) --yes
+```
+
+Tambahkan `--include-downloads` / `-IncludeDownloads` untuk ikut menghapus
+artefak Downloads.
+
 ## Mengapa ada skrip terpisah?
 
 Uninstaller bawaan Windows (NSIS) sengaja **tidak** menghapus data aplikasi.
@@ -82,6 +118,7 @@ eksplisit. Tanpa flag tersebut, skrip mencetak pemberitahuan bahwa artefak
 tersebut dipertahankan.
 
 ## Pemakaian
+Bagian ini untuk Anda yang sudah memiliki repo/clone MikroKas.
 
 ### Linux
 
