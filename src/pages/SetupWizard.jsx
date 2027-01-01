@@ -149,6 +149,10 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
   const [namaToko, setNamaToko] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  // Daftar pertanyaan keamanan admin (1-3 baris) untuk pemulihan via "Lupa Password".
+  const [securityQuestions, setSecurityQuestions] = useState([
+    { pertanyaan: "", jawaban: "" },
+  ]);
   const [serverPort, setServerPort] = useState(
     String(runtimeConfig?.server_port || 8080),
   );
@@ -272,6 +276,45 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
   };
 
   /**
+   * Perbarui satu field pada baris pertanyaan keamanan tertentu.
+   *
+   * @param {number} index - Indeks baris yang diubah.
+   * @param {"pertanyaan" | "jawaban"} field - Nama field yang diubah.
+   * @param {string} value - Nilai baru dari input.
+   * @returns {void}
+   */
+  const handleSecurityQuestionChange = (index, field, value) => {
+    setSecurityQuestions((rows) =>
+      rows.map((row, rowIndex) =>
+        rowIndex === index ? { ...row, [field]: value } : row,
+      ),
+    );
+  };
+
+  /**
+   * Tambahkan satu baris pertanyaan keamanan (maksimal 3 baris).
+   *
+   * @returns {void}
+   */
+  const handleAddSecurityQuestion = () => {
+    setSecurityQuestions((rows) =>
+      rows.length >= 3 ? rows : [...rows, { pertanyaan: "", jawaban: "" }],
+    );
+  };
+
+  /**
+   * Hapus satu baris pertanyaan keamanan; minimal 1 baris selalu tersisa.
+   *
+   * @param {number} index - Indeks baris yang dihapus.
+   * @returns {void}
+   */
+  const handleRemoveSecurityQuestion = (index) => {
+    setSecurityQuestions((rows) =>
+      rows.length <= 1 ? rows : rows.filter((_, rowIndex) => rowIndex !== index),
+    );
+  };
+
+  /**
    * Validasi formulir standalone/server, cermin `validate_admin_password`
    * pada `src-tauri/src/commands/setup_cmd.rs`.
    *
@@ -287,6 +330,20 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
       if (!Number.isInteger(port) || port < 1024 || port > 65535)
         return "Port server harus 1024–65535";
     }
+    // Pertanyaan keamanan admin wajib 1-3 baris terisi penuh.
+    const filled = [];
+    for (const row of securityQuestions) {
+      const pertanyaan = row.pertanyaan.trim();
+      const jawaban = row.jawaban.trim();
+      // Baris yang kedua field-nya kosong diabaikan.
+      if (!pertanyaan && !jawaban) continue;
+      if (!pertanyaan || !jawaban)
+        return "Lengkapi pertanyaan dan jawaban keamanan";
+      filled.push(pertanyaan);
+    }
+    if (filled.length === 0)
+      return "Minimal 1 pertanyaan keamanan wajib diisi";
+    if (filled.length > 3) return "Maksimal 3 pertanyaan keamanan";
     return "";
   };
 
@@ -337,6 +394,13 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
         input.server_port = mode === "server" ? Number(serverPort) : null;
         input.nama_toko = namaToko.trim() || null;
         input.admin_password = password;
+        // Serde memakai snake_case; hanya baris yang terisi penuh yang dikirim.
+        input.security_questions = securityQuestions
+          .map((row) => ({
+            pertanyaan: row.pertanyaan.trim(),
+            jawaban: row.jawaban.trim(),
+          }))
+          .filter((row) => row.pertanyaan && row.jawaban);
       }
 
       await invoke("complete_initial_setup", { input });
@@ -948,6 +1012,111 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                     placeholder="Ulangi password admin"
                   />
                 </label>
+                {/* Pertanyaan keamanan admin: dipakai "Lupa Password" di layar login. */}
+                <fieldset
+                  style={{
+                    border: "none",
+                    padding: 0,
+                    margin: 0,
+                    display: "grid",
+                    gap: 10,
+                  }}
+                >
+                  <legend
+                    style={{
+                      padding: 0,
+                      fontWeight: 700,
+                      color: "var(--color-text-primary)",
+                    }}
+                  >
+                    Pertanyaan Keamanan
+                  </legend>
+                  <p
+                    className="text-body-md"
+                    style={{
+                      margin: 0,
+                      color: "var(--color-on-surface-variant)",
+                    }}
+                  >
+                    Wajib diisi minimal 1 (maksimal 3). Digunakan untuk memulihkan
+                    password admin lewat menu "Lupa Password".
+                  </p>
+                  {securityQuestions.map((row, index) => (
+                    <div key={index} style={{ display: "grid", gap: 8 }}>
+                      <label
+                        className="input-label"
+                        htmlFor={`setup-security-question-${index}`}
+                      >
+                        Pertanyaan {index + 1}
+                        <input
+                          id={`setup-security-question-${index}`}
+                          className="input-field"
+                          value={row.pertanyaan}
+                          onChange={(event) =>
+                            handleSecurityQuestionChange(
+                              index,
+                              "pertanyaan",
+                              event.target.value,
+                            )
+                          }
+                          maxLength={200}
+                          placeholder="Contoh: Siapa nama hewan peliharaan pertama?"
+                          autoComplete="off"
+                        />
+                      </label>
+                      <label
+                        className="input-label"
+                        htmlFor={`setup-security-answer-${index}`}
+                      >
+                        Jawaban {index + 1}
+                        <input
+                          id={`setup-security-answer-${index}`}
+                          className="input-field"
+                          value={row.jawaban}
+                          onChange={(event) =>
+                            handleSecurityQuestionChange(
+                              index,
+                              "jawaban",
+                              event.target.value,
+                            )
+                          }
+                          maxLength={200}
+                          placeholder="Jawaban pertanyaan keamanan"
+                          autoComplete="off"
+                        />
+                      </label>
+                      {securityQuestions.length > 1 && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          aria-label={`Hapus pertanyaan keamanan ${index + 1}`}
+                          onClick={() => handleRemoveSecurityQuestion(index)}
+                          style={{
+                            minHeight: "var(--r4-action-height, 44px)",
+                            justifySelf: "start",
+                          }}
+                        >
+                          <span className="material-symbols-outlined">delete</span>
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={handleAddSecurityQuestion}
+                    disabled={securityQuestions.length >= 3}
+                    style={{
+                      minHeight: "var(--r4-action-height, 44px)",
+                      justifySelf: "start",
+                      ...(securityQuestions.length >= 3 ? DISABLED_STYLE : {}),
+                    }}
+                  >
+                    <span className="material-symbols-outlined">add</span>
+                    Tambah Pertanyaan
+                  </button>
+                </fieldset>
                 {mode === "server" && (
                   <label
                     className="input-label"
@@ -968,7 +1137,8 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
                 )}
                 <InfoNote>
                   Username admin tetap <strong>admin</strong>; password baru
-                  dipakai untuk login pertama. Nama toko kosong otomatis menjadi{" "}
+                  dipakai untuk login pertama. Pertanyaan keamanan dipakai untuk
+                  memulihkan password bila lupa. Nama toko kosong otomatis menjadi{" "}
                   <strong>Toko Saya</strong>.
                 </InfoNote>
                 <div className="setup-wizard-actions">
@@ -1103,7 +1273,8 @@ export default function SetupWizard({ runtimeConfig, onDone, onComplete }) {
           <SetupInfoSheet onClose={() => setShowSetupInfo(false)}>
             <p>
               Username admin tetap <strong>admin</strong>; password baru dipakai untuk
-              login pertama. Nama toko kosong otomatis menjadi <strong>Toko Saya</strong>.
+              login pertama. Pertanyaan keamanan dipakai untuk memulihkan password
+              bila lupa. Nama toko kosong otomatis menjadi <strong>Toko Saya</strong>.
             </p>
           </SetupInfoSheet>
         )}

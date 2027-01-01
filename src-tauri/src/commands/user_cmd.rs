@@ -649,6 +649,35 @@ mod tests {
             assert_eq!(nama, "Nama Baru", "mode {mode}");
         }
     }
+
+    #[test]
+    fn user_without_security_questions_cannot_reset_password() {
+        let conn = setup_test_db();
+        let hash = bcrypt::hash("password", 10).unwrap();
+        conn.execute(
+            "INSERT INTO users (username, password_hash, nama_lengkap, role, is_active) VALUES (?1, ?2, ?3, ?4, 1)",
+            rusqlite::params!["testuser", &hash, "Test User", "kasir"],
+        ).unwrap();
+        let user_id = conn.last_insert_rowid();
+
+        // User tanpa pertanyaan keamanan: jawaban kosong (len 0 == len 0) maupun
+        // jawaban berisi harus selalu gagal dan tidak boleh mereset password.
+        for answers in [vec![], vec!["apa saja".to_string()]] {
+            let result = verify_security_answers_internal(&conn, user_id, answers).unwrap();
+            assert!(!result.success);
+            assert!(result.temporary_password.is_none());
+        }
+
+        let pwd_hash: String = conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                rusqlite::params![user_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pwd_hash, hash, "password_hash tidak boleh berubah");
+        assert!(bcrypt::verify("password", &pwd_hash).unwrap());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1177,6 +1206,12 @@ pub fn verify_security_answers_internal(
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+
+    // User tanpa pertanyaan keamanan tidak boleh pernah lolos reset password:
+    // daftar jawaban kosong (0 == 0) tidak boleh dianggap cocok.
+    if stored.is_empty() {
+        return Ok(VerifyResult { success: false, temporary_password: None });
+    }
 
     if stored.len() != answers.len() {
         return Ok(VerifyResult { success: false, temporary_password: None });

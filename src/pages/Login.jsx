@@ -514,7 +514,9 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
                   className="login-input login-input--icon"
                   autoComplete="username"
                   value={form.username}
-                  onChange={(e) => setForm({ ...form, username: e.target.value })}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, username: e.target.value }))
+                  }
                   placeholder="Masukkan username kasir"
                   autoFocus
                 />
@@ -535,7 +537,9 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
                   type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
                   value={form.password}
-                  onChange={(e) => setForm({ ...form, password: e.target.value })}
+                  onChange={(e) =>
+                    setForm((prev) => ({ ...prev, password: e.target.value }))
+                  }
                   placeholder="Masukkan kata sandi"
                 />
                 <button
@@ -557,11 +561,15 @@ export default function Login({ onLogin, runtimeConfig, onOpenServerConfig, onOp
               </p>
             ) : null}
 
-            <div className="login-forgot-row">
-              <button type="button" className="login-forgot" onClick={() => setShowForgot(true)}>
-                Lupa Password?
-              </button>
-            </div>
+            {/* Alur lupa password membaca DB SQLite lokal; pada mode LAN client
+                login diautentikasi Server sehingga tombol ini disembunyikan. */}
+            {!isLanMode && (
+              <div className="login-forgot-row">
+                <button type="button" className="login-forgot" onClick={() => setShowForgot(true)}>
+                  Lupa Password?
+                </button>
+              </div>
+            )}
 
             <button className="login-submit" type="submit" disabled={busy}>
               {busy ? (

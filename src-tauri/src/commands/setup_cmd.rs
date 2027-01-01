@@ -10,7 +10,7 @@
 //! - `reset_client_pc_device_config` untuk pemulihan offline Client PC (CUJ 2c).
 
 use crate::commands::lan_server_cmd::{self, RuntimeConfig};
-use crate::commands::user_cmd::AuthState;
+use crate::commands::user_cmd::{AuthState, SecurityQuestionInput};
 use crate::db::{self, DbState};
 #[cfg(not(target_os = "android"))]
 use rusqlite::params;
@@ -47,6 +47,9 @@ pub struct SetupInput {
     /// IP Server Kasir untuk mode `client_pc`; diabaikan pada mode lain.
     #[serde(default)]
     pub server_ip: Option<String>,
+    /// Pertanyaan keamanan admin (1–3) untuk pemulihan password mode standalone/server.
+    #[serde(default)]
+    pub security_questions: Option<Vec<SecurityQuestionInput>>,
 }
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -189,6 +192,34 @@ fn apply_setup(conn: &Connection, input: &SetupInput) -> Result<String, String> 
             validate_admin_password(password)?;
         }
 
+        // Admin lokal wajib punya 1–3 pertanyaan keamanan agar "Lupa Password" berfungsi
+        // segera setelah setup. Divalidasi sebelum transaksi agar input salah tidak menulis apa pun.
+        let mut security_questions: Vec<SecurityQuestionInput> = Vec::new();
+        if !is_client {
+            let questions = match input.security_questions.as_ref() {
+                Some(qs) if !qs.is_empty() => qs,
+                _ => {
+                    return Err(
+                        "Admin wajib memiliki minimal 1 pertanyaan keamanan".to_string(),
+                    );
+                }
+            };
+            if questions.len() > 3 {
+                return Err("Maksimal 3 pertanyaan keamanan".to_string());
+            }
+            for q in questions {
+                let pertanyaan = q.pertanyaan.trim();
+                let jawaban = q.jawaban.trim();
+                if pertanyaan.is_empty() || jawaban.is_empty() {
+                    return Err("Pertanyaan dan jawaban tidak boleh kosong".to_string());
+                }
+                security_questions.push(SecurityQuestionInput {
+                    pertanyaan: pertanyaan.to_string(),
+                    jawaban: jawaban.to_string(),
+                });
+            }
+        }
+
         // DDL kolom logo harus di luar transaksi (SQLite tidak mendukung DDL di tx lama).
         if !is_client {
             db::ensure_column(conn, "toko", "logo_path", "TEXT");
@@ -218,6 +249,21 @@ fn apply_setup(conn: &Connection, input: &SetupInput) -> Result<String, String> 
             if updated == 0 {
                 return Err("User admin tidak ditemukan".to_string());
             }
+
+            // Simpan pertanyaan keamanan admin dalam transaksi yang sama: bila gagal,
+            // perubahan toko/password/flag di atas ikut di-rollback.
+            let admin_id: i64 = tx
+                .query_row(
+                    "SELECT id FROM users WHERE username = 'admin'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("User admin tidak ditemukan: {e}"))?;
+            crate::commands::user_cmd::set_security_questions_internal(
+                &tx,
+                admin_id,
+                security_questions,
+            )?;
 
             // `None` = pertahankan IP lama; mode ini tidak memakai server_ip.
             lan_server_cmd::apply_mode_db(&tx, &mode, input.server_port, None)?;
@@ -450,6 +496,7 @@ mod tests {
         reset_client_pc_device_config_db, setup_replay_is_noop, validate_admin_password,
         SetupInput,
     };
+    use crate::commands::user_cmd::{get_security_questions_internal, SecurityQuestionInput};
     use crate::db;
     use rusqlite::{params, Connection};
 
@@ -493,6 +540,13 @@ mod tests {
                 is_active INTEGER DEFAULT 1,
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE security_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                pertanyaan TEXT NOT NULL,
+                jawaban TEXT NOT NULL,
+                urutan INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE kategori (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -541,7 +595,32 @@ mod tests {
             nama_toko: nama.map(str::to_string),
             admin_password: pass.map(str::to_string),
             server_ip: None,
+            // Default 1 pertanyaan valid agar tes lama tetap fokus pada isu aslinya.
+            security_questions: Some(vec![SecurityQuestionInput {
+                pertanyaan: "Siapa nama hewan peliharaan pertama?".to_string(),
+                jawaban: "Doggo".to_string(),
+            }]),
         }
+    }
+
+    /// Hash password admin saat ini untuk membandingkan keutuhan password.
+    fn admin_hash(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT password_hash FROM users WHERE username = 'admin'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Ambil id user admin untuk dibaca pertanyaan keamanannya.
+    fn admin_id(conn: &Connection) -> i64 {
+        conn.query_row(
+            "SELECT id FROM users WHERE username = 'admin'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     fn setup_flag(conn: &Connection) -> i64 {
@@ -1011,5 +1090,124 @@ mod tests {
         let (mode, flag) = runtime_mode_flag(&conn);
         assert_eq!(mode, "standalone");
         assert_eq!(flag, 0);
+    }
+
+    #[test]
+    fn standalone_sukses_menyimpan_security_questions_admin() {
+        let conn = test_db();
+        let mut inp = input("standalone", Some("Toko A"), Some("rahasia"));
+        inp.security_questions = Some(vec![
+            SecurityQuestionInput {
+                pertanyaan: "  Siapa nama hewan peliharaan pertama?  ".to_string(),
+                jawaban: "  Doggo  ".to_string(),
+            },
+            SecurityQuestionInput {
+                pertanyaan: "Apa makanan favorit?".to_string(),
+                jawaban: "Pizza".to_string(),
+            },
+        ]);
+        apply_setup(&conn, &inp).unwrap();
+
+        // Pertanyaan tersimpan ter-trim, jawaban lowercase, urutan 1..2.
+        let stored = get_security_questions_internal(&conn, admin_id(&conn)).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].pertanyaan, "Siapa nama hewan peliharaan pertama?");
+        assert_eq!(stored[0].jawaban, "doggo");
+        assert_eq!(stored[0].urutan, 1);
+        assert_eq!(stored[1].pertanyaan, "Apa makanan favorit?");
+        assert_eq!(stored[1].jawaban, "pizza");
+        assert_eq!(stored[1].urutan, 2);
+
+        // Password admin baru tetap terverifikasi.
+        let hash = admin_hash(&conn);
+        assert!(bcrypt::verify("rahasia", &hash).unwrap());
+        assert_eq!(setup_flag(&conn), 1);
+    }
+
+    #[test]
+    fn security_questions_kosong_ditolak_atomik() {
+        for questions in [None, Some(vec![])] {
+            let conn = test_db();
+            let mut inp = input("standalone", Some("Toko A"), Some("rahasia"));
+            inp.security_questions = questions;
+            let err = apply_setup(&conn, &inp).unwrap_err();
+            assert!(
+                err.contains("Admin wajib memiliki minimal 1 pertanyaan keamanan"),
+                "pesan: {err}"
+            );
+
+            assert_eq!(setup_flag(&conn), 0, "flag harus tetap 0");
+            assert_eq!(count_rows(&conn, "toko"), 0, "toko tidak boleh tertulis");
+            assert_eq!(count_rows(&conn, "security_questions"), 0);
+            let hash = admin_hash(&conn);
+            assert!(bcrypt::verify("admin", &hash).unwrap(), "password lama harus utuh");
+        }
+    }
+
+    #[test]
+    fn security_questions_tidak_valid_ditolak_atomik() {
+        let kasus = [
+            SecurityQuestionInput {
+                pertanyaan: "Pertanyaan?".to_string(),
+                jawaban: "   ".to_string(),
+            },
+            SecurityQuestionInput {
+                pertanyaan: "   ".to_string(),
+                jawaban: "Jawaban".to_string(),
+            },
+        ];
+        for bad in kasus {
+            let conn = test_db();
+            let mut inp = input("standalone", Some("Toko A"), Some("rahasia"));
+            inp.security_questions = Some(vec![bad]);
+            let err = apply_setup(&conn, &inp).unwrap_err();
+            assert!(
+                err.contains("Pertanyaan dan jawaban tidak boleh kosong"),
+                "pesan: {err}"
+            );
+
+            assert_eq!(setup_flag(&conn), 0);
+            assert_eq!(count_rows(&conn, "toko"), 0);
+            assert_eq!(count_rows(&conn, "security_questions"), 0);
+            let hash = admin_hash(&conn);
+            assert!(bcrypt::verify("admin", &hash).unwrap(), "password lama harus utuh");
+        }
+    }
+
+    #[test]
+    fn lebih_dari_tiga_security_questions_ditolak() {
+        let conn = test_db();
+        let questions: Vec<SecurityQuestionInput> = (0..4)
+            .map(|i| SecurityQuestionInput {
+                pertanyaan: format!("Q{i}"),
+                jawaban: format!("A{i}"),
+            })
+            .collect();
+        let mut inp = input("standalone", Some("Toko A"), Some("rahasia"));
+        inp.security_questions = Some(questions);
+        let err = apply_setup(&conn, &inp).unwrap_err();
+        assert!(err.contains("Maksimal 3 pertanyaan keamanan"), "pesan: {err}");
+
+        assert_eq!(setup_flag(&conn), 0);
+        assert_eq!(count_rows(&conn, "toko"), 0);
+        assert_eq!(count_rows(&conn, "security_questions"), 0);
+    }
+
+    #[test]
+    fn client_pc_mengabaikan_security_questions() {
+        let conn = test_db();
+        let mut inp = input("client_pc", None, None);
+        inp.server_ip = Some("192.168.1.10".to_string());
+        inp.security_questions = None;
+        apply_setup(&conn, &inp).unwrap();
+
+        assert_eq!(setup_flag(&conn), 1);
+        assert_eq!(
+            count_rows(&conn, "security_questions"),
+            0,
+            "Client PC tidak boleh menulis pertanyaan keamanan lokal"
+        );
+        let hash = admin_hash(&conn);
+        assert!(bcrypt::verify("admin", &hash).unwrap());
     }
 }
