@@ -5,6 +5,17 @@ All notable changes to MikroKas will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.0] - 2027-01-01
+
+### Added
+- **Pertanyaan keamanan wajib saat setup awal**: wizard setup awal meminta 1–3 pertanyaan keamanan untuk admin agar fitur **Lupa Password** langsung berfungsi setelah instalasi.
+- **Skrip uninstall bersih lintas platform**: skrip di `scripts/uninstall/` (Windows PowerShell/CMD, Linux/macOS, Android via adb) beserta panduan `docs/UNINSTALL.md`.
+
+### Fixed
+- **Reset password tanpa pertanyaan keamanan**: `verify_security_answers_internal` menolak reset password saat user belum memiliki pertanyaan keamanan atau jawaban kosong.
+- **Input login**: username dan password memakai functional state update sehingga ketikan tidak hilang.
+- **Mode LAN**: tombol **Lupa Password?** disembunyikan di mode LAN karena alur reset membaca database lokal.
+
 ## [4.2.0] - 2026-12-17
 
 ### Added

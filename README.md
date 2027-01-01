@@ -10,19 +10,19 @@ MikroKas adalah aplikasi kasir dan pembukuan UMKM berbasis Tauri v2, React, Vite
 
 ## Download
 
-**Rilis terbaru: [v4.2.0](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.2.0)**
+**Rilis terbaru: [v4.3.0](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.3.0)**
 
 | Platform | Paket | Unduhan |
 | --- | --- | --- |
-| Windows 10/11 (x64) | Installer (NSIS) | [`mikrokas_4.2.0_x64-setup.exe`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_x64-setup.exe) |
-| Linux (x86_64) | AppImage | [`mikrokas_4.2.0_amd64.AppImage`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_amd64.AppImage) |
-| Linux (Debian/Ubuntu) | DEB | [`mikrokas_4.2.0_amd64.deb`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_amd64.deb) |
-| Linux (Fedora/RHEL) | RPM | [`mikrokas-4.2.0-1.x86_64.rpm`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas-4.2.0-1.x86_64.rpm) |
-| macOS (Apple Silicon) | DMG | [`mikrokas_4.2.0_aarch64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_aarch64.dmg) |
-| macOS (Intel) | DMG | [`mikrokas_4.2.0_x64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas_4.2.0_x64.dmg) |
-| Android (arm64-v8a) | APK klien monitoring | [`mikrokas-android-arm64-v8a.apk`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.2.0/mikrokas-android-arm64-v8a.apk) |
+| Windows 10/11 (x64) | Installer (NSIS) | [`mikrokas_4.3.0_x64-setup.exe`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.3.0/mikrokas_4.3.0_x64-setup.exe) |
+| Linux (x86_64) | AppImage | [`mikrokas_4.3.0_amd64.AppImage`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.3.0/mikrokas_4.3.0_amd64.AppImage) |
+| Linux (Debian/Ubuntu) | DEB | [`mikrokas_4.3.0_amd64.deb`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.3.0/mikrokas_4.3.0_amd64.deb) |
+| Linux (Fedora/RHEL) | RPM | [`mikrokas-4.3.0-1.x86_64.rpm`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.3.0/mikrokas-4.3.0-1.x86_64.rpm) |
+| macOS (Apple Silicon) | DMG | [`mikrokas_4.3.0_aarch64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.3.0/mikrokas_4.3.0_aarch64.dmg) |
+| macOS (Intel) | DMG | [`mikrokas_4.3.0_x64.dmg`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.3.0/mikrokas_4.3.0_x64.dmg) |
+| Android (arm64-v8a) | APK klien monitoring | [`mikrokas-android-arm64-v8a.apk`](https://github.com/Yudhistira-Official/Mikro-Kas/releases/download/v4.3.0/mikrokas-android-arm64-v8a.apk) |
 
-Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman rilis v4.2.0](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.2.0). Catatan perubahan lengkap ada di [CHANGELOG.md](CHANGELOG.md) dan dilampirkan pada halaman rilis.
+Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman rilis v4.3.0](https://github.com/Yudhistira-Official/Mikro-Kas/releases/tag/v4.3.0). Catatan perubahan lengkap ada di [CHANGELOG.md](CHANGELOG.md) dan dilampirkan pada halaman rilis.
 
 **Auto-update**: aplikasi desktop memeriksa dan mengunduh pembaruan otomatis dari GitHub Releases.
 
@@ -43,13 +43,13 @@ Tanda tangan `.sig` dan `latest.json` untuk auto-update tersedia di [halaman ril
 
 2. **Atau extract manual** (tanpa FUSE):
    ```bash
-   chmod +x mikrokas_4.2.0_amd64.AppImage
-   ./mikrokas_4.2.0_amd64.AppImage --appimage-extract-and-run
+   chmod +x mikrokas_4.3.0_amd64.AppImage
+   ./mikrokas_4.3.0_amd64.AppImage --appimage-extract-and-run
    ```
 
 3. **Atau gunakan DEB/RPM** (native package):
-   - DEB: `sudo dpkg -i mikrokas_4.2.0_amd64.deb`
-   - RPM: `sudo rpm -i mikrokas-4.2.0-1.x86_64.rpm`
+   - DEB: `sudo dpkg -i mikrokas_4.3.0_amd64.deb`
+   - RPM: `sudo rpm -i mikrokas-4.3.0-1.x86_64.rpm`
 
 ### Windows EXE diblokir SmartScreen
 
@@ -79,18 +79,24 @@ xattr -cr /Applications/mikrokas.app
 
 Menghapus MikroKas secara lengkap (aplikasi + database, user, konfigurasi, cache WebView) memakai skrip di folder [`scripts/uninstall/`](scripts/uninstall/). Data pengguna tidak dihapus oleh uninstaller bawaan agar aman saat auto-update; skrip ini dijalankan manual. **Backup data terlebih dahulu** karena penghapusan permanen. Panduan lengkap: [`docs/UNINSTALL.md`](docs/UNINSTALL.md).
 
-```bash
-# Windows (PowerShell)
-.\scripts\uninstall\uninstall-mikrokas.ps1 -DryRun
-
-# Linux / macOS
-bash scripts/uninstall/uninstall-mikrokas.sh --dry-run
-
-# Android (adb)
-bash scripts/uninstall/uninstall-mikrokas-android.sh --dry-run
+```powershell
+# Windows (PowerShell) — cek dulu, lalu hapus
+powershell -ExecutionPolicy Bypass -File scripts\uninstall\uninstall-mikrokas.ps1 -DryRun
+powershell -ExecutionPolicy Bypass -File scripts\uninstall\uninstall-mikrokas.ps1 -Yes
+# atau double-click scripts\uninstall\uninstall-mikrokas.cmd
 ```
 
-Tambahkan `-Yes` / `--yes` untuk tanpa konfirmasi dan `-IncludeDownloads` / `--include-downloads` untuk ikut menghapus artefak Downloads (`mikrokas_log.txt`, `mikrokas_backup_*.db`). Tanpa flag tersebut, artefak Downloads dipertahankan.
+```bash
+# Linux / macOS — cek dulu, lalu hapus
+bash scripts/uninstall/uninstall-mikrokas.sh --dry-run
+bash scripts/uninstall/uninstall-mikrokas.sh --yes
+
+# Android (adb) — cek dulu, lalu hapus
+bash scripts/uninstall/uninstall-mikrokas-android.sh --dry-run
+bash scripts/uninstall/uninstall-mikrokas-android.sh --yes
+```
+
+Tambahkan `-IncludeDownloads` / `--include-downloads` untuk ikut menghapus artefak Downloads (`mikrokas_log.txt`, `mikrokas_backup_*.db`). Tanpa flag tersebut, artefak Downloads dipertahankan.
 
 ## Stack
 
